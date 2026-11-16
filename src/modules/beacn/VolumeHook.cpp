@@ -30,10 +30,10 @@ template <class T> static T at(std::uintptr_t p) {
 extern "C" __declspec(dllexport) LRESULT CALLBACK VolumeHook(int code, WPARAM wp, LPARAM lp) {
     if (code >= 0) {
         auto msg = reinterpret_cast<CWPSTRUCT *>(lp);
-        static const UINT volumeMessage = RegisterWindowMessageW(L"BEACN.WHAT.Volume.14219");
+        static const UINT volumeMessage = RegisterWindowMessageW(L"BEACN.WHAT.Volume.14225");
         if (msg && volumeMessage && msg->message == volumeMessage) {
             wchar_t name[100];
-            swprintf(name, 100, L"Local\\BEACN.WHAT.Volume14219.%lu", GetCurrentProcessId());
+            swprintf(name, 100, L"Local\\BEACN.WHAT.Volume14225.%lu", GetCurrentProcessId());
             HANDLE mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
             if (mapping) {
                 auto cmd = static_cast<Command *>(
@@ -48,14 +48,14 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK VolumeHook(int code, WPARAM wp
                     char label[128]{};
                     const size_t labelSize = strnlen(cmd->sourceName, sizeof(cmd->sourceName));
                     const unsigned char handlerSignature[] = {0xf3, 0x0f, 0x11, 0x4c, 0x24,
-                                                              0x10, 0x55, 0x53, 0x56, 0x57};
+                                                              0x10, 0x55, 0x53, 0x57, 0x41, 0x55};
                     unsigned char actual[sizeof(handlerSignature)]{};
                     read((void *)(base + BeacnLayout::FaderChanged), actual, sizeof(actual));
                     const bool labelRead = labelSize > 0 && labelSize < sizeof(label) &&
                                            read((void *)at<std::uintptr_t>(data), label, labelSize + 1);
                     const float personal = at<float>(data + 0x10), audience = at<float>(data + 0x14);
                     bool valid = at<std::uintptr_t>(obj) == base + BeacnLayout::FaderTable &&
-                                 at<std::uintptr_t>(listenerTable) == base + BeacnLayout::FaderChanged && slider &&
+                                 at<std::uintptr_t>(listenerTable + BeacnLayout::FaderChangedSlot) == base + BeacnLayout::FaderChanged && slider &&
                                  labelRead && !std::memcmp(label, cmd->sourceName, labelSize + 1) &&
                                  !std::memcmp(actual, handlerSignature, sizeof(actual)) &&
                                  std::isfinite(personal) && personal >= 0 && personal <= 1 &&
@@ -68,11 +68,11 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK VolumeHook(int code, WPARAM wp
                     else
                         valid = valid && (cmd->target == 0 || cmd->target == 1) &&
                                 at<unsigned char>(data + 0x18) <= 1 && at<unsigned char>(data + 0x19) <= 1 &&
-                                at<std::uintptr_t>(listenerTable + 8) == base + BeacnLayout::PersonalMuteChanged &&
-                                at<std::uintptr_t>(listenerTable + 16) == base + BeacnLayout::AudienceMuteChanged;
+                                at<std::uintptr_t>(listenerTable + BeacnLayout::PersonalMuteSlot) == base + BeacnLayout::PersonalMuteChanged &&
+                                at<std::uintptr_t>(listenerTable + BeacnLayout::AudienceMuteSlot) == base + BeacnLayout::AudienceMuteChanged;
                     if (cmd->mode >= 5) {
                         const auto controls = at<std::uintptr_t>(obj + BeacnLayout::FaderKnobListener);
-                        valid = valid && at<std::uintptr_t>(controls + 8) == base + BeacnLayout::KnobButtonChanged &&
+                        valid = valid && at<std::uintptr_t>(controls + BeacnLayout::KnobButtonSlot) == base + BeacnLayout::KnobButtonChanged &&
                                 at<std::uintptr_t>(base + BeacnLayout::FaderTable + 0x1a0) == base + BeacnLayout::FaderMuteStateChanged &&
                                 at<unsigned char>(data + 0x58) <= 1 && at<unsigned char>(data + 0x59) <= 1;
                     }

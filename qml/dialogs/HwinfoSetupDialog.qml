@@ -38,13 +38,13 @@ GlassDialog {
         Step {
             number: "2"
             heading: "General / User Interface → Shared Memory Support"
-            detail: "Tick Shared Memory Support, then click OK. This is HWiNFO's general settings, not the Sensors window's sensor-customisation gear."
+            detail: "Tick Shared Memory Support and \"Minimize Sensors instead of closing\", then click OK. Use HWiNFO's general settings, not the Sensors window's sensor-customisation gear."
         }
 
         Step {
             number: "3"
             heading: "Start Sensor Monitoring"
-            detail: "Select Sensors-only and click Start / Run in the startup window, or click Sensors in HWiNFO's main window. Leave HWiNFO running; the Sensors window can be minimised."
+            detail: "Select Sensors-only and Start / Run, or open Sensors from HWiNFO's main window. Minimising on close prevents accidental closure from stopping monitoring; it does not prevent crashes or keep HWiNFO running after you exit it."
         }
 
         Step {

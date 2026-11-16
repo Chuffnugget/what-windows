@@ -60,6 +60,11 @@ checks. Sensor monitoring can remain minimised, as described in the
 The [free-edition sharing limit](https://www.hwinfo.com/licenses/) is another possible
 cause of sharing stopping; WHAT does not assume it is the cause.
 
+To avoid stopping monitoring by accidentally closing Sensors, enable **Settings >
+General / User Interface > Minimize Sensors instead of closing** in HWiNFO.
+This [option recommended by HWiNFO's author](https://www.hwinfo.com/forum/threads/please-add-toggle-to-disable-shortcuts-to-close-hwinfo.7937/)
+does not prevent crashes or keep HWiNFO running after you deliberately exit it.
+
 Process detection runs on the HWiNFO worker, at most once every five seconds while
 the mapping is absent. It does not add process scans to healthy sensor polling.
 

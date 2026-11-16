@@ -22,7 +22,7 @@ ModuleCard {
     ActionButton {
         objectName: "hwinfoSetupButton"
         text: "HWiNFO Setup"
-        ToolTip.text: "Show the steps for enabling HWiNFO shared memory so WHAT can read its sensors."
+        ToolTip.text: "Show the shared-memory setup steps. Enable \"Minimize Sensors instead of closing\" in HWiNFO's general settings to avoid stopping monitoring by closing Sensors. This does not prevent crashes or deliberate exit."
         onClicked: hwinfoSettings.setupRequested()
     }
 

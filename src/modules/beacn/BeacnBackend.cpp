@@ -3867,7 +3867,7 @@ bool BeacnBackend::writeNativeVolume(int sourcePair, double percentStep, bool re
     };
 
     static_assert(sizeof(Command) == 168);
-    const QString mappingName = QStringLiteral("Local\\BEACN.WHAT.Volume14219.%1").arg(pid);
+    const QString mappingName = QStringLiteral("Local\\BEACN.WHAT.Volume14225.%1").arg(pid);
     HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(Command),
                                         reinterpret_cast<LPCWSTR>(mappingName.utf16()));
     const DWORD mappingError = GetLastError();
@@ -3913,7 +3913,7 @@ bool BeacnBackend::writeNativeVolume(int sourcePair, double percentStep, bool re
                       .arg(sourceName)
                       .arg(operation));
         DWORD_PTR result = 0;
-        sent = SendMessageTimeoutW(search.hwnd, RegisterWindowMessageW(L"BEACN.WHAT.Volume.14219"), 0, 0,
+        sent = SendMessageTimeoutW(search.hwnd, RegisterWindowMessageW(L"BEACN.WHAT.Volume.14225"), 0, 0,
                                    SMTO_ABORTIFHUNG, 3000, &result) != 0;
         sendError = GetLastError();
     }
@@ -4350,7 +4350,7 @@ void BeacnBackend::readGlobalState(void *handle, quintptr base, const QVector<qu
             for (auto it = begin; it < end; it += 8) {
                 const auto candidate = ptr(it);
                 if (ptr(candidate) == base + BeacnLayout::SettingsToggleTable &&
-                    integer(candidate + BeacnLayout::SettingId) == 5) {
+                    integer(candidate + BeacnLayout::SettingId) == BeacnLayout::AutoResetSetting) {
                     row = candidate;
                     ++matches;
                 }
@@ -4507,7 +4507,7 @@ bool BeacnBackend::globalControl(int operation, int value, const QString &target
         reinterpret_cast<LPARAM>(&search));
     if (!search.hwnd)
         return fail("BEACN main window is unavailable.");
-    const QString name = QStringLiteral("Local\\BEACN.WHAT.Global14219.%1").arg(search.pid);
+    const QString name = QStringLiteral("Local\\BEACN.WHAT.Global14225.%1").arg(search.pid);
     HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
                                         sizeof(GlobalCommand), reinterpret_cast<LPCWSTR>(name.utf16()));
     const DWORD mappingError = GetLastError();

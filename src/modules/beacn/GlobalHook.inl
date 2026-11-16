@@ -104,7 +104,7 @@ bool settingsApply(Ptr base, GlobalCommand &c) {
     if (c.operation == 14) {
         auto obj = static_cast<Ptr>(c.settings);
         if (c.value < 0 || c.value > 1 || at<Ptr>(obj) != base + BeacnLayout::SystemSettingsTable ||
-            at<Ptr>(at<Ptr>(obj + BeacnLayout::Listener)) != base + BeacnLayout::SystemSettingChanged)
+            at<Ptr>(at<Ptr>(obj + BeacnLayout::Listener) + BeacnLayout::SettingChangedSlot) != base + BeacnLayout::SystemSettingChanged)
             return false;
         auto group = at<Ptr>(obj + BeacnLayout::SettingsDefaultsGroup);
         if (at<Ptr>(group) != base + BeacnLayout::SettingsGroupTable)
@@ -118,7 +118,7 @@ bool settingsApply(Ptr base, GlobalCommand &c) {
         for (auto it = begin; it < end; it += 8) {
             auto row = at<Ptr>(it);
             if (at<Ptr>(row) == base + BeacnLayout::SettingsToggleTable &&
-                at<int>(row + BeacnLayout::SettingId) == 5) {
+                at<int>(row + BeacnLayout::SettingId) == BeacnLayout::AutoResetSetting) {
                 slider = at<Ptr>(row + BeacnLayout::SettingSlider);
                 ++matches;
             }
@@ -128,7 +128,7 @@ bool settingsApply(Ptr base, GlobalCommand &c) {
         fn<void (*)(void *, double, int)>(base, BeacnLayout::SetSliderValue)((void *)slider, double(c.value),
                                                                              0);
         fn<void (*)(void *, bool, int, void *)>(base, BeacnLayout::SystemSettingChanged)(
-            (void *)(obj + BeacnLayout::Listener), c.value != 0, 5, (void *)slider);
+            (void *)(obj + BeacnLayout::Listener), c.value != 0, BeacnLayout::AutoResetSetting, (void *)slider);
         return true;
     }
     auto osd = static_cast<Ptr>(c.osd);
@@ -138,7 +138,7 @@ bool settingsApply(Ptr base, GlobalCommand &c) {
     if (c.operation == 20) {
         if (at<Ptr>(picker) != base + BeacnLayout::ThemeTable ||
             at<Ptr>(picker + BeacnLayout::ThemeOwner) != osd + BeacnLayout::Listener ||
-            at<Ptr>(at<Ptr>(picker + BeacnLayout::Listener)) != base + BeacnLayout::SelectTheme ||
+            at<Ptr>(at<Ptr>(picker + BeacnLayout::Listener) + BeacnLayout::ThemeSelectedSlot) != base + BeacnLayout::SelectTheme ||
             c.value < 1 || c.value > 5)
             return false;
         fn<void (*)(void *, const int *)>(base, BeacnLayout::SelectTheme)(
@@ -166,7 +166,7 @@ bool settingsApply(Ptr base, GlobalCommand &c) {
         // The timeout is a host-side timer. Extend the native slider's range to include
         // the requested value, then use the app's normal persistence/timer handler.
         if (c.value < 1 || c.value > 86400 ||
-            at<Ptr>(at<Ptr>(lighting + BeacnLayout::Listener)) != base + BeacnLayout::LightingSettingChanged)
+            at<Ptr>(at<Ptr>(lighting + BeacnLayout::Listener) + BeacnLayout::SettingChangedSlot) != base + BeacnLayout::LightingSettingChanged)
             return false;
         auto group = at<Ptr>(lighting + BeacnLayout::LightingGroup),
              dimmer = at<Ptr>(lighting + BeacnLayout::LightingDimmer);
@@ -182,7 +182,7 @@ bool settingsApply(Ptr base, GlobalCommand &c) {
         for (auto it = begin; it < end; it += 8) {
             auto row = at<Ptr>(it);
             if (at<Ptr>(row) == base + BeacnLayout::SettingsSliderTable &&
-                at<int>(row + BeacnLayout::SettingId) == 8) {
+                at<int>(row + BeacnLayout::SettingId) == BeacnLayout::DimmerSetting) {
                 slider = at<Ptr>(row + BeacnLayout::SettingSlider);
                 ++matches;
             }
@@ -194,7 +194,7 @@ bool settingsApply(Ptr base, GlobalCommand &c) {
         fn<void (*)(void *, double, int)>(base, BeacnLayout::SetSliderValue)((void *)slider, double(c.value),
                                                                              0);
         fn<void (*)(void *, bool, int, void *)>(base, BeacnLayout::LightingSettingChanged)(
-            (void *)(lighting + BeacnLayout::Listener), false, 8, (void *)slider);
+            (void *)(lighting + BeacnLayout::Listener), false, BeacnLayout::DimmerSetting, (void *)slider);
         return at<double>(dimmer + BeacnLayout::DimmerSeconds) == c.value;
     }
     return false;
@@ -233,7 +233,7 @@ bool globalApply(Ptr base, GlobalCommand &c) {
         return at<int>(mixer + BeacnLayout::MixerPage) == expected;
     }
     if (c.operation == 3 && (c.value == 0 || c.value == 1)) {
-        if (at<Ptr>(at<Ptr>(personal + BeacnLayout::ListeningSwitchListener) + 0x48) !=
+        if (at<Ptr>(at<Ptr>(personal + BeacnLayout::ListeningSwitchListener) + BeacnLayout::ListeningSelectedSlot) !=
             base + BeacnLayout::SelectListeningDevice)
             return false;
         fn<void (*)(void *, bool)>(base, BeacnLayout::SelectListeningDevice)(
@@ -298,7 +298,7 @@ bool globalApply(Ptr base, GlobalCommand &c) {
         if (at<unsigned char>(chosen + BeacnLayout::ProfileSelected))
             return true;
         // Same selection path as clicking a profile. The app retains its own save/change handling.
-        if (at<Ptr>(at<Ptr>(owner + BeacnLayout::ProfilesListener) + 0x20) !=
+        if (at<Ptr>(at<Ptr>(owner + BeacnLayout::ProfilesListener) + BeacnLayout::ProfileSelectedSlot) !=
             base + BeacnLayout::ProfileSelectionChanged)
             return false;
         fn<void (*)(void *, bool, bool)>(base, BeacnLayout::SelectProfile)((void *)chosen, true, true);
@@ -313,7 +313,7 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK GlobalHook(int code, WPARAM wp
         auto msg = reinterpret_cast<CWPSTRUCT *>(lp);
         if (msg && msg->message == RegisterWindowMessageW(GlobalMessage)) {
             wchar_t name[100];
-            swprintf(name, 100, L"Local\\BEACN.WHAT.Global14219.%lu", GetCurrentProcessId());
+            swprintf(name, 100, L"Local\\BEACN.WHAT.Global14225.%lu", GetCurrentProcessId());
             HANDLE mapping = OpenFileMappingW(FILE_MAP_ALL_ACCESS, FALSE, name);
             if (mapping) {
                 auto cmd = static_cast<GlobalCommand *>(

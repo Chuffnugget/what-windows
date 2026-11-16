@@ -12,7 +12,7 @@
 #include <tlhelp32.h>
 #endif
 namespace {
-const QByteArray appHash("4abd23a68d8ac92efb0fe097f6de18ec213ee84132f15ccb03db7ece152dcd89");
+const QByteArray appHash("fc95adc04b0f443bd70d067a18e720f79dff8b15b579c294257f1a3dfd43d400");
 const QByteArray driverHash("8ec66d7b14e50822638971672675c7e754f32bd9ee5445553df64ff69307b98f");
 
 bool compatibleAppLayout(const QString &path, QString *reason) {
@@ -68,14 +68,14 @@ bool compatibleAppLayout(const QString &path, QString *reason) {
     // Resource/signing changes can be compatible; changed executable code needs
     // a new bridge. Include all read-only data because native callbacks can
     // follow tables beyond the object that WHAT validates directly.
-    bytes = imageBytes(0x1000, 0xbc9000);
+    bytes = imageBytes(0x1000, 0xbcfc00);
     if (QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex() !=
-        "1d9d6e128ec327d3d2d0defe5f345826c310b118a309ff6ba2e1ca7521cb64aa")
-        return fail("Native code differs from the validated 1.4.2.19 interface.");
-    bytes = imageBytes(0xbca000, 0x1e83000);
+        "bee38c4cad5f1e8860809fd5d32ca3688d684f993c566e220d2e756b60f3aa92")
+        return fail("Native code differs from the validated 1.4.2.25 interface.");
+    bytes = imageBytes(0xbd1000, 0x1e86600);
     if (QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex() !=
-        "ad9c81ec5fcc38d6265e986a408e5da22bf0be7d8a6ecaa5f66be317112339b2")
-        return fail("Native data tables differ from the validated 1.4.2.19 interface.");
+        "91eba34617bd18eba6787a5ba463eda65fa9f5b825cd8574c09ce60bdd960cbb")
+        return fail("Native data tables differ from the validated 1.4.2.25 interface.");
     return true;
 #else
     return fail("The BEACN native interface requires Windows.");
@@ -251,7 +251,7 @@ QVariantMap discoverInstalledFiles(QString appPath, QString driverPath, bool sea
     describe(driver, "BEACN driver API");
     if (!app["valid"].toBool() && !app["sha256"].toString().isEmpty())
         problems.append("Compatibility check failed: " + compatibilityError +
-                        " Supported interface: BEACN 1.4.2.19. Update WHAT for this build; "
+                        " Supported interface: BEACN 1.4.2.25. Update WHAT for this build; "
                         "driver readings remain independent of app controls.");
     return {{"appPath", app["path"]},
             {"driverPath", driver["path"]},

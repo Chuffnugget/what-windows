@@ -3140,7 +3140,7 @@ private slots:
             {"status", "Connected"},
             {"exe_path", "C:/Program Files/BEACN/BEACN App/BEACN.exe"},
             {"dll_path", "C:/Program Files/BEACN/Mic Device Driver/x64/BEACNUsbAudioapi_x64.dll"},
-            {"installation", QVariantMap{{"status", "Verified installed BEACN 1.4.2.19 and x64 driver API"}}},
+            {"installation", QVariantMap{{"status", "Verified installed BEACN 1.4.2.25 and x64 driver API"}}},
             {"global", QVariantMap{{"autoResetDefaults", true}}},
             {"controls", QVariantList{QVariantMap{{"id", "volume_2"},
                                                   {"name", "Game linked volume"},
@@ -7425,7 +7425,7 @@ private slots:
         const QString secret(64, 'a');
         QJsonObject input{
             {"private", QJsonArray{secret, "private-user"}},
-            {"versions", QJsonObject{{"BEACN app", "1.4.2.19"},
+            {"versions", QJsonObject{{"BEACN app", "1.4.2.25"},
                                      {"iCUE app", "PRIVATE-VERSION"},
                                      {"unexpected field", "192.168.4.7"}}},
             {"details",
@@ -7444,7 +7444,7 @@ private slots:
              {secret, QString("private-user"), QString("192.168.4.7"), QString("private.example"),
               QString("VALUE-MUST-NOT-LEAK"), QString("PRIVATE-COMMAND")})
             QVERIFY2(!text.contains(blocked), qPrintable(blocked));
-        QVERIFY(text.contains("BEACN app: 1.4.2.19"));
+        QVERIFY(text.contains("BEACN app: 1.4.2.25"));
         QVERIFY(!text.contains("PRIVATE-VERSION"));
         QVERIFY(!text.contains("unexpected field"));
         QVERIFY(text.contains("GPU fixture"));
@@ -15155,7 +15155,7 @@ void ControllerTests::beacnFileVerificationExplainsFailure() {
     QVERIFY(beacnFileVersion(app).isEmpty());
     QVERIFY(files["status"].toString().contains("BEACN app is not supported"));
     QVERIFY(files["status"].toString().contains("BEACN driver API is not supported"));
-    QVERIFY(files["status"].toString().contains("1.4.2.19"));
+    QVERIFY(files["status"].toString().contains("1.4.2.25"));
     QVERIFY(!files["status"].toString().contains("was not found"));
     QVERIFY(!files["appSha256"].toString().isEmpty());
     QVERIFY(!files["driverSha256"].toString().isEmpty());
@@ -15203,7 +15203,7 @@ void ControllerTests::webReadinessAndShellWarningColours() {
                     signal changed()
                     property var info: ({moduleIssues: {}})
                     property var beacn: ({enabled: true, ready: false, status: 'Unsupported app',
-                        installation: {appVersion: '1.4.2.19', driverVersion: '6.16.0.0'}})
+                        installation: {appVersion: '1.4.2.25', driverVersion: '6.16.0.0'}})
                 }
                 collapsed: false
             }
@@ -15229,7 +15229,7 @@ void ControllerTests::webReadinessAndShellWarningColours() {
     QCOMPARE(label->property("text").toString(), badge->property("text").toString());
     auto *versions = window->findChild<QObject *>("beacnVersions");
     QVERIFY(versions);
-    QVERIFY(versions->property("text").toString().contains("1.4.2.19"));
+    QVERIFY(versions->property("text").toString().contains("1.4.2.25"));
     QVERIFY(versions->property("text").toString().contains("6.16.0.0"));
     QVERIFY(QMetaObject::invokeMethod(window, "failWeb"));
     QCOMPARE(window->property("webColour").value<QColor>(), window->property("warning").value<QColor>());

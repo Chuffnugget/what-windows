@@ -409,6 +409,11 @@ and Start / Run, or open Sensors from its main window. Keep HWiNFO running;
 minimising is fine. If it skips startup, exit from its tray icon and relaunch.
 This is the general setting, not the sensor-customisation gear.
 
+In the same **Settings > General / User Interface** page, enable **Minimize
+Sensors instead of closing**. This keeps monitoring running when you close the
+Sensors window accidentally; it does not prevent crashes or keep HWiNFO running
+after you deliberately exit it. See the [HWiNFO author's guidance](https://www.hwinfo.com/forum/threads/please-add-toggle-to-disable-shortcuts-to-close-hwinfo.7937/).
+
 Free HWiNFO sharing expires after 12 hours; manually re-enable it or use HWiNFO
 Pro. Selecting Pro immediately hides all licence reminders, as does disabling
 HWiNFO. Real source errors remain visible. Shared memory has no reliable Free/Pro

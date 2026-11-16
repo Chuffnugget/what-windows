@@ -1,64 +1,77 @@
 #pragma once
 #include <cstdint>
 
-// BEACN 1.4.2.19 x64. Image-relative addresses shared by the reader and UI-thread
-// bridge. This build uses release STL/JUCE layouts; 1.4.2.12 offsets are incompatible.
+// BEACN 1.4.2.25 x64. Image-relative addresses shared by the reader and UI-thread
+// bridge. Listener destructors and setting IDs changed since 1.4.2.19.
 // InstalledFiles checks the executable before use; live objects and callback
 // ownership are checked again immediately before each native command.
 namespace BeacnLayout {
-inline constexpr std::uintptr_t DestroyChoices = 0x1d3e70;
-inline constexpr std::uintptr_t AudienceDeviceChanged = 0x2dd650;
-inline constexpr std::uintptr_t ListeningDeviceChanged = 0x2e1dc0;
-inline constexpr std::uintptr_t SelectListeningDevice = 0x2e30e0;
-inline constexpr std::uintptr_t LightingSettingChanged = 0x2e9880;
-inline constexpr std::uintptr_t SelectTheme = 0x2ee490;
-inline constexpr std::uintptr_t SetFaderDisplay = 0x31fc30;
-inline constexpr std::uintptr_t ToggleSubmix = 0x325ad0;
-inline constexpr std::uintptr_t PreviousPage = 0x32a0c0;
-inline constexpr std::uintptr_t NextPage = 0x32a140;
-inline constexpr std::uintptr_t DefaultDeviceChanged = 0x34e930;
-inline constexpr std::uintptr_t FaderChanged = 0x366080;
-inline constexpr std::uintptr_t PersonalMuteChanged = 0x3667e0;
-inline constexpr std::uintptr_t AudienceMuteChanged = 0x366a10;
-inline constexpr std::uintptr_t FaderMuteStateChanged = 0x367e10;
-inline constexpr std::uintptr_t KnobButtonChanged = 0x36a950;
-inline constexpr std::uintptr_t SystemSettingChanged = 0x3706a0;
-inline constexpr std::uintptr_t ButtonBrightnessChanged = 0x376a10;
-inline constexpr std::uintptr_t ScreenBrightnessChanged = 0x376b90;
-inline constexpr std::uintptr_t SelectProfile = 0x3a0aa0;
-inline constexpr std::uintptr_t ProfileSelectionChanged = 0x3a5bc0;
-inline constexpr std::uintptr_t CreateString = 0x552de0;
-inline constexpr std::uintptr_t DestroyString = 0x5536b0;
-inline constexpr std::uintptr_t AddComboItem = 0x7b9f50;
-inline constexpr std::uintptr_t ClearCombo = 0x7d3a00;
-inline constexpr std::uintptr_t SelectComboItem = 0x7d3d40;
-inline constexpr std::uintptr_t ComboText = 0x7d40d0;
-inline constexpr std::uintptr_t SetComboText = 0x7d4120;
-inline constexpr std::uintptr_t SetSliderValue = 0x7d9d70;
-inline constexpr std::uintptr_t SetSliderRange = 0x7d9e20;
-inline constexpr std::uintptr_t DimmerTable = 0x15f7020;
-inline constexpr std::uintptr_t DefaultResetManagerTable = 0x15f71c0;
-inline constexpr std::uintptr_t ComboTable = 0x15f76f8;
-inline constexpr std::uintptr_t AudienceTable = 0x15f8060;
-inline constexpr std::uintptr_t ListeningTable = 0x15f9210;
-inline constexpr std::uintptr_t LightingTable = 0x1688f38;
-inline constexpr std::uintptr_t OsdTable = 0x16922f0;
-inline constexpr std::uintptr_t ThemeTable = 0x1692d98;
-inline constexpr std::uintptr_t MixerTable = 0x2598460;
-inline constexpr std::uintptr_t AssignmentsTable = 0x25a1320;
-inline constexpr std::uintptr_t FaderTable = 0x25a6670;
-inline constexpr std::uintptr_t SystemSettingsTable = 0x25a95c0;
-inline constexpr std::uintptr_t SettingsSliderTable = 0x25aaf58;
-inline constexpr std::uintptr_t ButtonBrightnessTable = 0x25ab5b0;
-inline constexpr std::uintptr_t ScreenBrightnessTable = 0x25ab8b8;
-inline constexpr std::uintptr_t SettingsToggleTable = 0x25adcc8;
-inline constexpr std::uintptr_t SettingsGroupTable = 0x25adff8;
-inline constexpr std::uintptr_t ProfilesTable = 0x25b2c98;
-inline constexpr std::uintptr_t ProfileRowTable = 0x25b4e20;
-inline constexpr std::uintptr_t DoubleValueType = 0x27757e0;
-inline constexpr std::uintptr_t StringValueType = 0x2775960;
-inline constexpr std::uintptr_t ValueSourceTable = 0x27813f0;
-inline constexpr std::uintptr_t SliderTable = 0x27beac0;
+inline constexpr std::uintptr_t DestroyChoices = 0x1d51b0;
+inline constexpr std::uintptr_t AudienceDeviceChanged = 0x2e0250;
+inline constexpr std::uintptr_t ListeningDeviceChanged = 0x2e49e0;
+inline constexpr std::uintptr_t SelectListeningDevice = 0x2e5d30;
+inline constexpr std::uintptr_t LightingSettingChanged = 0x2ec560;
+inline constexpr std::uintptr_t SelectTheme = 0x2f1180;
+inline constexpr std::uintptr_t SetFaderDisplay = 0x322bc0;
+inline constexpr std::uintptr_t ToggleSubmix = 0x328aa0;
+inline constexpr std::uintptr_t PreviousPage = 0x32d0a0;
+inline constexpr std::uintptr_t NextPage = 0x32d120;
+inline constexpr std::uintptr_t DefaultDeviceChanged = 0x351b40;
+inline constexpr std::uintptr_t FaderChanged = 0x369350;
+inline constexpr std::uintptr_t PersonalMuteChanged = 0x369990;
+inline constexpr std::uintptr_t AudienceMuteChanged = 0x369bc0;
+inline constexpr std::uintptr_t FaderMuteStateChanged = 0x36aea0;
+inline constexpr std::uintptr_t KnobButtonChanged = 0x36d9f0;
+inline constexpr std::uintptr_t SystemSettingChanged = 0x373820;
+inline constexpr std::uintptr_t ButtonBrightnessChanged = 0x379e30;
+inline constexpr std::uintptr_t ScreenBrightnessChanged = 0x379fb0;
+inline constexpr std::uintptr_t SelectProfile = 0x3a3f10;
+inline constexpr std::uintptr_t ProfileSelectionChanged = 0x3a9030;
+inline constexpr std::uintptr_t CreateString = 0x5594c0;
+inline constexpr std::uintptr_t DestroyString = 0x559d90;
+inline constexpr std::uintptr_t AddComboItem = 0x7c0540;
+inline constexpr std::uintptr_t ClearCombo = 0x7d9ff0;
+inline constexpr std::uintptr_t SelectComboItem = 0x7da330;
+inline constexpr std::uintptr_t ComboText = 0x7da6c0;
+inline constexpr std::uintptr_t SetComboText = 0x7da710;
+inline constexpr std::uintptr_t SetSliderValue = 0x7e0360;
+inline constexpr std::uintptr_t SetSliderRange = 0x7e0410;
+inline constexpr std::uintptr_t DimmerTable = 0x15ff390;
+inline constexpr std::uintptr_t DefaultResetManagerTable = 0x15ff530;
+inline constexpr std::uintptr_t ComboTable = 0x15ffa68;
+inline constexpr std::uintptr_t AudienceTable = 0x16003e0;
+inline constexpr std::uintptr_t ListeningTable = 0x16015c8;
+inline constexpr std::uintptr_t LightingTable = 0x1691338;
+inline constexpr std::uintptr_t OsdTable = 0x169a700;
+inline constexpr std::uintptr_t ThemeTable = 0x169b1b8;
+inline constexpr std::uintptr_t MixerTable = 0x25a0998;
+inline constexpr std::uintptr_t AssignmentsTable = 0x25a99a0;
+inline constexpr std::uintptr_t FaderTable = 0x25aed40;
+inline constexpr std::uintptr_t SystemSettingsTable = 0x25b1d30;
+inline constexpr std::uintptr_t SettingsSliderTable = 0x25b36e8;
+inline constexpr std::uintptr_t ButtonBrightnessTable = 0x25b3d40;
+inline constexpr std::uintptr_t ScreenBrightnessTable = 0x25b4048;
+inline constexpr std::uintptr_t SettingsToggleTable = 0x25b6470;
+inline constexpr std::uintptr_t SettingsGroupTable = 0x25b67a0;
+inline constexpr std::uintptr_t ProfilesTable = 0x25bb468;
+inline constexpr std::uintptr_t ProfileRowTable = 0x25bd600;
+inline constexpr std::uintptr_t DoubleValueType = 0x277eea0;
+inline constexpr std::uintptr_t StringValueType = 0x277f020;
+inline constexpr std::uintptr_t ValueSourceTable = 0x278aab0;
+inline constexpr std::uintptr_t SliderTable = 0x27c8180;
+
+// These listeners gained a leading destructor in 1.4.2.25. Validate the
+// actual callback slot, never slot zero (which would destroy a live component).
+inline constexpr std::uintptr_t FaderChangedSlot = 8;
+inline constexpr std::uintptr_t PersonalMuteSlot = 16;
+inline constexpr std::uintptr_t AudienceMuteSlot = 24;
+inline constexpr std::uintptr_t KnobButtonSlot = 16;
+inline constexpr std::uintptr_t SettingChangedSlot = 8;
+inline constexpr std::uintptr_t ThemeSelectedSlot = 8;
+inline constexpr std::uintptr_t ListeningSelectedSlot = 0x50;
+inline constexpr std::uintptr_t ProfileSelectedSlot = 0x28;
+inline constexpr int AutoResetSetting = 6;
+inline constexpr int DimmerSetting = 9;
 
 // Object fields are shared so discovery, readback and command validation agree.
 inline constexpr std::uintptr_t Listener = 0xf0;
@@ -68,19 +81,19 @@ inline constexpr std::uintptr_t FaderKnobListener = 0x1c0;
 inline constexpr std::uintptr_t MixerData = 0x268;
 inline constexpr std::uintptr_t MixerListening = 0x218;
 inline constexpr std::uintptr_t MixerAudience = 0x228;
-inline constexpr std::uintptr_t MixerPage = 0x5dc;
-inline constexpr std::uintptr_t MixerPages = 0x5e0;
+inline constexpr std::uintptr_t MixerPage = 0x5cc;
+inline constexpr std::uintptr_t MixerPages = 0x5d0;
 inline constexpr std::uintptr_t MixerSubmix = 0xc8;
 inline constexpr std::uintptr_t MixerFadersBegin = 0x1e0;
 inline constexpr std::uintptr_t MixerFadersEnd = 0x1e8;
 inline constexpr std::uintptr_t MixerAssignmentListener = 0x1a0;
-inline constexpr std::uintptr_t MixerDevice = 0x2f8;
+inline constexpr std::uintptr_t MixerDevice = 0x2e8;
 inline constexpr std::uintptr_t ListeningComboA = 0x1c8;
 inline constexpr std::uintptr_t ListeningComboB = 0x1d0;
 inline constexpr std::uintptr_t ListeningData = 0x490;
 inline constexpr std::uintptr_t ListeningSwitchListener = 0x110;
 inline constexpr std::uintptr_t AudienceCombo = 0x138;
-inline constexpr std::uintptr_t AudienceData = 0x178;
+inline constexpr std::uintptr_t AudienceData = 0x170;
 inline constexpr std::uintptr_t AudienceListener = 0xf8;
 inline constexpr std::uintptr_t ProfilesBegin = 0x160;
 inline constexpr std::uintptr_t ProfilesEnd = 0x168;

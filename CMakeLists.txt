@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.21)
 project(
     WHAT
-    VERSION 0.0.1
+    VERSION 0.0.2
     LANGUAGES C CXX RC
 )
 # Leave empty for stable releases; use beta.1, beta.2, etc. for prereleases.
-set(WHAT_PRERELEASE "")
+set(WHAT_PRERELEASE "beta.1")
 if(WHAT_PRERELEASE AND NOT WHAT_PRERELEASE MATCHES "^beta\\.[1-9][0-9]*$")
     message(FATAL_ERROR "WHAT_PRERELEASE must be empty or beta.N")
 endif()
