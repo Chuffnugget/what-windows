@@ -411,7 +411,8 @@ DragScrollView {
                     { key: "hwinfo", label: "HWiNFO", detail: "Hardware readings from shared memory" },
                     { key: "icue", label: "Corsair iCUE", detail: "RGB SDK and Automation connections" },
                     { key: "nvidia", label: "NVIDIA", detail: "GPU readings from the NVIDIA driver" },
-                    { key: "haweb", label: "Home Assistant Web", detail: "Dashboard, desktop and overlays" }
+                    { key: "haweb", label: "Home Assistant Web", detail: "Dashboard, desktop and overlays" },
+                    { key: "desktop", label: "WHAT Desktop", detail: "Canvas, widgets, profiles and navigation" }
                 ]
 
                 delegate: ColumnLayout {
@@ -466,8 +467,8 @@ DragScrollView {
                             Image {
                                 Layout.preferredWidth: 28
                                 Layout.preferredHeight: 28
-                                source: modelData.key === "custom" || modelData.key === "haweb"
-                                    ? "qrc:/assets/Logo150.png"
+                                source: modelData.key === "custom" || modelData.key === "haweb" || modelData.key === "desktop"
+                                    ? "qrc:/assets/brands/what-" + (modelData.key === "custom" ? "commands" : modelData.key === "haweb" ? "web" : "desktop") + ".svg"
                                     : "qrc:/assets/brands/" + (modelData.key === "wallpaper" ? "wallpaper.png"
                                         : modelData.key === "icue" ? "corsair.svg"
                                         : modelData.key === "hwinfo" ? "hwinfo.png" : modelData.key + ".svg")

@@ -16,6 +16,10 @@ function connectionText(controller, key) {
         return "Unavailable on ARM64";
     if (issue(controller, key))
         return "Needs Attention";
+    if (key === "desktop") {
+        const desktop = controller.desktop;
+        return !desktop.enabled ? "Disabled" : desktop.running ? "Open" : "Ready to Open";
+    }
     if (key === "haweb") {
         const web = controller.homeAssistantWeb;
         if (!web.enabled)
@@ -84,6 +88,7 @@ function connectionText(controller, key) {
 }
 
 function enabled(controller, key) {
+    if (key === "desktop") return controller.desktop.enabled;
     if (unavailable(controller, key))
         return false;
     if (key === "haweb")
@@ -109,6 +114,7 @@ function statusColour(controller, key, theme) {
 }
 
 function connected(controller, key) {
+    if (key === "desktop") return controller.desktop.enabled;
     if (key === "haweb")
         return controller.homeAssistantWeb.ready;
     const status = controller.info;

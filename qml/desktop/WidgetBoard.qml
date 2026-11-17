@@ -1,0 +1,1957 @@
+// qml/WidgetBoard.qml
+import QtQuick
+import QtQuick.Controls.Basic
+import "widgets"
+import "contexts"
+import "controls"
+import "BoardLayout.js" as BoardLayout
+
+Item {
+    id: board
+    objectName: "widgetBoard"
+    anchors.fill: parent
+    focus: true
+    clip: true
+
+    // Layout locking is session-only: profiles always open ready to use.
+    property bool editMode: false
+    property bool editModifier: false
+    readonly property bool editing: editMode || editModifier
+    onEditingChanged: if (!editing) stopInteraction()
+    property real editReveal: editing ? 1 : 0
+    Behavior on editReveal { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+    Rectangle {
+        anchors.fill: parent
+        z: 100
+        color: "transparent"
+        border.width: 2
+        border.color: board.accentColor
+        opacity: board.editReveal * 0.65
+    }
+
+    property bool deferInitialLoad: false
+    property Item interactionCard: null
+    readonly property real edgePanMargin: 64
+    readonly property point edgePanVelocity: interactionCard && interactionCard.interacting
+        ? Qt.point(edgeSpeed(interactionCard.interactionPointer.x, width),
+                   edgeSpeed(interactionCard.interactionPointer.y, height)) : Qt.point(0, 0)
+    readonly property bool edgePanning: edgePanDriver.running
+
+    function edgeSpeed(position, extent) {
+        const nearStart = Math.max(0, Math.min(1, (edgePanMargin - position) / edgePanMargin));
+        const nearEnd = Math.max(0, Math.min(1, (position - extent + edgePanMargin) / edgePanMargin));
+        return 640 * (nearEnd * nearEnd - nearStart * nearStart);
+    }
+
+    function stopInteraction() {
+        if (interactionCard)
+            interactionCard.interactionCancelled = true;
+        interactionCard = null;
+    }
+
+    function revealGrowingCard(card) {
+        if (!visible || exiting || _applyingProfile || interactionCard)
+            return;
+        const top = card.mapToItem(board, 0, 0).y;
+        // Follow the expanding bottom while retaining access to the header.
+        const dy = Math.min(Math.max(0, top - 24), Math.max(0, top + card.height * zoom + 24 - height));
+        if (dy > 0) {
+            cancelZoom();
+            offsetY += dy;
+        }
+    }
+
+    FrameAnimation {
+        id: edgePanDriver
+        running: board.visible && board.enabled && !board.exiting && !board._applyingProfile
+            && !!board.interactionCard && board.interactionCard.interacting
+            && (board.edgePanVelocity.x !== 0 || board.edgePanVelocity.y !== 0)
+        onTriggered: {
+            const card = board.interactionCard;
+            const dt = Math.min(frameTime, 0.05);
+            let dx = board.edgePanVelocity.x * dt;
+            let dy = board.edgePanVelocity.y * dt;
+            // Stop at widget size limits instead of scrolling forever there.
+            if (card.resizing) {
+                dx = Math.max((240 - card.width) * board.zoom, Math.min((1200 - card.width) * board.zoom, dx));
+                dy = Math.max((card.minExpandedHeight - card.height) * board.zoom, Math.min((1600 - card.height) * board.zoom, dy));
+            }
+            board.offsetX += dx;
+            board.offsetY += dy;
+            card.updateInteraction();
+        }
+    }
+
+    property bool inspectorOpen: false
+    property rect inspectorGlowRect: Qt.rect(0, 0, 0, 0)
+    property bool inspectorGlowActive: false
+    readonly property bool widgetPickerOpen: ctx.visible
+    property string inspectorPage: "widget"
+    property string selectedWidgetId: ""
+    property int layoutRevision: 0
+    property var tidyUndo: []
+    property var alignment: ({
+            x: null,
+            y: null
+        })
+    property var widgetContextMenu: null
+    property point widgetMenuWorldPosition: Qt.point(0, 0)
+    property rect widgetMenuGlowRect: Qt.rect(0, 0, 0, 0)
+    property bool menuGlowIsContext: false
+    readonly property bool widgetMenuVisible: !exiting && !!widgetContextMenu && widgetContextMenu.visible
+    function closeWidgetContextMenu() {
+        if (widgetContextMenu)
+            widgetContextMenu.close();
+    }
+    function activateWidgetContext(menu, worldPosition) {
+        if (exiting)
+            return;
+        if (widgetContextMenu !== menu)
+            closeWidgetContextMenu();
+        ctx.close();
+        widgetContextMenu = menu;
+        widgetMenuWorldPosition = worldPosition;
+        menuGlowIsContext = true;
+    }
+    onExitingChanged: if (exiting) {
+        stopInteraction();
+        closeWidgetContextMenu();
+        cancelLinkPick();
+        clearAlignmentGuides();
+        cancelZoom();
+        ctx.close();
+    }
+    readonly property var activeAlignment: widgetDragging ? alignment : widgetMenuVisible ? ({
+            x: widgetMenuWorldPosition.x,
+            y: widgetMenuWorldPosition.y
+        }) : ctx.visible && ctx.placeAtPointer ? ({
+            x: ctx.worldPosition.x,
+            y: ctx.worldPosition.y
+        }) : alignment
+    property bool widgetDragging: false
+    property rect dragRect: Qt.rect(0, 0, 0, 0)
+    readonly property real dragGlowRadius: gridSize * 1.5
+    property real dragGlowSpread: 0
+    NumberAnimation {
+        id: dragSpreadAnimation
+        target: board
+        property: "dragGlowSpread"
+        easing.type: Easing.InOutCubic
+    }
+    function spreadDragGlow(value, duration) {
+        dragSpreadAnimation.stop();
+        dragSpreadAnimation.to = value;
+        dragSpreadAnimation.duration = duration;
+        dragSpreadAnimation.start();
+    }
+    property string placedWidgetId: ""
+    property bool placementHolding: false
+    property color dragLightColor: placedWidgetId.length && !widgetDragging ? Theme.placement : accentColor
+    Behavior on dragLightColor {
+        enabled: board.dragGlow > 0 && !board.widgetDragging && !board.exiting && !board._applyingProfile
+        ColorAnimation {
+            id: dragColorAnimation
+            duration: 140
+        }
+    }
+    Timer {
+        id: placementTimer
+        interval: 500
+        onTriggered: {
+            board.placementHolding = false;
+            board.spreadDragGlow(0, 360);
+            board.fadeDragGlow(0, 360);
+        }
+    }
+    property real dragGlow: 0
+    NumberAnimation {
+        id: dragGlowAnimation
+        target: board
+        property: "dragGlow"
+        easing.type: Easing.OutCubic
+        onFinished: if (to === 0)
+            board.placedWidgetId = ""
+    }
+    function fadeDragGlow(value, duration) {
+        dragGlowAnimation.stop();
+        dragGlowAnimation.to = value;
+        dragGlowAnimation.duration = duration;
+        dragGlowAnimation.easing.type = value === 0 ? Easing.InCubic : Easing.OutCubic;
+        dragGlowAnimation.start();
+    }
+    readonly property int widgetCount: cardsModel.count
+    readonly property var selectedWidget: {
+        const revision = layoutRevision;
+        const idx = indexForWidgetId(selectedWidgetId);
+        if (idx < 0)
+            return null;
+        const m = cardsModel.get(idx);
+        return {
+            idKey: m.idKey,
+            kind: m.kind,
+            title: m.cardTitle,
+            x: m.posX,
+            y: m.posY,
+            width: m.w,
+            height: m.h,
+            settings: m.settings
+        };
+    }
+    signal profileApplied(string name)
+
+    function defaultWidgetIcon(kind) {
+        return ({Performance: "mdi:chart-line", HomeMarker: "mdi:home-outline", JumpLink: "mdi:arrow-top-right", Profiles: "mdi:layers-outline", GridSettings: "mdi:grid"})[kind] || "mdi:cog-outline";
+    }
+
+    function isNavigationKind(kind) {
+        return kind === "JumpLink" || kind === "HomeMarker";
+    }
+
+    TextMetrics {
+        id: jumpTextMetrics
+        font.pixelSize: Theme.fontBody
+    }
+    function jumpLabelFor(id) {
+        const index = indexForWidgetId(id);
+        if (index < 0)
+            return qsTr("Choose destination");
+        const item = cardsModel.get(index);
+        if (linkPicking && linkPickSourceIdKey === id)
+            return qsTr("Choose a destination…");
+        if (item.cardTitle.length && !/^Jump (Link|link|shortcut)(?: #?\d+)?$/.test(item.cardTitle))
+            return item.cardTitle;
+        const target = item.settings && item.settings.targetIdKey ? String(item.settings.targetIdKey) : "";
+        return titleForWidgetId(target) || (target.length ? qsTr("Destination removed") : qsTr("Choose destination"));
+    }
+    function homeLabelFor(id) {
+        const index = indexForWidgetId(id);
+        if (index < 0)
+            return qsTr("Home");
+        const item = cardsModel.get(index);
+        if (item.cardTitle.length && !/^Home(?: [Mm]arker| shortcut)?(?: #?\d+)?$/.test(item.cardTitle))
+            return item.cardTitle;
+        return item.settings && item.settings.label !== undefined ? String(item.settings.label) : qsTr("Home");
+    }
+    function measuredJumpWidth(label) {
+        jumpTextMetrics.text = label;
+        return 82 + Math.ceil(Math.max(jumpTextMetrics.advanceWidth, jumpTextMetrics.boundingRect.width));
+    }
+    function refreshJumpWidths() {
+        let changed = false;
+        for (let i = 0; i < cardsModel.count; ++i) {
+            const item = cardsModel.get(i);
+            if (!isNavigationKind(item.kind))
+                continue;
+            const label = item.kind === "HomeMarker" ? homeLabelFor(item.idKey) : jumpLabelFor(item.idKey);
+            const width = item.settings && item.settings.iconOnly === true ? 44 : measuredJumpWidth(label);
+            if (item.w !== width) {
+                cardsModel.setProperty(i, "w", width);
+                changed = true;
+            }
+        }
+        if (changed)
+            layoutRevision++;
+        return changed;
+    }
+
+    function configurationPage(kind) {
+        return ({
+                Settings: "settings",
+                GridSettings: "board"
+            })[kind] || "";
+    }
+
+    function openInspector(page, id) {
+        if (page === "widget") editMode = true;
+        closeWidgetContextMenu();
+        ctx.close();
+        if (id !== undefined)
+            selectWidget(id);
+        inspectorPage = page || "widget";
+        inspectorOpen = true;
+    }
+
+    function selectWidget(id) {
+        const key = _sid(id);
+        selectedWidgetId = indexForWidgetId(key) >= 0 ? key : "";
+        if (selectedWidgetId.length && inspectorOpen)
+            inspectorPage = "widget";
+    }
+
+    function updateWidgetTitle(id, title) {
+        if (exiting)
+            return;
+        const idx = indexForWidgetId(id);
+        const value = String(title).trim().slice(0, 100);
+        if (idx < 0 || !value.length || cardsModel.get(idx).cardTitle === value)
+            return;
+        cardsModel.setProperty(idx, "cardTitle", value);
+        refreshJumpWidths();
+        layoutRevision++;
+        scheduleAutoSave("renameWidget");
+    }
+
+    function moveSelected(x, y) {
+        if (exiting || !selectedWidgetId.length || !isFinite(x) || !isFinite(y))
+            return;
+        _persistCardMoved(selectedWidgetId, clamp(x, -10000000, 10000000), clamp(y, -10000000, 10000000));
+    }
+
+    function sizeSelected(width, height) {
+        if (exiting || !selectedWidget || !isFinite(width) || !isFinite(height))
+            return;
+        _persistCardResized(selectedWidgetId, clamp(width, 240, 1200), clamp(height, 180, 1600));
+    }
+
+    function viewportForLayout() {
+        return {
+            x: (offsetX + 32) / zoom,
+            y: (offsetY + 32) / zoom,
+            width: Math.max(320, (width - 64) / zoom),
+            height: (height - 64) / zoom
+        };
+    }
+
+    function tidyLayout() {
+        if (exiting || !cardsModel.count)
+            return;
+        tidyUndo = getWidgetsSnapshot();
+        const positions = BoardLayout.tidy(tidyUndo, viewportForLayout(), snapToGrid ? gridSize : 0);
+        applyPositions(positions);
+        scheduleAutoSave("tidyLayout");
+        fitToWidgets();
+    }
+
+    function applyPositions(positions) {
+        for (let i = 0; i < positions.length; ++i) {
+            const p = positions[i];
+            const idx = indexForWidgetId(p.idKey);
+            if (idx < 0)
+                continue;
+            cardsModel.setProperty(idx, "posX", p.posX);
+            cardsModel.setProperty(idx, "posY", p.posY);
+            cardsModel.setProperty(idx, "w", p.w);
+            cardsModel.setProperty(idx, "h", p.h);
+        }
+        layoutRevision++;
+    }
+
+    function undoTidyLayout() {
+        if (exiting || !tidyUndo.length)
+            return;
+        applyPositions(tidyUndo);
+        refreshJumpWidths();
+        tidyUndo = [];
+        scheduleAutoSave("undoTidy");
+        fitToWidgets();
+    }
+
+    function fitToWidgets() {
+        const area = BoardLayout.bounds(getWidgetsSnapshot());
+        if (!area) {
+            recenterView();
+            return;
+        }
+        cancelZoom();
+        zoom = clamp(Math.min(1, (width - 64) / area.width, (height - 64) / area.height), minZoom, maxZoom);
+        targetZoom = zoom;
+        centerOnWorldPoint(area.x + area.width / 2, area.y + area.height / 2);
+    }
+
+    function setViewZoom(value) {
+        const wx = currentCenterX, wy = currentCenterY;
+        cancelZoom();
+        zoom = clamp(value, minZoom, maxZoom);
+        targetZoom = zoom;
+        centerOnWorldPoint(wx, wy);
+    }
+
+    function showAlignmentGuides(id, x, y, width, height) {
+        if (exiting)
+            return;
+        if (!widgetDragging) {
+            cancelZoom();
+            if (placedWidgetId !== id) {
+                dragSpreadAnimation.stop();
+                dragGlowAnimation.stop();
+                dragGlow = 0;
+                dragGlowSpread = 0;
+            }
+            spreadDragGlow(1, Math.max(80, 420 * (1 - dragGlowSpread)));
+            fadeDragGlow(1, Math.max(80, 220 * (1 - dragGlow)));
+        }
+        widgetDragging = true;
+        placementTimer.stop();
+        placementHolding = false;
+        placedWidgetId = "";
+        // Keep both guides on the same leading edges throughout the drag.
+        alignment = {
+            x: x,
+            y: y
+        };
+        dragRect = Qt.rect(x, y, width, height);
+    }
+
+    function finishWidgetDrag(id, x, y, width, height) {
+        if (!widgetDragging || exiting || indexForWidgetId(id) < 0)
+            return;
+        dragRect = Qt.rect(x, y, width, height);
+        placedWidgetId = id;
+        widgetDragging = false;
+        placementHolding = true;
+        placementTimer.restart();
+        alignment = {
+            x: null,
+            y: null
+        };
+    }
+
+    function clearAlignmentGuides() {
+        placementTimer.stop();
+        dragSpreadAnimation.stop();
+        dragGlowSpread = 0;
+        dragGlowAnimation.stop();
+        dragGlow = 0;
+        placementHolding = false;
+        placedWidgetId = "";
+        widgetDragging = false;
+        alignment = {
+            x: null,
+            y: null
+        };
+        dragColorAnimation.complete();
+    }
+
+    // ---- numeric safety (prevents NaN -> scenegraph asserts) ----
+    function safeNumber(v, fallback) {
+        const n = Number(v);
+        return (isFinite(n) ? n : fallback);
+    }
+    function safeInt(v, fallback) {
+        const n = Math.floor(Number(v));
+        return (isFinite(n) ? n : fallback);
+    }
+    function clamp01(v, fallback) {
+        const n = safeNumber(v, fallback);
+        return Math.max(0.0, Math.min(1.0, n));
+    }
+
+    // Pan/zoom camera (offsets are in SCREEN pixels)
+    property real offsetX: 0
+    property real offsetY: 0
+    property real zoom: 1.0
+    readonly property real minZoom: 0.3
+    readonly property real maxZoom: 4.0
+
+    readonly property bool navigationRunning: navigationAnimation.running
+    property point navigationFrom: Qt.point(0, 0)
+    property point navigationTo: Qt.point(0, 0)
+    property real navigationProgress: 0
+    property int navigationDurationMs: 550
+    onNavigationProgressChanged: if (navigationRunning)
+        updateNavigationPosition()
+    onWidthChanged: if (navigationRunning)
+        updateNavigationPosition()
+    onHeightChanged: if (navigationRunning)
+        updateNavigationPosition()
+    onVisibleChanged: if (!visible) {
+        cancelNavigation();
+        stopInteraction();
+    }
+    NumberAnimation {
+        id: navigationAnimation
+        target: board
+        property: "navigationProgress"
+        from: 0
+        to: 1
+        duration: board.navigationDurationMs
+        easing.type: Easing.InOutCubic
+        onFinished: board.updateNavigationPosition()
+    }
+
+    function navigationDurationFor(settings) {
+        const value = settings && settings.panDurationMs !== undefined ? settings.panDurationMs : 550;
+        return clamp(safeInt(value, 550), 100, 3000);
+    }
+
+    function updateNavigationPosition() {
+        const wx = navigationFrom.x + (navigationTo.x - navigationFrom.x) * navigationProgress;
+        const wy = navigationFrom.y + (navigationTo.y - navigationFrom.y) * navigationProgress;
+        offsetX = wx * zoom - width * 0.5;
+        offsetY = wy * zoom - height * 0.5;
+    }
+
+    function cancelNavigation() {
+        navigationAnimation.stop();
+    }
+
+    // Smooth zoom (wheel only)
+    property bool smoothZoom: backendManager ? (backendManager.loadSetting("board.smoothZoom", false) ? true : false) : true
+    property int smoothZoomMs: backendManager ? Math.max(1, safeInt(backendManager.loadSetting("board.smoothZoomMs", 90), 90)) : 90
+
+    // Internal zoom driver state
+    property real targetZoom: 1.0
+    property double _zoomLastWheelMs: 0
+    property double _zoomLastFrameMs: 0
+
+    // Wheel-zoom anchor (keeps cursor point locked while zooming)
+    property real _zoomAnchorWX: 0
+    property real _zoomAnchorWY: 0
+    property real _zoomAnchorSX: 0
+    property real _zoomAnchorSY: 0
+
+    // Board settings (profile-backed)
+    property bool snapToGrid: backendManager ? (backendManager.loadSetting("board.snapToGrid", true) ? true : false) : true
+    property int gridSize: backendManager ? Math.max(1, safeInt(backendManager.loadSetting("board.gridSize", 20), 20)) : 20
+    property real defaultZoom: backendManager ? safeNumber(backendManager.loadSetting("board.defaultZoom", 1.0), 1.0) : 1.0
+
+    // Wheel zoom sensitivity (multiplies wheel delta)
+    property real zoomSensitivity: backendManager ? safeNumber(backendManager.loadSetting("board.zoomSensitivity", 1.0), 1.0) : 1.0
+
+    // --- zoom performance toggles (from GridSettingsWidget) ---
+    property bool zoomCoalesceWheel: backendManager ? (backendManager.loadSetting("board.zoomCoalesceWheel", true) ? true : false) : true
+    property bool zoomHideHudWhileZooming: backendManager ? (backendManager.loadSetting("board.zoomHideHudWhileZooming", false) ? true : false) : false
+
+    // ---- Grid appearance (shader uniforms) ----
+    property string gridBgHex: backendManager ? backendManager.loadSetting("board.gridBgHex", "#10151e").toString() : "#10151e"
+    property real gridBgAlpha: backendManager ? clamp01(backendManager.loadSetting("board.gridBgAlpha", 1.0), 1.0) : 1.0
+
+    property string gridMinorHex: backendManager ? backendManager.loadSetting("board.gridMinorHex", "#16212b").toString() : "#16212b"
+    property real gridMinorAlpha: backendManager ? clamp01(backendManager.loadSetting("board.gridMinorAlpha", 1.0), 1.0) : 1.0
+
+    property string gridMajorHex: backendManager ? backendManager.loadSetting("board.gridMajorHex", "#273343").toString() : "#273343"
+    property real gridMajorAlpha: backendManager ? clamp01(backendManager.loadSetting("board.gridMajorAlpha", 1.0), 1.0) : 1.0
+
+    function _sid(v) {
+        return (v === undefined || v === null) ? "" : String(v);
+    }
+
+    function _rgbFromHex(hex) {
+        let s = _sid(hex).trim();
+        if (s.length === 0)
+            s = "000000";
+        if (s[0] === "#")
+            s = s.slice(1);
+        if (s.length === 3)
+            s = s[0] + s[0] + s[1] + s[1] + s[2] + s[2];
+        if (s.length < 6) {
+            while (s.length < 6)
+                s = s + "0";
+        }
+        const r = parseInt(s.slice(0, 2), 16);
+        const g = parseInt(s.slice(2, 4), 16);
+        const b = parseInt(s.slice(4, 6), 16);
+        return {
+            r: r / 255.0,
+            g: g / 255.0,
+            b: b / 255.0
+        };
+    }
+
+    function _colorFromHexAlpha(hex, a) {
+        const rgb = _rgbFromHex(hex);
+        const aa = clamp01(a, 1.0);
+        return Qt.rgba(rgb.r, rgb.g, rgb.b, aa);
+    }
+
+    property color gridBgColor: _colorFromHexAlpha(gridBgHex, gridBgAlpha)
+    property color gridMinorColor: _colorFromHexAlpha(gridMinorHex, gridMinorAlpha)
+    property color gridMajorColor: _colorFromHexAlpha(gridMajorHex, gridMajorAlpha)
+
+    // Busy flag for "actively zooming"
+    property bool _wheelBusy: false
+    readonly property bool _zoomingNow: (_wheelBusy || zoomDriver.running)
+
+    // Spawn timings
+    readonly property int spawnDurationMs: 200
+    readonly property int spawnStaggerMs: 12
+
+    // Exit timings
+    readonly property int exitDurationMs: 180
+    readonly property int exitStaggerMs: 12
+
+    // Exit sequence control
+    property bool exiting: false
+    property bool _exitRunning: false
+    property bool _exitResetAfter: false
+    property int _exitPending: 0
+    property var _exitCallback: null
+    signal exitSequenceFinished
+
+    // --- Link picking state (JumpLink) ---
+    property bool linkPicking: false
+    property string linkPickSourceIdKey: ""
+    property string linkPickField: ""
+    property string linkPickProfile: ""
+
+    // --- Profile apply guard / tracking ---
+    property bool _applyingProfile: false
+    property string _activeProfileName: ""
+
+    // Autosave debounce
+    property bool suppressAutoSave: false
+    property string _autoSaveReason: ""
+    property string _autoSaveProfileName: ""
+    property var _pendingProfileData: null
+    property string _pendingProfileName: ""
+    readonly property color accentColor: Theme.accent
+    readonly property real currentCenterX: (offsetX + width / 2) / Math.max(minZoom, zoom)
+    readonly property real currentCenterY: (offsetY + height / 2) / Math.max(minZoom, zoom)
+    readonly property var window: board.Window.window
+
+    // Home-center retry (for init / profile swaps where size isn't ready yet)
+    property int _homeCenterTries: 0
+    Timer {
+        id: homeCenterRetry
+        interval: 16
+        repeat: false
+        onTriggered: {
+            if (_homeCenterTries <= 0)
+                return;
+            _homeCenterTries -= 1;
+            const ok = centerOnHomeMarkerIfAny();
+            console.log("[WidgetBoard] homeCenterRetry triesLeft=", _homeCenterTries, "ok=", ok, "size=", board.width, "x", board.height);
+            if (!ok && _homeCenterTries > 0)
+                homeCenterRetry.restart();
+        }
+    }
+
+    function clamp(v, lo, hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
+
+    // ---- helpers: find/update model rows ----
+    function indexForWidgetId(idKey) {
+        const want = _sid(idKey);
+        for (let i = 0; i < cardsModel.count; i++) {
+            const m = cardsModel.get(i);
+            if (_sid(m.idKey) === want)
+                return i;
+        }
+        return -1;
+    }
+
+    function dumpWidgetIds(tag) {
+        const ids = [];
+        for (let i = 0; i < cardsModel.count; i++) {
+            const m = cardsModel.get(i);
+            ids.push(_sid(m.idKey) + ":" + _sid(m.kind));
+        }
+        console.log("[WidgetBoard] dumpWidgetIds", tag, "count=", cardsModel.count, "ids=", JSON.stringify(ids));
+    }
+
+    function titleForWidgetId(idKey) {
+        const idx = indexForWidgetId(idKey);
+        if (idx < 0)
+            return "";
+        const m = cardsModel.get(idx);
+        return (m && m.cardTitle !== undefined) ? String(m.cardTitle) : "";
+    }
+
+    function patchWidgetSettings(idKey, patch) {
+        const key = _sid(idKey);
+        const idx = indexForWidgetId(key);
+        if (idx < 0) {
+            console.warn("[WidgetBoard] patchWidgetSettings: no widget idKey=", key, "patch=", JSON.stringify(patch));
+            dumpWidgetIds("patch-miss");
+            return false;
+        }
+
+        const m = cardsModel.get(idx);
+        const cur = (m.settings !== undefined && m.settings !== null) ? m.settings : ({});
+        const next = ({});
+        for (const k in cur)
+            next[k] = cur[k];
+        for (const p in patch)
+            next[p] = patch[p];
+
+        console.log("[WidgetBoard] patchWidgetSettings OK id=", key, "kind=", m.kind, "patch=", JSON.stringify(patch));
+
+        cardsModel.set(idx, {
+            idKey: m.idKey,
+            kind: m.kind,
+            cardTitle: m.cardTitle,
+            posX: m.posX,
+            posY: m.posY,
+            w: m.w,
+            h: m.h,
+            settings: next,
+            spawnDelayRoleMs: 0,
+            removing: (m.removing === true)
+        });
+
+        layoutRevision++;
+        refreshJumpWidths();
+        scheduleAutoSave("widgetSettings");
+        return true;
+    }
+
+    function setPrimaryHomeMarker(idKey) {
+        const want = _sid(idKey);
+        const index = indexForWidgetId(want);
+        if (exiting || index < 0 || cardsModel.get(index).kind !== "HomeMarker")
+            return;
+
+        suppressAutoSave = true;
+
+        for (let i = 0; i < cardsModel.count; i++) {
+            const m = cardsModel.get(i);
+            if (_sid(m.kind) !== "HomeMarker" || m.removing === true)
+                continue;
+            const cur = (m.settings !== undefined && m.settings !== null) ? m.settings : ({});
+            const next = ({});
+            for (const k in cur)
+                next[k] = cur[k];
+            next.primary = (_sid(m.idKey) === want);
+
+            cardsModel.set(i, {
+                idKey: m.idKey,
+                kind: m.kind,
+                cardTitle: m.cardTitle,
+                posX: m.posX,
+                posY: m.posY,
+                w: m.w,
+                h: m.h,
+                settings: next,
+                spawnDelayRoleMs: 0,
+                removing: (m.removing === true)
+            });
+        }
+
+        suppressAutoSave = false;
+        layoutRevision++;
+        scheduleAutoSave("homePrimary");
+    }
+
+    // ---- deletion ----
+    function requestRemoveWidget(idKey) {
+        if (exiting || _exitRunning)
+            return;
+        const key = _sid(idKey);
+        const idx = indexForWidgetId(key);
+        if (idx < 0)
+            return;
+        const m = cardsModel.get(idx);
+        if (m.removing === true)
+            return;
+        if (linkPicking && linkPickSourceIdKey === key)
+            cancelLinkPick();
+        console.log("[WidgetBoard] requestRemoveWidget idKey=", key, "kind=", m.kind, "title=", m.cardTitle);
+        tidyUndo = [];
+        if (selectedWidgetId === key)
+            selectedWidgetId = "";
+        if (placedWidgetId === key)
+            clearAlignmentGuides();
+        cardsModel.setProperty(idx, "removing", true);
+        layoutRevision++;
+        scheduleAutoSave("removeWidget");
+    }
+
+    function _finalizeWidgetRemoval(idKey) {
+        const key = _sid(idKey);
+        const idx = indexForWidgetId(key);
+        if (idx < 0)
+            return;
+        console.log("[WidgetBoard] finalizeWidgetRemoval idKey=", key);
+        cardsModel.remove(idx);
+        refreshJumpWidths();
+        layoutRevision++;
+        scheduleAutoSave("removeWidget");
+    }
+
+    // ---- geometry persistence (move/resize) ----
+    function _persistCardMoved(idKey, nx, ny) {
+        const key = _sid(idKey);
+        const idx = indexForWidgetId(key);
+        if (idx < 0 || exiting || !isFinite(nx) || !isFinite(ny))
+            return;
+        const sx = applySnapX(Number(nx));
+        const sy = applySnapY(Number(ny));
+
+        cardsModel.setProperty(idx, "posX", sx);
+        cardsModel.setProperty(idx, "posY", sy);
+        tidyUndo = [];
+        layoutRevision++;
+        if (!widgetDragging)
+            clearAlignmentGuides();
+        scheduleAutoSave("moveWidget");
+        return {
+            x: sx,
+            y: sy
+        };
+    }
+
+    function _persistCardResized(idKey, nw, nh) {
+        const key = _sid(idKey);
+        const idx = indexForWidgetId(key);
+        if (idx < 0 || exiting || !isFinite(nw) || !isFinite(nh))
+            return;
+        if (isNavigationKind(cardsModel.get(idx).kind))
+            return;
+        const w2 = clamp(Number(nw), 240, 1200);
+        const h2 = clamp(Number(nh), 180, 1600);
+
+        cardsModel.setProperty(idx, "w", w2);
+        cardsModel.setProperty(idx, "h", h2);
+        tidyUndo = [];
+        layoutRevision++;
+        scheduleAutoSave("resizeWidget");
+        return {
+            w: w2,
+            h: h2
+        };
+    }
+
+    // ---- viewport centering ----
+    function centerOnWorldPoint(wx, wy, navigationSettings) {
+        if (exiting || !isFinite(wx) || !isFinite(wy))
+            return;
+        cancelZoom();
+        if (navigationSettings && navigationSettings.panAnimated !== false && (Math.abs(wx - currentCenterX) > 0.01 || Math.abs(wy - currentCenterY) > 0.01)) {
+            navigationFrom = Qt.point(currentCenterX, currentCenterY);
+            navigationTo = Qt.point(wx, wy);
+            navigationDurationMs = navigationDurationFor(navigationSettings);
+            navigationProgress = 0;
+            navigationAnimation.start();
+        } else {
+            const z = Math.max(0.0001, zoom);
+            offsetX = wx * z - width * 0.5;
+            offsetY = wy * z - height * 0.5;
+        }
+    }
+
+    function centerOnWidgetId(idKey, navigationSettings) {
+        const key = _sid(idKey);
+        const idx = indexForWidgetId(key);
+        console.log("[WidgetBoard] centerOnWidgetId idKey=", key, "idx=", idx, "zoom=", zoom, "size=", width, "x", height);
+        if (idx < 0) {
+            dumpWidgetIds("center-miss");
+            return;
+        }
+        const m = cardsModel.get(idx);
+        const wx = Number(m.posX) + Number(m.w) * 0.5;
+        const wy = Number(m.posY) + Number(m.h) * 0.5;
+        centerOnWorldPoint(wx, wy, navigationSettings);
+    }
+
+    function homeMarkerIdKey() {
+        let first = "";
+        let primary = "";
+
+        for (let i = 0; i < cardsModel.count; i++) {
+            const m = cardsModel.get(i);
+            if (_sid(m.kind) !== "HomeMarker" || m.removing === true)
+                continue;
+            const id = _sid(m.idKey);
+            if (!first.length)
+                first = id;
+
+            const s = (m.settings !== undefined && m.settings !== null) ? m.settings : ({});
+            if (s.primary === true)
+                primary = id;
+        }
+
+        return primary.length ? primary : first;
+    }
+
+    function goHome(idKey, animate) {
+        const index = indexForWidgetId(idKey);
+        if (exiting || index < 0 || width < 2 || height < 2)
+            return false;
+        const marker = cardsModel.get(index);
+        if (marker.kind !== "HomeMarker" || marker.removing === true)
+            return false;
+        centerOnWidgetId(idKey, animate === false ? null : (marker.settings || {}));
+        return true;
+    }
+
+    function centerOnHomeMarkerIfAny(animate) {
+        return goHome(homeMarkerIdKey(), animate === true);
+    }
+
+    function returnHome() {
+        if (!centerOnHomeMarkerIfAny(true) && !exiting)
+            centerOnWorldPoint(0, 0, {});
+    }
+
+    function applyDefaultView() {
+        cancelZoom();
+        zoom = clamp(defaultZoom, minZoom, maxZoom);
+        targetZoom = zoom;
+        offsetX = 0;
+        offsetY = 0;
+    }
+
+    function recenterView() {
+        console.log("[WidgetBoard] recenterView defaultZoom=", defaultZoom);
+        applyDefaultView();
+
+        if (homeMarkerIdKey().length && !centerOnHomeMarkerIfAny()) {
+            _homeCenterTries = 60;
+            homeCenterRetry.restart();
+        }
+    }
+
+    // ---- link picking API ----
+    function beginLinkPick(sourceIdKey, fieldName) {
+        const index = indexForWidgetId(sourceIdKey);
+        if (exiting || index < 0 || cardsModel.get(index).kind !== "JumpLink" || cardsModel.get(index).removing)
+            return;
+        cancelZoom();
+        linkPicking = true;
+        linkPickProfile = _activeProfileName;
+        linkPickSourceIdKey = _sid(sourceIdKey);
+        linkPickField = _sid(fieldName || "");
+        refreshJumpWidths();
+        console.log("[WidgetBoard] beginLinkPick src=", linkPickSourceIdKey, "field=", linkPickField);
+        dumpWidgetIds("beginLinkPick");
+    }
+
+    function cancelLinkPick() {
+        console.log("[WidgetBoard] cancelLinkPick");
+        linkPicking = false;
+        linkPickSourceIdKey = "";
+        linkPickField = "";
+        linkPickProfile = "";
+        refreshJumpWidths();
+    }
+
+    function pickLinkTarget(targetIdKey) {
+        if (!linkPicking)
+            return;
+        if (exiting || linkPickProfile !== _activeProfileName) {
+            cancelLinkPick();
+            return;
+        }
+        const src = _sid(linkPickSourceIdKey);
+        const tgt = _sid(targetIdKey);
+
+        console.log("[WidgetBoard] pickLinkTarget src=", src, "tgt=", tgt, "field=", linkPickField);
+
+        if (indexForWidgetId(src) < 0 || indexForWidgetId(tgt) < 0 || !linkPickField.length) {
+            cancelLinkPick();
+            return;
+        }
+        if (!tgt.length) {
+            cancelLinkPick();
+            return;
+        }
+        if (tgt === src) {
+            cancelLinkPick();
+            return;
+        }
+
+        const patch = ({});
+        patch[linkPickField] = tgt;
+        patchWidgetSettings(src, patch);
+        cancelLinkPick();
+    }
+
+    Keys.onEscapePressed: {
+        if (linkPicking)
+            cancelLinkPick();
+    }
+
+    // ---- profile switching trigger ----
+    function _applyProfileByName(name) {
+        if (!backendManager)
+            return;
+        const n = _sid(name);
+        if (!n.length)
+            return;
+        console.log("[WidgetBoard] _applyProfileByName name=", n, "active=", _activeProfileName);
+        if (_activeProfileName === n && !_exitRunning)
+            return;
+        const p = backendManager.loadProfile(n);
+        applyProfileDataWithTransition(p, n);
+    }
+
+    Connections {
+        target: backendManager
+        function onProfileAboutToChange(oldName, newName) {
+            board.flushAutoSave();
+        }
+        function onProfileSnapshotRequested() { board.flushAutoSave(); }
+        function onSettingsChanged(key, value) {
+            if (key === "profile.current") {
+                console.log("[WidgetBoard] settingsChanged profile.current ->", value, "applyingProfile=", _applyingProfile);
+                if (_applyingProfile)
+                    return;
+                if (!_loadedAfterSplash)
+                    return;
+                board._applyProfileByName(value);
+                return;
+            }
+
+            // board/grid numeric/toggles
+            if (key === "board.snapToGrid")
+                snapToGrid = (value ? true : false);
+            else if (key === "board.gridSize")
+                gridSize = Math.max(1, safeInt(value, gridSize));
+            else if (key === "board.defaultZoom")
+                defaultZoom = safeNumber(value, defaultZoom);
+            else if (key === "board.smoothZoom")
+                smoothZoom = (value ? true : false);
+            else if (key === "board.smoothZoomMs")
+                smoothZoomMs = Math.max(1, safeInt(value, smoothZoomMs));
+            else if (key === "board.zoomSensitivity")
+                zoomSensitivity = safeNumber(value, zoomSensitivity);
+            else if (key === "board.zoomCoalesceWheel")
+                zoomCoalesceWheel = (value ? true : false);
+            else if (key === "board.zoomHideHudWhileZooming")
+                zoomHideHudWhileZooming = (value ? true : false);
+            else
+
+            // grid appearance
+            if (key === "board.gridBgHex")
+                gridBgHex = String(value);
+            else if (key === "board.gridBgAlpha")
+                gridBgAlpha = clamp01(value, (isFinite(gridBgAlpha) ? gridBgAlpha : 1.0));
+            else if (key === "board.gridMinorHex")
+                gridMinorHex = String(value);
+            else if (key === "board.gridMinorAlpha")
+                gridMinorAlpha = clamp01(value, (isFinite(gridMinorAlpha) ? gridMinorAlpha : 1.0));
+            else if (key === "board.gridMajorHex")
+                gridMajorHex = String(value);
+            else if (key === "board.gridMajorAlpha")
+                gridMajorAlpha = clamp01(value, (isFinite(gridMajorAlpha) ? gridMajorAlpha : 1.0));
+        }
+    }
+
+    Timer {
+        id: wheelBusyGate
+        interval: 140
+        repeat: false
+        onTriggered: board._wheelBusy = false
+    }
+
+    function _markWheelBusy() {
+        board._wheelBusy = true;
+        wheelBusyGate.restart();
+    }
+
+    function cancelZoom() {
+        homeCenterRetry.stop();
+        _homeCenterTries = 0;
+        cancelNavigation();
+        _wheelAccumDy = 0;
+        targetZoom = zoom;
+        _zoomLastFrameMs = 0;
+        zoomDriver.running = false;
+    }
+
+    function gridSnap(v) {
+        const g = Math.max(1, gridSize);
+        return Math.round(v / g) * g;
+    }
+
+    function applySnapX(wx) {
+        return snapToGrid ? gridSnap(wx) : wx;
+    }
+
+    function applySnapY(wy) {
+        return snapToGrid ? gridSnap(wy) : wy;
+    }
+
+    // ---- wheel coalescing ----
+    property real _wheelAccumDy: 0
+    property real _wheelAccumX: 0
+    property real _wheelAccumY: 0
+
+    function queueWheelZoom(dy, sx, sy) {
+        cancelNavigation();
+        _markWheelBusy();
+        _wheelAccumDy += dy;
+        _wheelAccumX = sx;
+        _wheelAccumY = sy;
+        _zoomLastWheelMs = Date.now();
+        if (!zoomDriver.running) {
+            _zoomLastFrameMs = 0;
+            zoomDriver.running = true;
+        }
+    }
+
+    function wheelZoomImmediateAt(factor, screenX, screenY) {
+        cancelNavigation();
+        _markWheelBusy();
+
+        const oldZ = Math.max(0.0001, zoom);
+        const nz = clamp(oldZ * factor, minZoom, maxZoom);
+        if (Math.abs(nz - oldZ) < 0.0000005)
+            return;
+        const wx = (screenX + offsetX) / oldZ;
+        const wy = (screenY + offsetY) / oldZ;
+
+        if (smoothZoom) {
+            _wheelAccumDy = 0;
+            _wheelAccumX = screenX;
+            _wheelAccumY = screenY;
+            _zoomAnchorWX = wx;
+            _zoomAnchorWY = wy;
+            _zoomAnchorSX = screenX;
+            _zoomAnchorSY = screenY;
+            targetZoom = nz;
+            _zoomLastWheelMs = Date.now();
+            if (!zoomDriver.running) {
+                _zoomLastFrameMs = 0;
+                zoomDriver.running = true;
+            }
+        } else {
+            cancelZoom();
+            zoom = nz;
+            targetZoom = nz;
+            offsetX = wx * nz - screenX;
+            offsetY = wy * nz - screenY;
+        }
+    }
+
+    FrameAnimation {
+        id: zoomDriver
+        running: false
+
+        onTriggered: {
+            // Hard guard: if anything went NaN, reset instead of killing scenegraph
+            if (!isFinite(board.zoom) || !isFinite(board.targetZoom) || !isFinite(board.offsetX) || !isFinite(board.offsetY)) {
+                console.warn("[WidgetBoard] zoom state NaN -> reset");
+                board.zoom = board.clamp(board.defaultZoom, board.minZoom, board.maxZoom);
+                board.targetZoom = board.zoom;
+                board.offsetX = 0;
+                board.offsetY = 0;
+                running = false;
+                board._zoomLastFrameMs = 0;
+                return;
+            }
+
+            const now = Date.now();
+            const dt = (board._zoomLastFrameMs > 0) ? (now - board._zoomLastFrameMs) : 16;
+            board._zoomLastFrameMs = now;
+
+            const dy = board._wheelAccumDy;
+            if (dy !== 0) {
+                board._wheelAccumDy = 0;
+
+                const curZ = Math.max(0.0001, board.zoom);
+
+                board._zoomAnchorWX = (board._wheelAccumX + board.offsetX) / curZ;
+                board._zoomAnchorWY = (board._wheelAccumY + board.offsetY) / curZ;
+                board._zoomAnchorSX = board._wheelAccumX;
+                board._zoomAnchorSY = board._wheelAccumY;
+
+                const base = Math.pow(1.1, 1.0 / 120.0);
+                const factor = Math.pow(base, dy);
+                board.targetZoom = board.clamp(board.targetZoom * factor, board.minZoom, board.maxZoom);
+                board._zoomLastWheelMs = now;
+            }
+
+            var z;
+            if (board.smoothZoom) {
+                const tau = Math.max(1, board.smoothZoomMs);
+                const a = 1 - Math.pow(0.001, dt / tau);
+                z = board.zoom + (board.targetZoom - board.zoom) * a;
+            } else {
+                z = board.targetZoom;
+            }
+
+            if (Math.abs(board.targetZoom - z) < 0.0002)
+                z = board.targetZoom;
+
+            if (Math.abs(z - board.zoom) > 0.0000005) {
+                board.zoom = z;
+                board.offsetX = board._zoomAnchorWX * z - board._zoomAnchorSX;
+                board.offsetY = board._zoomAnchorWY * z - board._zoomAnchorSY;
+            }
+
+            const idle = (now - board._zoomLastWheelMs) > 80;
+            if (idle && Math.abs(board.zoom - board.targetZoom) < 0.0002) {
+                running = false;
+                board._zoomLastFrameMs = 0;
+            }
+        }
+    }
+
+    function panBy(dx, dy) {
+        cancelZoom();
+        offsetX += dx;
+        offsetY += dy;
+    }
+
+    // ---- autosave ----
+    Timer {
+        id: autoSaveTimer
+        interval: 250
+        repeat: false
+        onTriggered: doAutoSave()
+    }
+
+    function scheduleAutoSave(reason) {
+        if (suppressAutoSave || _applyingProfile || exiting || !backendManager)
+            return;
+        if (!_activeProfileName.length || _activeProfileName !== currentProfileName())
+            return;
+        _autoSaveProfileName = _activeProfileName;
+        _autoSaveReason = reason || "change";
+        autoSaveTimer.restart();
+    }
+
+    function flushAutoSave() {
+        for (const child of world.children)
+            if (typeof child.flushWidgetState === "function") child.flushWidgetState();
+
+        if (!_autoSaveProfileName.length)
+            return true;
+        autoSaveTimer.stop();
+        return doAutoSave();
+    }
+
+    function currentProfileName() {
+        if (!backendManager)
+            return "default";
+        const def = backendManager.loadSetting("profile.default", "default").toString();
+        const cur = backendManager.loadSetting("profile.current", def).toString();
+        return (cur && cur.length) ? cur : def;
+    }
+
+    function captureProfileSettings() {
+        return backendManager ? backendManager.currentProfileSettings() : {};
+    }
+
+    function getWidgetsSnapshot() {
+        const out = [];
+        for (let i = 0; i < cardsModel.count; i++) {
+            const m = cardsModel.get(i);
+            if (m.removing)
+                continue;
+            out.push({
+                idKey: _sid(m.idKey) // ALWAYS string
+                ,
+                kind: m.kind,
+                title: m.cardTitle,
+                posX: m.posX,
+                posY: m.posY,
+                w: m.w,
+                h: m.h,
+                settings: (m.settings !== undefined ? m.settings : {})
+            });
+        }
+        return out;
+    }
+
+    function doAutoSave() {
+        const name = _autoSaveProfileName;
+        if (!name.length)
+            return true;
+        if (_applyingProfile || name !== _activeProfileName || name !== currentProfileName()) {
+            _autoSaveProfileName = "";
+            return false;
+        }
+        const accepted = backendManager.queueProfileSave(name, {
+            profile: {
+                name: name,
+                version: 1
+            },
+            settings: captureProfileSettings(),
+            widgets: getWidgetsSnapshot()
+        });
+        if (accepted)
+            _autoSaveProfileName = "";
+        return accepted;
+    }
+
+    function _listLen(list) {
+        if (!list)
+            return 0;
+        if (list.length !== undefined)
+            return Number(list.length);
+        if (list.count !== undefined)
+            return Number(list.count);
+        if (list.size !== undefined)
+            return Number(list.size);
+        return 0;
+    }
+    function _listItem(list, i) {
+        if (!list)
+            return undefined;
+        if (list.get !== undefined)
+            return list.get(i);
+        return list[i];
+    }
+
+    function _defaultTitleForKind(kind) {
+        if (kind === "Profiles")
+            return "Profiles";
+        if (kind === "Performance")
+            return "HUD Performance";
+        if (kind === "Settings")
+            return "Settings";
+        if (kind === "GridSettings")
+            return "Grid Settings";
+        if (kind === "HomeMarker")
+            return "Home Marker";
+        if (kind === "JumpLink")
+            return "Jump Link";
+        return kind || "Widget";
+    }
+
+    function _isGenericTitle(t) {
+        const s = (t === undefined || t === null) ? "" : String(t).trim().toLowerCase();
+        if (s.length === 0)
+            return true;
+        if (s === "title")
+            return true;
+        if (s === "widget")
+            return true;
+        if (/^widget\s*#?\s*\d+$/.test(s))
+            return true;
+        return false;
+    }
+
+    function _nextIndexForKind(kind) {
+        let c = 0;
+        for (let i = 0; i < cardsModel.count; i++) {
+            const m = cardsModel.get(i);
+            if (m.kind === kind)
+                c++;
+        }
+        return c + 1;
+    }
+
+    function _newIdKey() {
+        return String(Date.now()) + "_" + String(Math.floor(Math.random() * 1000000));
+    }
+
+    function applyWidgetsSnapshot(list, animate) {
+        if (!list)
+            list = [];
+        if (animate === undefined)
+            animate = true;
+
+        console.log("[WidgetBoard] applyWidgetsSnapshot len=", _listLen(list), "animate=", animate);
+
+        suppressAutoSave = true;
+        closeWidgetContextMenu();
+        cancelLinkPick();
+        selectedWidgetId = "";
+        tidyUndo = [];
+        clearAlignmentGuides();
+        homeCenterRetry.stop();
+        _homeCenterTries = 0;
+        cardsModel.clear();
+
+        // Old profiles may contain several Homes. Keep the primary (or first),
+        // redirect links, and write the normalized layout on the next save.
+        let retainedHome = "";
+        const removedHomes = [];
+        for (let i = 0; i < _listLen(list); ++i) {
+            const candidate = _listItem(list, i);
+            if (candidate.kind === "HomeMarker") {
+                removedHomes.push(_sid(candidate.idKey));
+                if (!retainedHome.length || (candidate.settings && candidate.settings.primary === true))
+                    retainedHome = _sid(candidate.idKey);
+            }
+        }
+        const counts = ({});
+        let fixedAny = false;
+
+        const n = _listLen(list);
+        for (let i = 0; i < n; i++) {
+            const it = _listItem(list, i) || {};
+            const k = (it.kind || "Performance");
+            if (k === "HomeMarker" && _sid(it.idKey) !== retainedHome) {
+                fixedAny = true;
+                continue;
+            }
+            if (k === "JumpLink" && it.settings && removedHomes.indexOf(_sid(it.settings.targetIdKey)) >= 0) {
+                it.settings = Object.assign({}, it.settings, {targetIdKey: retainedHome});
+                fixedAny = true;
+            }
+            // These tools now live in the inspector; their profile settings stay intact.
+            if (configurationPage(k).length || k === "HomeAssistant") {
+                fixedAny = true;
+                continue;
+            }
+            if (isNavigationKind(k) && it.h !== 44)
+                fixedAny = true;
+            counts[k] = (counts[k] || 0) + 1;
+
+            const base = _defaultTitleForKind(k);
+            const rawTitle = (it.title !== undefined ? String(it.title) : "");
+            const useTitle = _isGenericTitle(rawTitle) ? (base + " #" + counts[k]) : rawTitle;
+            if (_isGenericTitle(rawTitle))
+                fixedAny = true;
+
+            const idKeyStr = (it.idKey !== undefined) ? _sid(it.idKey) : _newIdKey();
+
+            cardsModel.append({
+                idKey: idKeyStr,
+                kind: k,
+                cardTitle: useTitle,
+                posX: (it.posX !== undefined ? it.posX : applySnapX(40 + i * 20)),
+                posY: (it.posY !== undefined ? it.posY : applySnapY(40 + i * 20)),
+                w: isNavigationKind(k) ? Math.max(44, safeNumber(it.w, 220)) : Math.max(240, it.w !== undefined ? it.w : 320),
+                h: isNavigationKind(k) ? 44 : Math.max(180, it.h !== undefined ? it.h : 200),
+                settings: (it.settings || {}),
+                spawnDelayRoleMs: (animate ? (Math.min(120, i * spawnStaggerMs)) : 0),
+                removing: false
+            });
+        }
+
+        layoutRevision++;
+        suppressAutoSave = false;
+        if (refreshJumpWidths())
+            fixedAny = true;
+        dumpWidgetIds("after-applyWidgetsSnapshot");
+        if (fixedAny)
+            Qt.callLater(function () {
+                scheduleAutoSave("fixTitles");
+            });
+    }
+
+    function applyProfileData(p, knownName) {
+        if (!backendManager)
+            return false;
+        if (!p || !p.settings || p.widgets === undefined)
+            return false;
+        autoSaveTimer.stop();
+        _autoSaveProfileName = "";
+
+        const profileName = (knownName && String(knownName).length) ? String(knownName) : (p.profile && p.profile.name ? String(p.profile.name) : currentProfileName());
+
+        console.log("[WidgetBoard] applyProfileData name=", profileName, "hasSettings=", !!p.settings, "hasWidgets=", !!p.widgets);
+
+        _applyingProfile = true;
+        editMode = false;
+        editModifier = false;
+        stopInteraction();
+        suppressAutoSave = true;
+        closeWidgetContextMenu();
+        ctx.close();
+
+        selectedWidgetId = "";
+        tidyUndo = [];
+        clearAlignmentGuides();
+        _activeProfileName = profileName;
+
+        applyDefaultView();
+
+        const w = (p.widgets !== undefined ? p.widgets : null);
+        if (w && _listLen(w) > 0)
+            applyWidgetsSnapshot(w, true);
+        else
+            cardsModel.clear();
+
+        suppressAutoSave = false;
+        _applyingProfile = false;
+
+        recenterView();
+        layoutRevision++;
+        profileApplied(profileName);
+        return (w && _listLen(w) > 0);
+    }
+
+    function applyProfileDataWithTransition(p, knownName) {
+        if (!p || !p.settings || p.widgets === undefined)
+            return;
+        _pendingProfileData = p;
+        _pendingProfileName = String(knownName);
+        if (_exitRunning)
+            return;
+        if (cardsModel.count === 0) {
+            applyProfileData(_pendingProfileData, _pendingProfileName);
+            return;
+        }
+        startExitSequence(function () {
+            applyProfileData(_pendingProfileData, _pendingProfileName);
+            _pendingProfileData = null;
+        }, true);
+    }
+
+    property bool _loadedAfterSplash: false
+
+    function loadAfterSplash() {
+        if (_loadedAfterSplash || !backendManager)
+            return;
+        _loadedAfterSplash = true;
+        const name = currentProfileName();
+        applyProfileData(backendManager.loadProfile(name), name);
+    }
+
+    Component.onCompleted: {
+        if (!deferInitialLoad)
+            loadAfterSplash();
+    }
+
+    // ---- exit sequence ----
+    function startExitSequence(cb, resetAfter) {
+        if (_exitRunning) {
+            if (!resetAfter) {
+                _exitCallback = cb;
+                _exitResetAfter = false;
+            }
+            return;
+        }
+        _exitRunning = true;
+        _exitResetAfter = (resetAfter ? true : false);
+        exiting = true;
+        _exitCallback = cb || null;
+        _exitPending = cardsModel.count;
+
+        console.log("[WidgetBoard] startExitSequence pending=", _exitPending);
+
+        if (_exitPending === 0)
+            _finishExitSequence();
+    }
+
+    function _onCardExitFinished() {
+        if (!_exitRunning)
+            return;
+        _exitPending -= 1;
+        if (_exitPending <= 0)
+            _finishExitSequence();
+    }
+
+    function _finishExitSequence() {
+        if (!_exitRunning)
+            return;
+        _exitRunning = false;
+        exitSequenceFinished();
+
+        const cb = _exitCallback;
+        const reset = _exitResetAfter;
+        _exitCallback = null;
+        _exitResetAfter = false;
+
+        if (reset)
+            exiting = false;
+        if (cb)
+            cb();
+    }
+
+    function showWidgetMenu(anchor) {
+        if (exiting)
+            return;
+        cancelZoom();
+        if (ctx.visible && !ctx.placeAtPointer) {
+            ctx.close();
+        } else {
+            inspectorOpen = false;
+            ctx.openFrom(anchor);
+        }
+    }
+
+    ContextMenu1 {
+        id: ctx
+        board: board
+    }
+    GridGlow {
+        id: pickerGlow
+        objectName: "pickerGridGlow"
+        active: !board.exiting && (board.menuGlowIsContext ? !!board.widgetContextMenu && board.widgetContextMenu.glowActive : ctx.glowActive)
+    }
+    GridGlow {
+        id: inspectorGlow
+        objectName: "inspectorGridGlow"
+        active: board.inspectorGlowActive && !board.exiting
+    }
+
+    ListModel {
+        id: cardsModel
+    }
+
+    property point lastClick: Qt.point(0, 0)
+
+    function addWidget(kind, screenX, screenY, worldPosition) {
+        if (exiting || kind === "HomeAssistant")
+            return "";
+        if (kind === "HomeMarker" && homeMarkerIdKey().length) {
+            centerOnWidgetId(homeMarkerIdKey());
+            return homeMarkerIdKey();
+        }
+        const page = configurationPage(kind);
+        if (page.length) {
+            openInspector(page);
+            return "";
+        }
+        const baseW = kind === "JumpLink" ? measuredJumpWidth(qsTr("Choose destination")) : kind === "HomeMarker" ? measuredJumpWidth(qsTr("Home")) : 320;
+        const baseH = isNavigationKind(kind) ? 44 : kind === "Performance" ? 240 : 200;
+        const viewport = viewportForLayout();
+        if (worldPosition) {
+            viewport.x = safeNumber(worldPosition.x, viewport.x);
+            viewport.y = safeNumber(worldPosition.y, viewport.y);
+        } else if (screenX !== undefined)
+            viewport.x = (offsetX + clamp(screenX, 32, Math.max(32, width - baseW * zoom - 32))) / zoom;
+        if (!worldPosition && screenY !== undefined)
+            viewport.y = (offsetY + clamp(screenY, 32, Math.max(32, height - baseH * zoom - 32))) / zoom;
+        const spawn = BoardLayout.openPosition(getWidgetsSnapshot(), viewport, baseW, baseH, snapToGrid ? gridSize : 0);
+        const newId = _newIdKey();
+        const number = _nextIndexForKind(kind);
+        cardsModel.append({
+            idKey: newId,
+            kind: kind,
+            cardTitle: _defaultTitleForKind(kind) + (number > 1 ? " " + number : ""),
+            posX: spawn.x,
+            posY: spawn.y,
+            w: baseW,
+            h: baseH,
+            settings: {},
+            spawnDelayRoleMs: 0,
+            removing: false
+        });
+        tidyUndo = [];
+        layoutRevision++;
+        selectWidget(newId);
+        if (spawn.y * zoom - offsetY + baseH * zoom > height - 16)
+            centerOnWidgetId(newId);
+        scheduleAutoSave("addWidget");
+        return newId;
+    }
+
+    // Shader grid
+    ShaderEffect {
+        id: grid
+        objectName: "boardGrid"
+        z: -200
+        anchors.fill: parent
+
+        property real u_zoom: board.zoom
+        property real u_offsetX: board.offsetX
+        property real u_offsetY: board.offsetY
+        property real u_gridSize: board.gridSize
+        property real u_dpr: (board.window && board.window.devicePixelRatio > 0) ? board.window.devicePixelRatio : 1.0
+        property size u_viewSize: Qt.size(width, height)
+
+        // grid colors (RGBA)
+        property vector4d u_bgColor: Qt.vector4d(board.gridBgColor.r, board.gridBgColor.g, board.gridBgColor.b, board.gridBgColor.a)
+        property vector4d u_minorColor: Qt.vector4d(board.gridMinorColor.r, board.gridMinorColor.g, board.gridMinorColor.b, board.gridMinorColor.a * 0.4)
+        property vector4d u_majorColor: Qt.vector4d(board.gridMajorColor.r, board.gridMajorColor.g, board.gridMajorColor.b, board.gridMajorColor.a * 0.58)
+
+        property vector4d u_windowRect: {
+            const rect = board.Window.window && board.Window.window.mainWindowGlow !== undefined
+                ? board.Window.window.mainWindowGlow : Qt.rect(0, 0, 0, 0);
+            return Qt.vector4d(rect.x, rect.y, rect.width, rect.height);
+        }
+        property vector4d u_windowLight: Qt.vector4d(board.accentColor.r, board.accentColor.g, board.accentColor.b, u_windowRect.z > 0 ? 0.8 : 0)
+        property real u_edit: board.editReveal
+        property vector4d u_dragRect: Qt.vector4d(board.dragRect.x, board.dragRect.y, board.dragRect.width, board.dragRect.height)
+        property vector4d u_dragLight: Qt.vector4d(board.dragLightColor.r, board.dragLightColor.g, board.dragLightColor.b, board.dragGlow)
+        property real u_dragRadius: board.dragGlowRadius * board.dragGlowSpread
+        readonly property rect menuRect: board.menuGlowIsContext ? board.widgetMenuGlowRect : ctx.glowRect
+        property vector4d u_menuRect: Qt.vector4d(menuRect.x, menuRect.y, menuRect.width, menuRect.height)
+        property vector4d u_menuLight: Qt.vector4d(board.accentColor.r, board.accentColor.g, board.accentColor.b, pickerGlow.strength)
+        property real u_menuRadius: board.dragGlowRadius * board.zoom * pickerGlow.spread
+        property vector4d u_panelRect: Qt.vector4d(board.inspectorGlowRect.x, board.inspectorGlowRect.y, board.inspectorGlowRect.width, board.inspectorGlowRect.height)
+        property vector4d u_panelLight: Qt.vector4d(board.accentColor.r, board.accentColor.g, board.accentColor.b, inspectorGlow.strength)
+        property real u_panelRadius: board.dragGlowRadius * board.zoom * inspectorGlow.spread
+
+        vertexShader: "qrc:/what/desktop/shaders/grid.vert.qsb"
+        fragmentShader: "qrc:/what/desktop/shaders/grid.frag.qsb"
+    }
+
+    // World layer
+    Item {
+        id: world
+        objectName: "world"
+        enabled: !board.exiting
+        z: 0
+        x: -board.offsetX
+        y: -board.offsetY
+        scale: board.zoom
+        transformOrigin: Item.TopLeft
+        width: board.width
+        height: board.height
+
+        function componentForKind(k) {
+            return k === "Profiles" ? profilesComp : k === "Performance" ? perfComp : k === "GridSettings" ? gridSettingsComp : k === "HomeMarker" ? homeMarkerComp : k === "JumpLink" ? jumpLinkComp : settingsComp;
+        }
+
+        Repeater {
+            model: cardsModel
+            delegate: WidgetCard {
+                id: widgetCard
+                required property string idKey
+                required property string kind
+                required property string cardTitle
+                required property real posX
+                required property real posY
+                required property real w
+                required property real h
+                required property var settings
+                required property int spawnDelayRoleMs
+                required property bool removing
+                required property int index
+                objectName: "card-" + String(idKey)
+                accent: board.accentColor
+                viewZoom: board.zoom
+                viewport: board
+                onExpanding: board.revealGrowingCard(widgetCard)
+                onExpansionFinished: board.scheduleAutoSave("expandWidget")
+                onInteractionStarted: {
+                    board.cancelZoom();
+                    board.interactionCard = widgetCard;
+                }
+                onInteractionEnded: {
+                    if (board.interactionCard === widgetCard)
+                        board.interactionCard = null;
+                    board.scheduleAutoSave("edgePan");
+                }
+                inViewport: (x + width) * board.zoom >= board.offsetX - 80 && x * board.zoom <= board.offsetX + board.width + 80 && (y + height) * board.zoom >= board.offsetY - 80 && y * board.zoom <= board.offsetY + board.height + 80
+                selected: board.selectedWidgetId === idKey
+                onSelectedRequested: board.selectWidget(idKey)
+                editable: board.editing
+                onInspectRequested: { board.editMode = true; board.openInspector("widget", idKey); }
+                onLiveMoved: (nx, ny) => board.showAlignmentGuides(idKey, nx, ny, width, height)
+                onDragStarted: board.showAlignmentGuides(idKey, x, y, width, height)
+                onDragEnded: board.finishWidgetDrag(idKey, x, y, width, height)
+                placementConfirmed: board.placementHolding && board.placedWidgetId === idKey
+                compactNavigation: board.isNavigationKind(kind)
+                autoWidth: board.isNavigationKind(kind)
+                iconOnly: compactNavigation && !!settings && settings.iconOnly === true
+                shortcutLabel: {
+                    const revision = board.layoutRevision;
+                    return kind === "JumpLink" ? board.jumpLabelFor(idKey) : kind === "HomeMarker" ? board.homeLabelFor(idKey) : cardTitle;
+                }
+                onActivated: {
+                    if (kind === "HomeMarker") {
+                        const home = contentLoader.item as HomeMarkerWidget;
+                        if (home)
+                            home.activate();
+                    } else {
+                        const shortcut = contentLoader.item as JumpLinkWidget;
+                        if (shortcut)
+                            shortcut.activate();
+                    }
+                }
+                modelId: idKey
+                title: cardTitle
+                iconName: settings && settings.icon ? String(settings.icon) : board.defaultWidgetIcon(kind)
+                iconColor: Theme.widgetIconColor(settings)
+                x: posX
+                y: posY
+                width: w
+                height: h
+                onHChanged: if (h > 0)
+                    applyExpandedHeight(h)
+
+                // per-profile per-widget card state
+                profileKey: world.boardRef._activeProfileName.length ? world.boardRef._activeProfileName : world.boardRef.currentProfileName()
+
+                pickMode: world.boardRef.linkPicking
+                pickBoard: world.boardRef
+                pickIdKey: idKey
+
+                animateIn: true
+                spawnDelayMs: (spawnDelayRoleMs !== undefined ? spawnDelayRoleMs : 0)
+                spawnDurationMs: world.boardRef.spawnDurationMs
+
+                exitRequested: world.boardRef.exiting || (removing === true)
+                exitDelayMs: world.boardRef.exiting ? Math.min(120, (cardsModel.count - 1 - index) * world.boardRef.exitStaggerMs) : 0
+                exitDurationMs: world.boardRef.exitDurationMs
+
+                onCloseRequested: world.boardRef.requestRemoveWidget(String(idKey))
+
+                onMoved: function (nx, ny) {
+                    const r = world.boardRef._persistCardMoved(String(idKey), nx, ny);
+                    if (r) {
+                        x = Qt.binding(() => posX);
+                        y = Qt.binding(() => posY);
+                    }
+                }
+
+                onResized: function (nw, nh) {
+                    const r = world.boardRef._persistCardResized(String(idKey), nw, nh);
+                    if (r) {
+                        width = Qt.binding(() => w);
+                        height = Qt.binding(() => h);
+                    }
+                }
+
+                onExitFinished: {
+                    if (world.boardRef._exitRunning) {
+                        world.cardExitFinished();
+                        return;
+                    }
+                    if (removing === true) {
+                        world.boardRef._finalizeWidgetRemoval(String(idKey));
+                    }
+                }
+
+                content: Loader {
+                    id: contentLoader
+                    objectName: "widgetContent"
+                    anchors.fill: parent
+                    active: false
+                    asynchronous: true
+                    sourceComponent: world.componentForKind(kind)
+
+                    // Load once on first exposure; keep draft state on later pans/collapses.
+                    function loadIfVisible() {
+                        if (widgetCard.inViewport && !widgetCard.collapsed)
+                            active = true;
+                    }
+                    Component.onCompleted: loadIfVisible()
+                    Connections {
+                        target: widgetCard
+                        function onInViewportChanged() {
+                            contentLoader.loadIfVisible();
+                        }
+                        function onCollapsedChanged() {
+                            contentLoader.loadIfVisible();
+                        }
+                    }
+
+                    onLoaded: {
+                        if (status !== Loader.Ready || !item)
+                            return;
+                        if ("board" in item)
+                            item.board = world.boardRef;
+                        if ("widgetIdKey" in item)
+                            item.widgetIdKey = String(idKey);
+                        if ("widgetSettings" in item) {
+                            item.widgetSettings = Qt.binding(() => widgetCard.settings || ({}));
+                        }
+                    }
+                }
+            }
+        }
+
+        property var boardRef: board
+        function cardExitFinished() {
+            board._onCardExitFinished();
+        }
+
+        Component {
+            id: settingsComp
+            SettingsWidget {}
+        }
+        Component {
+            id: gridSettingsComp
+            GridSettingsWidget {}
+        }
+        Component {
+            id: profilesComp
+            ProfileSwitcher {}
+        }
+        Component {
+            id: perfComp
+            HUDPerformanceWidget {}
+        }
+        Component {
+            id: homeMarkerComp
+            HomeMarkerWidget {}
+        }
+        Component {
+            id: jumpLinkComp
+            JumpLinkWidget {}
+        }
+    }
+
+    Rectangle {
+        objectName: "verticalDragGuide"
+        z: -20
+        visible: board.activeAlignment.x !== null
+        x: board.activeAlignment.x !== null ? board.activeAlignment.x * board.zoom - board.offsetX : 0
+        width: 1
+        height: board.height
+        color: board.accentColor
+        opacity: 0.35
+    }
+    Rectangle {
+        objectName: "horizontalDragGuide"
+        z: -20
+        visible: board.activeAlignment.y !== null
+        y: board.activeAlignment.y !== null ? board.activeAlignment.y * board.zoom - board.offsetY : 0
+        height: 1
+        width: board.width
+        color: board.accentColor
+        opacity: 0.35
+    }
+
+    DragHandler {
+        target: null
+        acceptedButtons: Qt.LeftButton
+        acceptedModifiers: Qt.ShiftModifier
+        enabled: !board.exiting
+        onTranslationChanged: delta => board.panBy(-delta.x, -delta.y)
+    }
+    DragHandler {
+        target: null
+        acceptedButtons: Qt.MiddleButton
+        enabled: !board.exiting
+        onTranslationChanged: delta => board.panBy(-delta.x, -delta.y)
+    }
+
+    MouseArea {
+        id: panArea
+        z: -100
+        anchors.fill: parent
+        acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+        hoverEnabled: true
+        enabled: !board.exiting
+
+        property bool panning: false
+        property real lx: 0
+        property real ly: 0
+
+        onPressed: function (m) {
+            if (board.linkPicking && m.button === Qt.RightButton) {
+                board.cancelLinkPick();
+                m.accepted = true;
+                return;
+            }
+
+            board.cancelZoom();
+
+            if (m.button === Qt.RightButton) {
+                lastClick = Qt.point(m.x, m.y);
+                ctx.popup(m.x, m.y);
+                m.accepted = true;
+            } else if (m.button === Qt.MiddleButton || (m.modifiers & Qt.ShiftModifier)) {
+                board.selectWidget("");
+                panning = true;
+                lx = m.x;
+                ly = m.y;
+                m.accepted = true;
+            }
+        }
+
+        onPositionChanged: function (m) {
+            if (!panning)
+                return;
+            panBy(-(m.x - lx), -(m.y - ly));
+            lx = m.x;
+            ly = m.y;
+        }
+
+        onReleased: function () {
+            panning = false;
+        }
+        onCanceled: panning = false
+
+        onWheel: function (w) {
+            if (!(w.modifiers & Qt.ControlModifier)) {
+                panBy(-w.angleDelta.x / 2, -w.angleDelta.y / 2);
+                w.accepted = true;
+                return;
+            }
+            let dy = (w.angleDelta && w.angleDelta.y !== undefined) ? w.angleDelta.y : 0;
+            if (dy === 0 && w.pixelDelta && w.pixelDelta.y !== undefined)
+                dy = w.pixelDelta.y;
+            if (dy === 0) {
+                w.accepted = true;
+                return;
+            }
+
+            dy = dy * Math.max(0.05, board.zoomSensitivity);
+
+            if (board.zoomCoalesceWheel) {
+                board.queueWheelZoom(dy, w.x, w.y);
+                w.accepted = true;
+                return;
+            }
+
+            const base = Math.pow(1.1, 1.0 / 120.0);
+            const factor = Math.pow(base, dy);
+            board.wheelZoomImmediateAt(factor, w.x, w.y);
+            w.accepted = true;
+        }
+    }
+}

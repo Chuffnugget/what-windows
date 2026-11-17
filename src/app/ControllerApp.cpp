@@ -77,7 +77,7 @@ void Controller::setUiTheme(const QString &name) {
 namespace {
 QStringList normaliseModuleOrder(const QStringList &saved) {
     const QStringList defaults{"beacn", "wallpaper", "icue", "nvidia", "coretemp",
-                               "hwinfo", "custom", "windows", "haweb"};
+                               "hwinfo", "custom", "windows", "haweb", "desktop"};
     QStringList order;
     for (const auto &key : saved)
         if (defaults.contains(key) && !order.contains(key))
@@ -195,7 +195,7 @@ void Controller::setAppUpdate(const QJsonObject &update) {
     publish();
 }
 
-void Controller::handleAppCommand(const QString &session, const QJsonObject &command) {
+void Controller::handleAppCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy) {
     const auto id = command["id"].toString(), action = command["action"].toString();
     const auto args = command["args"].toObject();
     auto reject = [&](const QString &message) { server.replyCommand(session, id, false, message); };
@@ -246,7 +246,12 @@ void Controller::handleAppCommand(const QString &session, const QJsonObject &com
                 server.replyCommand(session, id, false, error);
             }
         };
-        appJob.submit(launch, [this, session, id, lease, generation](const QString &error) {
+        auto launchIfCurrent = [launch, lease, epoch = commandEpoch, generation, startBy] {
+            if (startBy.hasExpired() || !lease->load() || epoch->load() != generation)
+                return QString("Restart cancelled before launch");
+            return launch();
+        };
+        appJob.submit(launchIfCurrent, [this, session, id, lease, generation](const QString &error) {
             appJob.onStatus = {};
             if (!error.isEmpty() || !lease->load() || commandEpoch->load() != generation) {
                 appRestartPending = false;

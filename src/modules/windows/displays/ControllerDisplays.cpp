@@ -155,8 +155,8 @@ void Controller::localDisplayCommand(const QVariantMap &arguments) {
     runDisplayCommand({}, QJsonObject::fromVariantMap(arguments));
 }
 
-void Controller::handleDisplayCommand(const QString &session, const QJsonObject &command) {
-    runDisplayCommand(session, command["args"].toObject(), command["id"].toString());
+void Controller::handleDisplayCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy) {
+    runDisplayCommand(session, command["args"].toObject(), command["id"].toString(), startBy);
 }
 
 void Controller::drainDisplayCommand() {
@@ -175,11 +175,11 @@ void Controller::drainDisplayCommand() {
         publish();
         return;
     }
-    runDisplayCommand(session, args, id);
+    runDisplayCommand(session, args, id, queuedDisplayDeadline);
 }
 
 void Controller::runDisplayCommand(const QString &session, const QJsonObject &args,
-                                   const QString &requestId) {
+                                   const QString &requestId, QDeadlineTimer startBy) {
     const bool local = session.isEmpty();
     const auto operation = args["operation"].toString();
     auto reply = [this, session, requestId, local](bool ok, QString message) {
@@ -190,6 +190,10 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
         emit changed();
         publish();
     };
+    if (startBy.hasExpired()) {
+        reply(false, "Display command deadline expired before dispatch");
+        return;
+    }
     const bool recovery = operation == "revert" || operation == "keep";
     if (!displaysEnabled() && !(local && recovery)) {
         reply(false, "Enable the Displays submodule first");
@@ -209,6 +213,7 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
         queuedDisplaySession = session;
         queuedDisplayId = requestId;
         queuedDisplayEpoch = commandEpoch->load();
+        queuedDisplayDeadline = startBy;
         displayCommandQueued = true;
         emit changed();
         publish();
@@ -337,8 +342,8 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
     emit changed();
     // Read/plan first; persist recovery on the GUI thread before any OS mutation.
     displayJob.submit(
-        [local, lease, operation, epoch, generation, testing, saved, args] {
-            if ((!local && (!lease || !lease->load())) ||
+        [local, lease, operation, epoch, generation, testing, saved, args, startBy] {
+            if (startBy.hasExpired() || (!local && (!lease || !lease->load())) ||
                 (operation != "revert" && epoch->load() != generation))
                 return QJsonObject{{"error", "Display command cancelled"}};
             if (testing)
@@ -355,6 +360,10 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
                 reply(false, plan["error"].toString());
                 return;
             }
+            if (startBy.hasExpired()) {
+                reply(false, "Display command deadline expired before dispatch");
+                return;
+            }
             const auto before = plan["before"].toArray(), wanted = plan["layout"].toArray();
             if (operation != "revert") {
                 displayRollback = before;
@@ -367,8 +376,8 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
                 }
             }
             displayJob.submit(
-                [local, lease, operation, epoch, generation, wanted] {
-                    if ((!local && (!lease || !lease->load())) ||
+                [local, lease, operation, epoch, generation, wanted, startBy] {
+                    if (startBy.hasExpired() || (!local && (!lease || !lease->load())) ||
                         (operation != "revert" && epoch->load() != generation))
                         return QJsonObject{{"error", "Display command cancelled"}};
                     const auto error = Displays::apply(wanted);

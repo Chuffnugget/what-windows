@@ -162,6 +162,7 @@ int main(int argc, char **argv) {
             return startupFailure("WHAT could not load its interface. Reinstall the complete package.\n\n"
                                   + interfaceErrors.join('\n'));
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        controller.desktop->setMainWindow(window);
         // Confirmed shutdown must not ask the extra taskbar-icon windows to close:
         // they deliberately veto ordinary closes and activate WHAT instead. Exit
         // the event loop normally, after the dialog callback has returned; stack
@@ -212,6 +213,20 @@ int main(int argc, char **argv) {
         };
         QObject::connect(manageSensors, &QAction::triggered, &app, openTrayManager);
         QObject::connect(controller.trayManager(), &SensorTrayManager::openRequested, &app, openTrayManager);
+        auto *desktop = controller.desktop;
+        auto *desktopMenu = menu.addMenu("WHAT Desktop");
+        QObject::connect(desktopMenu->addAction("Open Desktop"), &QAction::triggered, desktop, [desktop] { desktop->open(); });
+        QObject::connect(desktopMenu->addAction("Open Windowed"), &QAction::triggered, desktop, [desktop] { desktop->open(true); });
+        QObject::connect(desktopMenu->addAction("Minimise"), &QAction::triggered, desktop, &WhatDesktop::minimise);
+        QObject::connect(desktopMenu->addAction("Close Desktop"), &QAction::triggered, desktop, &WhatDesktop::close);
+        desktopMenu->addSeparator();
+        QObject::connect(desktopMenu->addAction("Desktop Settings"), &QAction::triggered, &app, [window, open] {
+            open();
+            QMetaObject::invokeMethod(window, "openModule", Q_ARG(QVariant, "desktop"));
+        });
+        auto updateDesktopActions = [desktop, desktopMenu] { desktopMenu->menuAction()->setVisible(desktop->enabled()); };
+        QObject::connect(desktop, &WhatDesktop::configurationChanged, &app, updateDesktopActions);
+        updateDesktopActions();
         auto *web = controller.homeAssistantWeb;
         auto *webMenu = menu.addMenu("Home Assistant Web");
         auto *webPage = webMenu->addAction("Inside WHAT");

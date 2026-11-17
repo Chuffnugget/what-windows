@@ -205,7 +205,7 @@ function Write-FileHashes([string]$Directory) {
     $result | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Directory 'SHA256SUMS.json') -Encoding UTF8
 }
 
-function Invoke-QtTests([string]$Executable, [string]$LogPath) {
+function Invoke-QtTests([string]$Executable, [string]$LogPath, [string[]]$Arguments = @()) {
     $previousConsole = $env:QT_ASSUME_STDERR_HAS_CONSOLE
     try {
         # Qt GUI tests otherwise send console logging to the Windows debugger.
@@ -214,7 +214,7 @@ function Invoke-QtTests([string]$Executable, [string]$LogPath) {
         Write-Host "Running $(Split-Path $Executable -Leaf). Full log: $LogPath"
         # Qt counts informational messages towards its default warning cap too.
         # Keep later warnings visible even when the suite logs many module starts.
-        Invoke-Checked $Executable @('-v1', '-maxwarnings', '0', '-o', "$LogPath,txt", '-o', '-,txt') | ForEach-Object {
+        Invoke-Checked $Executable (@('-v1', '-maxwarnings', '0', '-o', "$LogPath,txt", '-o', '-,txt') + $Arguments) | ForEach-Object {
             if ($_ -match '^INFO.*entering$|^PASS\s|^FAIL!|^QFATAL|^SKIP\s|^Totals:') { Write-Host $_ }
         }
     } catch {

@@ -1,4 +1,5 @@
 #include "app/SettingsStore.h"
+#include "DesktopIconOptions.h"
 #include "TaskbarIconManager.h"
 #include "SensorTrayManager.h"
 #include "TaskbarIcon.h"
@@ -24,6 +25,7 @@ QVariantMap defaults(const QString &id, const QString &name) {
     return {{"id", id},
             {"name", name},
             {"sensor", ""},
+            {"source", ""},
             {"image", ""},
             {"foreground", "#ff66caff"},
             {"background", "#00000000"},
@@ -71,6 +73,8 @@ public:
         windowIdentity(reinterpret_cast<HWND>(winId()), {}, true);
     }
 
+private:
+    bool activationQueued = false;
 protected:
     bool nativeEvent(const QByteArray &type, void *message, qintptr *result) override {
         auto *msg = static_cast<MSG *>(message);
@@ -85,11 +89,13 @@ protected:
         if ((msg->message == WM_SYSCOMMAND &&
              (command == SC_RESTORE || command == SC_MAXIMIZE || command == SC_MINIMIZE)) ||
             (msg->message == WM_ACTIVATE && LOWORD(msg->wParam) != WA_INACTIVE)) {
-            if (activate)
+            if (activate && !activationQueued) {
+                activationQueued = true;
                 QTimer::singleShot(0, this, [this] {
-                    if (activate)
-                        activate();
+                    activationQueued = false;
+                    if (activate) activate();
                 });
+            }
             *result = 0;
             return true;
         }
@@ -109,6 +115,7 @@ TaskbarIconManager::TaskbarIconManager(const QString &file, bool testing, QObjec
       renderer([](const IconRenderer::Request &r, int size) {
           return SensorTrayManager::render(r.text, r.style, size);
       }) {
+    desktopEnabled_ = settings.value("modules/desktop/enabled", false).toBool();
     renderer.ready = [this] { refresh(); };
     configuration << defaults("main", "WHAT App Icon");
     QSet<QString> seen;
@@ -128,6 +135,7 @@ TaskbarIconManager::TaskbarIconManager(const QString &file, bool testing, QObjec
         QFont font;
         if (font.fromString(row["font"].toString()))
             clean["font"] = font.toString();
+        DesktopIconOptions::read(clean, row);
         if (id == "main") {
             clean["name"] = "WHAT App Icon";
             configuration[0] = clean;
@@ -186,9 +194,10 @@ void TaskbarIconManager::setSensor(const QString &id, const QString &sensor) {
         if (entry["id"] != id)
             continue;
         entry["image"] = "";
+        if (DesktopIconOptions::isDesktop(entry)) entry["symbol"] = "";
         entry["sensor"] = sensor;
         entry["source"] = readings[sensor]["source"];
-        if (id != "main")
+        if (id != "main" && !DesktopIconOptions::isDesktop(entry))
             entry["name"] = readings[sensor]["name"];
         configuration[i] = entry;
         save();
@@ -273,8 +282,17 @@ void TaskbarIconManager::importImage(const QString &id, bool adding) {
                 configuration << row;
                 save();
             } else {
-                change(id, "sensor", "");
-                change(id, "image", result["image"]);
+                for (qsizetype i = 0; i < configuration.size(); ++i) {
+                    auto entry = configuration[i].toMap();
+                    if (entry["id"] != id) continue;
+                    if (DesktopIconOptions::isDesktop(entry)) entry["symbol"] = "";
+                    entry["sensor"] = "";
+                    entry["source"] = "";
+                    entry["image"] = result["image"];
+                    configuration[i] = entry;
+                    save();
+                    return;
+                }
             }
         });
 }
@@ -300,7 +318,7 @@ void TaskbarIconManager::resetStyle(const QString &id) {
 
 void TaskbarIconManager::openPanel(const QString &id) {
     if (panels.contains(id))
-        emit openRequested();
+        activate(id);
 }
 
 void TaskbarIconManager::save() {
@@ -341,7 +359,10 @@ void TaskbarIconManager::refresh() {
         const auto sensor = style["sensor"].toString();
         const auto row = readings.value(sensor, {{"name", style["name"]}, {"source", style["source"]}, {"available", false}});
         const auto text = sensor.isEmpty() ? QString() : SensorTrayManager::compact(row);
-        const auto tip = sensor.isEmpty() ? style["name"].toString() : SensorTrayManager::tooltip(row);
+        auto tip = sensor.isEmpty() ? style["name"].toString() : SensorTrayManager::tooltip(row);
+        const bool desktop = DesktopIconOptions::isDesktop(style);
+        const bool active = !desktop || desktopEnabled_;
+        if (desktop) tip += "\n" + DesktopIconOptions::description(style);
         keep.insert(id);
         QString preview;
         const auto artwork = renderer.get({id, text, style, {16, 24, 32, 48, 64, 128, 256}, browsing});
@@ -367,13 +388,15 @@ void TaskbarIconManager::refresh() {
         if (refreshPending)
             return;
         QString error;
-        if (id != "main" && !testMode && cachedIcons.contains(id)) {
+        if (!active && panels.contains(id)) delete panels.take(id);
+        if (!active) error = "Enable WHAT Desktop in Modules to use this icon.";
+        if (active && id != "main" && !testMode && cachedIcons.contains(id)) {
             auto *panel = static_cast<SensorPanel *>(panels.value(id));
             if (!panel) {
                 panel = new SensorPanel;
                 panels[id] = panel;
                 panel->setObjectName("taskbarPanel_" + id);
-                panel->activate = [this] { emit openRequested(); };
+                panel->activate = [this, id] { activate(id); };
                 const auto profile =
                     QCryptographicHash::hash(settings.fileName().toUtf8(), QCryptographicHash::Sha256)
                         .toHex()
@@ -407,5 +430,54 @@ void TaskbarIconManager::refresh() {
     if (displayValues != next) {
         displayValues = next;
         emit valuesChanged();
+    }
+}
+
+QVariantList TaskbarIconManager::desktopActions() const { return DesktopIconOptions::actions(); }
+void TaskbarIconManager::setDesktopEnabled(bool enabled) {
+    if (desktopEnabled_ == enabled) return;
+    desktopEnabled_ = enabled;
+
+    refresh();
+    emit desktopEnabledChanged();
+}
+QString TaskbarIconManager::addDesktop() {
+    if (!desktopEnabled_ || configuration.size() >= 33) return {};
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto entry = defaults(id, "WHAT Desktop");
+    DesktopIconOptions::initialise(entry);
+    configuration << entry;
+    save();
+    return id;
+}
+void TaskbarIconManager::setDesktopAction(const QString &id, const QString &action) {
+    if (!DesktopIconOptions::validAction(action)) return;
+    for (const auto &value : configuration)
+        if (value.toMap()["id"] == id && DesktopIconOptions::isDesktop(value.toMap())) {
+            change(id, "action", action);
+            return;
+        }
+}
+void TaskbarIconManager::restoreDesktopGrid(const QString &id) {
+    for (qsizetype i = 0; i < configuration.size(); ++i) {
+        auto entry = configuration[i].toMap();
+        if (entry["id"] != id || !DesktopIconOptions::isDesktop(entry)) continue;
+        entry["sensor"] = "";
+        entry["source"] = "";
+        entry["image"] = "";
+        entry["symbol"] = "grid";
+        configuration[i] = entry;
+        save();
+        return;
+    }
+}
+void TaskbarIconManager::activate(const QString &id) {
+    for (const auto &value : configuration) {
+        const auto entry = value.toMap();
+        if (entry["id"] != id) continue;
+        if (DesktopIconOptions::isDesktop(entry)) {
+            if (desktopEnabled_) emit desktopActionRequested(DesktopIconOptions::action(entry));
+        } else emit openRequested();
+        return;
     }
 }

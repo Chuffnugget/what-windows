@@ -1,4 +1,5 @@
 #pragma once
+#include <QDeadlineTimer>
 #include "core/BackgroundWorker.h"
 #include <QJsonArray>
 #include <QJsonObject>
@@ -15,7 +16,8 @@ public:
     void setPermitted(bool enabled);
     void prepareActivation();
     void send(QJsonObject args, QString request, std::shared_ptr<std::atomic_bool> lease,
-              QString installation, std::shared_ptr<std::atomic_bool> installationLease);
+              QString installation, std::shared_ptr<std::atomic_bool> installationLease,
+              QDeadlineTimer startBy = QDeadlineTimer::Forever);
     QJsonObject state() const;
 signals:
     void completed(QString request, bool ok, QString message);

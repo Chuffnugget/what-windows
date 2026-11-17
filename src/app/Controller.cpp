@@ -117,6 +117,11 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
     connect(homeAssistantWeb, &HomeAssistantWeb::configurationChanged, this, &Controller::changed);
     connect(homeAssistantWeb, &HomeAssistantWeb::browserChanged, this, &Controller::changed);
     connect(homeAssistantWeb, &HomeAssistantWeb::diagnostic, this, &Controller::log);
+    desktop = new WhatDesktop(settings, directory, testMode, this);
+    connect(desktop, &WhatDesktop::configurationChanged, this, &Controller::scheduleSettingsFlush);
+    connect(desktop, &WhatDesktop::configurationChanged, this, &Controller::changed);
+    connect(desktop, &WhatDesktop::stateChanged, this, &Controller::changed);
+    connect(desktop, &WhatDesktop::diagnostic, this, &Controller::log);
     savedColours = new ColourPalette(settings, this);
     connect(savedColours, &ColourPalette::changed, this, &Controller::scheduleSettingsFlush);
     appClock.start();
@@ -141,6 +146,11 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
     metadataTimer.setInterval(500);
     connect(&metadataTimer, &QTimer::timeout, this, &Controller::persistCatalog);
     sensorTray = new SensorTrayManager(settings.fileName(), testing, this);
+    sensorTray->setDesktopEnabled(desktop->enabled());
+    connect(desktop, &WhatDesktop::configurationChanged, sensorTray, [this] {
+        sensorTray->setDesktopEnabled(desktop->enabled());
+    });
+    connect(sensorTray, &SensorTrayManager::desktopActionRequested, desktop, &WhatDesktop::performIconAction);
     connect(sensorTray, &SensorTrayManager::configurationChanged, this, &Controller::scheduleSettingsFlush);
     connect(sensorTray->taskbarIcons(), &TaskbarIconManager::configurationChanged, this,
             &Controller::scheduleSettingsFlush);
@@ -148,11 +158,13 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
         QSet<QString> trayIds;
         for (auto item : sensorTray->entries()) {
             const auto row = item.toMap();
+            if (row["target"] == "desktop" && !desktop->enabled()) continue;
             const auto sensor = row.value("sensor", row["id"]).toString();
             if (!sensor.isEmpty())
                 trayIds.insert(sensor);
         }
         for (auto item : sensorTray->taskbarIcons()->entries()) {
+            if (item.toMap()["target"] == "desktop" && !desktop->enabled()) continue;
             const auto sensor = item.toMap()["sensor"].toString();
             if (!sensor.isEmpty())
                 trayIds.insert(sensor);
@@ -536,6 +548,8 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
 Controller::~Controller() {
     delete optionalWindows;
     optionalWindows = nullptr;
+    delete desktop;
+    desktop = nullptr;
     // The browser's final PiP position still needs the live settings object.
     homeAssistantWeb->disconnect(this);
     delete homeAssistantWeb;

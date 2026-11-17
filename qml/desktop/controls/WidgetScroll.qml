@@ -1,0 +1,26 @@
+import QtQuick
+import QtQuick.Controls.Basic
+
+ScrollView {
+    id: scroll
+    objectName: "widgetScroll"
+    contentWidth: availableWidth
+    clip: true
+    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+    ScrollBar.vertical: ScrollBar {
+        id: bar
+        objectName: "widgetScrollBar"
+        policy: ScrollBar.AsNeeded
+        visible: scroll.contentHeight > scroll.availableHeight + 1
+        parent: scroll
+        x: scroll.width - width
+        height: scroll.availableHeight
+        implicitWidth: 10
+        padding: 2
+        contentItem: Rectangle {
+            implicitWidth: 6
+            implicitHeight: Theme.controlHeight
+            color: bar.pressed ? Theme.accent : Theme.outlineStrong
+        }
+    }
+}

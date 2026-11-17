@@ -9,6 +9,7 @@ Button {
     ToolTip.timeout: Theme.toolTipTimeout
     ToolTip.visible: hovered && ToolTip.text.length > 0
     property string glyph: ""
+    property url iconSource: ""
     property bool selected: false
     property bool iconOnly: false
     property real textExpansion: iconOnly ? 0 : 1
@@ -56,6 +57,7 @@ Button {
                 * (1 - button.textExpansion)
             width: 22
             height: parent.height
+            visible: !button.iconSource.toString().length
             text: button.glyph
             color: button.selected ? Theme.accent : Theme.muted
             font.family: "Segoe UI Symbol"
@@ -68,6 +70,16 @@ Button {
                 - glyphFont.ascent - glyphMetrics.tightBoundingRect.y
             horizontalAlignment: Text.AlignLeft
             verticalAlignment: Text.AlignTop
+        }
+
+        Image {
+            x: navigationGlyph.x
+            anchors.verticalCenter: parent.verticalCenter
+            width: 22
+            height: 22
+            source: button.iconSource
+            sourceSize: Qt.size(66, 66)
+            fillMode: Image.PreserveAspectFit
         }
 
         Label {

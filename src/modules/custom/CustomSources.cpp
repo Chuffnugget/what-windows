@@ -52,7 +52,7 @@ QJsonObject failure(const QString &message) {
 }
 
 QJsonValue collect(const QJsonObject &d, const std::function<bool()> &cancelled, QString &error,
-                   QJsonObject &execution) {
+                   QJsonObject &execution, QDeadlineTimer startBy) {
     const auto source = d["source"].toString(), target = d["target"].toString();
     if (source == "process") {
         const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -158,7 +158,7 @@ QJsonValue collect(const QJsonObject &d, const std::function<bool()> &cancelled,
                            {"command", command},
                            {"timeout", d["timeout"].toInt(10)},
                            {"leave_running", d["mode"] == "action" && d["leave_running"].toBool()}},
-                          cancelled);
+                          cancelled, {}, startBy);
     // Kept in the local preview/status only, never in published sensor metadata.
     execution = result;
     if (result.contains("error") || result["timed_out"].toBool() || result["cancelled"].toBool() ||
@@ -245,7 +245,10 @@ QString CustomSources::validate(const QJsonObject &d) {
     return {};
 }
 
-QJsonObject CustomSources::run(const QJsonObject &d, const std::function<bool()> &cancelled) try {
+QJsonObject CustomSources::run(const QJsonObject &d, const std::function<bool()> &cancelled,
+                               QDeadlineTimer startBy) try {
+    if (startBy.hasExpired())
+        return failure("Command deadline expired before launch");
     const auto invalid = validate(d);
     if (!invalid.isEmpty())
         return failure(invalid);
@@ -253,7 +256,7 @@ QJsonObject CustomSources::run(const QJsonObject &d, const std::function<bool()>
     clock.start();
     QString error;
     QJsonObject execution;
-    auto value = cancelled() ? QJsonValue() : collect(d, cancelled, error, execution);
+    auto value = cancelled() ? QJsonValue() : collect(d, cancelled, error, execution, startBy);
     if (cancelled())
         error = "Execution cancelled";
     QJsonObject result{{"ok", error.isEmpty()},

@@ -247,15 +247,18 @@ try {
 
 # Run the real installer validation, stopping before hashing or invoking build tools.
 Copy-Item -LiteralPath "$root/scripts/Build-Installers.ps1" -Destination "$fixture/scripts" -Force
+Copy-Item -LiteralPath "$root/scripts/Release.Stage.ps1", "$root/scripts/Test-ReleaseRuntime.ps1" -Destination "$fixture/scripts"
 Add-Content -LiteralPath "$fixture/scripts/Release.Common.ps1" -Value 'function Get-SourceHashes { throw "PACKAGING_GATE_ACCEPTED" }'
 Set-Content -LiteralPath "$fixture/scripts/Test-RuntimeArchitecture.ps1" -Value 'param($Runtime, $Architecture)'
 $gateCases = @(
     @{ Architecture='x64'; Tests='passed'; Accepted=$true },
     @{ Architecture='x64'; Tests='pending'; Accepted=$false },
     @{ Architecture='x64'; Tests='failed'; Accepted=$false },
+    @{ Architecture='x64'; Tests='running'; Accepted=$false },
     @{ Architecture='arm64'; Tests='passed'; Accepted=$true },
     @{ Architecture='arm64'; Tests='pending'; Accepted=$true },
     @{ Architecture='arm64'; Tests='failed'; Accepted=$false },
+    @{ Architecture='arm64'; Tests='running'; Accepted=$false },
     @{ Architecture='arm64'; Tests='pending'; Version='0.0.0'; Accepted=$false },
     @{ Architecture='arm64'; Tests='pending'; StateArchitecture='x64'; Accepted=$false }
 )
@@ -278,6 +281,30 @@ try {
         }
     }
     Write-Host "PASS: $($gateCases.Count) installer runtime-test gate cases."
+
+    # The existing source-hash stub throws at a deterministic point in a genuine re-test.
+    $stage = (Resolve-Path "$fixture/build").Path
+    $stageRecord = Join-Path $stage 'release.json'
+    $latestRecord = Join-Path $stage 'latest-release.json'
+    $passed = @{ version='0.1.0'; architecture='x64'; tests='passed'; release=$stage; runtime="$stage/portable" }
+    $passed | ConvertTo-Json | Set-Content -LiteralPath $stageRecord
+    Copy-Item -LiteralPath $stageRecord -Destination $latestRecord -Force
+    $failed = $false
+    try { & "$fixture/scripts/Test-ReleaseRuntime.ps1" -ReleaseDirectory $stage }
+    catch { $failed = $_.Exception.Message -eq 'PACKAGING_GATE_ACCEPTED' }
+    if (!$failed) { throw 'The runtime validation fixture did not reach its controlled failure.' }
+    foreach ($file in @($stageRecord, $latestRecord)) {
+        if ((Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).tests -ne 'failed') {
+            throw "A failed re-test left stale validation in $file."
+        }
+    }
+    # Simulate an older build locator that still contains a passing result.
+    $passed | ConvertTo-Json | Set-Content -LiteralPath $latestRecord
+    $failure = ''
+    try { & "$fixture/scripts/Build-Installers.ps1" -Architecture x64 }
+    catch { $failure = $_.Exception.Message }
+    if ($failure -notlike 'Release runtime tests have not passed*') { throw "Stale locator accepted: $failure" }
+    Write-Host 'PASS: failed runtime re-test invalidates the stage and prevents packaging from a stale locator.'
 } finally {
     $env:GITHUB_REF_TYPE = $oldRefType
 }

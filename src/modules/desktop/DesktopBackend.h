@@ -1,0 +1,75 @@
+#pragma once
+#include <QObject>
+#include <QJsonObject>
+#include "DesktopIconLibrary.h"
+#include <QColor>
+#include <QUrl>
+#include <QString>
+#include <QVariant>
+#include <QStringList>
+#include <QVariantMap>
+
+class DesktopSettingsStore;
+
+class DesktopBackend : public QObject {
+    Q_OBJECT
+    Q_PROPERTY(DesktopIconLibrary* iconLibrary READ iconLibrary CONSTANT)
+    Q_PROPERTY(QColor accentColor READ accentColor NOTIFY accentColorChanged)
+    Q_PROPERTY(QUrl widgetSettingsFile READ widgetSettingsFile CONSTANT)
+    Q_PROPERTY(QStringList profileNames READ listProfiles NOTIFY profilesChanged)
+    Q_PROPERTY(bool transferBusy READ transferBusy NOTIFY transferBusyChanged)
+    Q_PROPERTY(int maximumProfileNameLength READ maximumProfileNameLength CONSTANT)
+    Q_PROPERTY(QString lastError READ lastError NOTIFY persistenceError)
+
+public:
+    explicit DesktopBackend(QObject* parent=nullptr, const QString &dataDirectory = {});
+
+
+    DesktopIconLibrary *iconLibrary() { return &iconLibrary_; }
+    QColor accentColor() const;
+
+    // Existing API used by current QML
+    Q_INVOKABLE bool saveSetting(const QString& key, const QVariant& value);
+    Q_INVOKABLE QVariant loadSetting(const QString& key, const QVariant& def=QVariant()) const;
+
+    // NEW: snapshot of active profile settings (all non-global keys)
+    Q_INVOKABLE QVariantMap currentProfileSettings() const;
+
+    QUrl widgetSettingsFile() const;
+    QString lastError() const;
+    Q_INVOKABLE bool flushPendingWrites();
+    Q_INVOKABLE bool queueProfileSave(const QString &name, const QVariantMap &document);
+
+    // Profiles API (stored as *.yaml in app data)
+    Q_INVOKABLE QString profilesDir() const;
+    Q_INVOKABLE QString sanitizeProfileName(const QString &name) const;
+    Q_INVOKABLE QStringList listProfiles() const;
+    Q_INVOKABLE bool saveProfile(const QString& profileName, const QVariantMap& profileData);
+    Q_INVOKABLE QVariantMap loadProfile(const QString& profileName) const;
+    Q_INVOKABLE bool deleteProfile(const QString& profileName);
+
+    bool transferBusy() const { return transferBusy_; }
+    int maximumProfileNameLength() const;
+    Q_INVOKABLE bool duplicateProfile(const QString &source, const QString &name, bool rename = false);
+    Q_INVOKABLE void exportProfile(const QString &name, QString path = {});
+    Q_INVOKABLE void importProfile(QString path = {});
+signals:
+    void profilesChanged();
+    void transferBusyChanged();
+    void transferResult(const QString &message, bool success);
+    void profileSnapshotRequested();
+    void profileAboutToChange(const QString &oldName, const QString &newName);
+    void persistenceError(const QString &message);
+
+    void accentColorChanged();
+
+    // lets QML react instantly when settings are changed (incl. by profile loads)
+    void settingsChanged(const QString& key, const QVariant& value);
+
+private:
+    bool transferBusy_ = false;
+    bool acceptImportedProfile(QJsonObject profile, QString &error);
+    QString applyProfileCopy(QJsonObject profile, const QString &source, const QString &name, bool rename);
+    DesktopIconLibrary iconLibrary_;
+    DesktopSettingsStore* settings_ = nullptr;
+};

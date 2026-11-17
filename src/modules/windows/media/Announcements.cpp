@@ -301,7 +301,7 @@ QJsonObject Announcements::state() const {
 }
 
 void Announcements::execute(QString action, QJsonObject args, QString request,
-                            std::shared_ptr<std::atomic_bool> connection) {
+                            std::shared_ptr<std::atomic_bool> connection, QDeadlineTimer startBy) {
     auto error = validate(action, args);
     if (error.isEmpty() && !permitted)
         error = "Enable Speech and Audio from Home Assistant in Windows module settings";
@@ -317,9 +317,9 @@ void Announcements::execute(QString action, QJsonObject args, QString request,
             emit completed(request, false, "Windows could not prepare speech or audio");
     };
     worker.submit(
-        [state = native, action, args, connection, token = epoch, generation, testMode = testing] {
+        [state = native, action, args, connection, token = epoch, generation, testMode = testing, startBy] {
             const auto cancelled = [=] {
-                return token->load() != generation || (connection && !connection->load());
+                return startBy.hasExpired() || token->load() != generation || (connection && !connection->load());
             };
             if (cancelled())
                 return QString("Announcement cancelled");

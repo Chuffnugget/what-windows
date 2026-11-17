@@ -1,4 +1,5 @@
 #include "app/SettingsStore.h"
+#include "DesktopIconOptions.h"
 #include "SensorTrayManager.h"
 #include "TrayUi.h"
 #include <QJsonDocument>
@@ -16,6 +17,9 @@
 #include <QCursor>
 #include <QTimer>
 #include <cmath>
+#include <QElapsedTimer>
+#include <QApplication>
+#include "modules/desktop/DesktopIconLibrary.h"
 
 namespace {
 QString unit(const QVariantMap &reading) {
@@ -44,6 +48,7 @@ QVariantMap defaults(QString id, QString name) {
 QVariantMap mainDefaults() {
     auto row = defaults("main", "WHAT System Tray Icon");
     row["sensor"] = "";
+    row["source"] = "";
     row["image"] = "";
     return row;
 }
@@ -61,6 +66,7 @@ void readStyle(QVariantMap &clean, const QVariantMap &row) {
 
 SensorTrayManager::SensorTrayManager(const QString &file, bool testing, QObject *parent)
     : QObject(parent), settings(file, SettingsStore::format()), testMode(testing) {
+    desktopEnabled_ = settings.value("modules/desktop/enabled", false).toBool();
     renderer.ready = [this] { refresh(); };
     pickerJob.onStatus = [this](QString error) {
         if (error.isEmpty() || !pickerActive)
@@ -72,6 +78,7 @@ SensorTrayManager::SensorTrayManager(const QString &file, bool testing, QObject 
     };
     taskbar = new TaskbarIconManager(file, testing, this);
     connect(taskbar, &TaskbarIconManager::openRequested, this, &SensorTrayManager::openRequested);
+    connect(taskbar, &TaskbarIconManager::desktopActionRequested, this, &SensorTrayManager::desktopActionRequested);
     auto primary = mainDefaults();
     const auto stored =
         QJsonDocument::fromJson(settings.value("tray/main").toByteArray()).object().toVariantMap();
@@ -88,6 +95,7 @@ SensorTrayManager::SensorTrayManager(const QString &file, bool testing, QObject 
             continue;
         auto clean = defaults(id, row["name"].toString().left(255));
         readStyle(clean, row);
+        DesktopIconOptions::read(clean, row);
         configuration << clean;
         seen.insert(id);
     }
@@ -148,6 +156,22 @@ QString SensorTrayManager::tooltip(const QVariantMap &reading) {
 
 QImage SensorTrayManager::render(const QString &text, const QVariantMap &style, int size) {
     if (style.contains("sensor") && style["sensor"].toString().isEmpty()) {
+        if (style["symbol"] == "grid" && DesktopIconOptions::isDesktop(style)) {
+            // Reuse the bundled MDI paths, rasterised by IconRenderer's worker.
+            const auto path = DesktopIconLibrary::pathForWorker("mdi:view-grid");
+            auto svg = QString("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path fill=\"%1\" d=\"%2\"/></svg>")
+                .arg(QColor(style["foreground"].toString()).name(QColor::HexRgb), path).toUtf8();
+            QImage image(size, size, QImage::Format_ARGB32_Premultiplied);
+            image.fill(QColor(style["background"].toString()));
+            QPainter painter(&image);
+            painter.setOpacity(QColor(style["foreground"].toString()).alphaF());
+            QBuffer buffer(&svg);
+            buffer.open(QIODevice::ReadOnly);
+            QImageReader reader(&buffer, "SVG");
+            reader.setScaledSize(QSize(size, size));
+            painter.drawImage(0, 0, reader.read());
+            return image;
+        }
         QImage image;
         if (!style["image"].toString().isEmpty())
             image.loadFromData(QByteArray::fromBase64(style["image"].toString().toLatin1()), "PNG");
@@ -291,14 +315,18 @@ void SensorTrayManager::attachMainTray(QSystemTrayIcon *icon) {
 }
 
 void SensorTrayManager::setSensor(const QString &id, const QString &sensor) {
-    if (id != "main" || !readings.contains(sensor))
+    if (!readings.contains(sensor)) return;
+    for (qsizetype i = 0; i < configuration.size(); ++i) {
+        auto entry = configuration[i].toMap();
+        if (entry["id"] != id || (id != "main" && !DesktopIconOptions::isDesktop(entry))) continue;
+        entry["sensor"] = sensor;
+        entry["source"] = readings[sensor]["source"];
+        entry["image"] = "";
+        if (DesktopIconOptions::isDesktop(entry)) entry["symbol"] = "";
+        configuration[i] = entry;
+        save();
         return;
-    auto primary = configuration[0].toMap();
-    primary["sensor"] = sensor;
-    primary["source"] = readings[sensor]["source"];
-    primary["image"] = "";
-    configuration[0] = primary;
-    save();
+    }
 }
 
 QString SensorTrayManager::selectImageFile() {
@@ -329,7 +357,10 @@ QVariantMap SensorTrayManager::readImageFile(const QString &path) {
 }
 
 void SensorTrayManager::chooseImage(const QString &id) {
-    if (id != "main" || (imageJob && imageJob->isRunning()))
+    const auto editable = std::any_of(configuration.cbegin(), configuration.cend(), [&](const auto &value) {
+        return value.toMap()["id"] == id && (id == "main" || DesktopIconOptions::isDesktop(value.toMap()));
+    });
+    if (!editable || (imageJob && imageJob->isRunning()))
         return;
     const auto path = selectImageFile();
     if (path.isEmpty())
@@ -343,7 +374,7 @@ void SensorTrayManager::chooseImage(const QString &id) {
             emit valuesChanged();
         }
     };
-    imageJob->submit([path] { return readImageFile(path); }, [this, generation](QVariantMap result) {
+    imageJob->submit([path] { return readImageFile(path); }, [this, id, generation](QVariantMap result) {
         // A reset or a new sensor selection must win over an in-flight import.
         if (generation != imageGeneration)
             return;
@@ -351,11 +382,16 @@ void SensorTrayManager::chooseImage(const QString &id) {
         emit valuesChanged();
         if (!result.contains("image"))
             return;
-        auto primary = configuration[0].toMap();
-        primary["sensor"] = "";
-        primary["image"] = result["image"];
-        configuration[0] = primary;
-        save();
+        for (qsizetype i = 0; i < configuration.size(); ++i) {
+            auto entry = configuration[i].toMap();
+            if (entry["id"] != id) continue;
+            entry["sensor"] = "";
+            if (DesktopIconOptions::isDesktop(entry)) entry["symbol"] = "";
+            entry["image"] = result["image"];
+            configuration[i] = entry;
+            save();
+            return;
+        }
     });
 }
 
@@ -467,29 +503,43 @@ void SensorTrayManager::refresh() {
     for (auto item : configuration) {
         auto s = item.toMap();
         const auto id = s["id"].toString();
-        keep.insert(id);
+        const bool desktop = DesktopIconOptions::isDesktop(s);
+        const bool active = !desktop || desktopEnabled_;
+        if (active) keep.insert(id);
         const auto sensor = s.value("sensor", id).toString();
         auto row = readings.value(sensor, {{"name", s["name"]}, {"source", s["source"]}, {"available", false}});
         auto text = sensor.isEmpty() ? QString() : compact(row),
-             tip = sensor.isEmpty() ? mainToolTip : tooltip(row);
+             tip = sensor.isEmpty() ? (desktop ? s["name"].toString() : mainToolTip) : tooltip(row);
+        if (desktop) tip += "\n" + DesktopIconOptions::description(s);
         QString preview;
         auto *icon = icons.value(id);
-        if (id != "main" && !testMode && !icon) {
+        if (active && id != "main" && !testMode && !icon) {
             icon = new NativeSensorIcon(settings.fileName(), id, this);
             icons[id] = icon;
-            icon->activated = [this](auto reason) {
+            icon->activated = [this, id, lastClick = QElapsedTimer{}](auto reason) mutable {
                 if (reason == QSystemTrayIcon::Context && contextMenu)
                     popupWhatTrayMenu(contextMenu);
-                else if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick)
-                    emit openRequested();
+                else if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+                    // A native double-click also sends select notifications. Run
+                    // one action, so Toggle cannot hide and immediately reopen.
+                    if (lastClick.isValid() && lastClick.elapsed() < QApplication::doubleClickInterval()) return;
+                    lastClick.start();
+                    activate(id);
+                }
             };
+            // Register in configuration order, before asynchronous artwork completes.
+            // Keep this GUID/notification entry alive when replacing its pixels.
+            icon->setIcon(QIcon(":/assets/app-icon.ico"));
+            icon->setToolTip(tip);
+            icon->show();
             icon->statusChanged = [this] { refresh(); };
         }
         const auto sizes = id == "main" ? QList<int>{16, 24, 32, 48, 64, 128, 256} : QList<int>{16, 32, 48};
         const auto artwork = renderer.get({id, text, s, sizes, browsing});
         if (artwork) {
             preview = artwork->preview;
-            if (!rendered.contains(id) || rendered.value(id) != text) {
+            const bool hasTarget = icon || (id == "main" && mainTray);
+            if (hasTarget && (!rendered.contains(id) || rendered.value(id) != text)) {
                 QIcon image;
                 for (const auto &pixels : artwork->images)
                     image.addPixmap(QPixmap::fromImage(pixels));
@@ -507,14 +557,14 @@ void SensorTrayManager::refresh() {
         if (icon) {
             if (icon->toolTip() != tip)
                 icon->setToolTip(tip);
-            if (!icon->isVisible() && !icon->icon().isNull())
+            if (active && !icon->isVisible() && !icon->icon().isNull())
                 icon->show();
         }
         next[id] = QVariantMap{{"text", text},
                                {"module", sensor.isEmpty() ? QString() : moduleName(row["source"].toString())},
                                {"tooltip", tip},
                                {"preview", preview},
-                               {"error", icon ? icon->error() : QString{}}};
+                               {"error", !active ? QString("Enable WHAT Desktop in Modules to use this icon.") : icon ? icon->error() : QString{}}};
     }
     for (const auto &id : icons.keys())
         if (!keep.contains(id)) {
@@ -523,9 +573,60 @@ void SensorTrayManager::refresh() {
             icon->deleteLater();
             rendered.remove(id);
         }
-    renderer.retain(keep);
+    QSet<QString> saved;
+    for (const auto &entry : configuration) saved.insert(entry.toMap()["id"].toString());
+    renderer.retain(saved);
     if (displayValues != next) {
         displayValues = next;
         emit valuesChanged();
+    }
+}
+
+QVariantList SensorTrayManager::desktopActions() const { return DesktopIconOptions::actions(); }
+void SensorTrayManager::setDesktopEnabled(bool enabled) {
+    if (desktopEnabled_ == enabled) return;
+    desktopEnabled_ = enabled;
+    taskbar->setDesktopEnabled(enabled);
+    refresh();
+    emit desktopEnabledChanged();
+}
+QString SensorTrayManager::addDesktop() {
+    if (!desktopEnabled_ || configuration.size() >= 65) return {};
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto entry = defaults(id, "WHAT Desktop");
+    DesktopIconOptions::initialise(entry);
+    configuration << entry;
+    save();
+    return id;
+}
+void SensorTrayManager::setDesktopAction(const QString &id, const QString &action) {
+    if (!DesktopIconOptions::validAction(action)) return;
+    for (const auto &value : configuration)
+        if (value.toMap()["id"] == id && DesktopIconOptions::isDesktop(value.toMap())) {
+            style(id, "action", action);
+            return;
+        }
+}
+void SensorTrayManager::restoreDesktopGrid(const QString &id) {
+    for (qsizetype i = 0; i < configuration.size(); ++i) {
+        auto entry = configuration[i].toMap();
+        if (entry["id"] != id || !DesktopIconOptions::isDesktop(entry)) continue;
+        entry["sensor"] = "";
+        entry["source"] = "";
+        entry["image"] = "";
+        entry["symbol"] = "grid";
+        configuration[i] = entry;
+        save();
+        return;
+    }
+}
+void SensorTrayManager::activate(const QString &id) {
+    for (const auto &value : configuration) {
+        const auto entry = value.toMap();
+        if (entry["id"] != id) continue;
+        if (DesktopIconOptions::isDesktop(entry)) {
+            if (desktopEnabled_) emit desktopActionRequested(DesktopIconOptions::action(entry));
+        } else emit openRequested();
+        return;
     }
 }

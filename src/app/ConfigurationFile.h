@@ -3,7 +3,7 @@
 #include <QSettings>
 
 namespace ConfigurationFile {
-constexpr qint64 maximumBytes = 4 * 1024 * 1024;
+constexpr qint64 maximumBytes = 32 * 1024 * 1024;
 
 struct Result {
     QJsonObject values;
@@ -12,7 +12,7 @@ struct Result {
 };
 
 bool permission(const QString &key);
-QJsonObject snapshot(QSettings &settings);
+QJsonObject snapshot(QSettings &settings, QString *error = nullptr);
 QByteArray encode(const QJsonObject &values);
 Result decode(const QByteArray &data);
 Result read(const QString &path);

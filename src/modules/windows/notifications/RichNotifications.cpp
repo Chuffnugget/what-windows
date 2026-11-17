@@ -471,7 +471,8 @@ void RichNotifications::activateForTesting(const QString &installation, const QS
 }
 
 void RichNotifications::send(QJsonObject args, QString request, std::shared_ptr<std::atomic_bool> lease,
-                             QString installation, std::shared_ptr<std::atomic_bool> installationLease) {
+                             QString installation, std::shared_ptr<std::atomic_bool> installationLease,
+                             QDeadlineTimer startBy) {
     auto error = validate(args);
     quint64 generation;
     {
@@ -491,10 +492,10 @@ void RichNotifications::send(QJsonObject args, QString request, std::shared_ptr<
             emit completed(request, false, "Windows could not display the notification");
     };
     worker.submit(
-        [state = native, args, lease, installation, installationLease, generation, testMode = testing] {
+        [state = native, args, lease, installation, installationLease, generation, testMode = testing, startBy] {
             const auto cancelled = [=] {
                 QMutexLocker lock(&state->mailbox->mutex);
-                return !state->mailbox->permitted || state->mailbox->generation != generation || !lease ||
+                return startBy.hasExpired() || !state->mailbox->permitted || state->mailbox->generation != generation || !lease ||
                        !lease->load() || installation.isEmpty() || !installationLease ||
                        !installationLease->load();
             };

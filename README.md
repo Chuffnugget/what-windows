@@ -124,6 +124,10 @@ See connection status, time since the last response and live heartbeat traces. I
 
 Check for updates automatically in the background and install them from within the installed app, with confirmation before installation. Export and import your configuration for backup or reuse.
 
+**WHAT Desktop**
+
+Arrange a custom canvas with draggable widgets, profiles, Home markers and jump links. Customise its grid, colours and icons. Enable it in Modules; see [WHAT Desktop](documentation/DESKTOP.md).
+
 ## Planned features
 
 - Desktop widgets for Home Assistant entities.
@@ -146,6 +150,7 @@ PC access. See [remote API setup](documentation/REMOTE.md) and
 
 | Module | Readings and controls |
 | --- | --- |
+| WHAT Desktop | Canvas widgets, profiles, Home markers, jump links and appearance controls |
 | Windows | System sensors, security status, audio, media, displays, notifications, Dynamic Lighting and optional PC actions |
 | HWiNFO | Hardware readings exposed through HWiNFO shared memory |
 | Core Temp | Per-core and highest core temperatures, per-core load, clocks and supported voltage/power readings |

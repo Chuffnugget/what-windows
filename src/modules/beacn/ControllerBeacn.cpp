@@ -91,7 +91,7 @@ void Controller::beacnCommand(const QVariantMap &args) {
     handleBeacnCommand({}, {{"args", QJsonObject::fromVariantMap(args)}});
 }
 
-void Controller::handleBeacnCommand(const QString &session, const QJsonObject &command) {
+void Controller::handleBeacnCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy) {
     const bool local = session.isEmpty();
     const auto id = command["id"].toString();
     const auto requestedControl = command["args"].toObject()["control"].toString();
@@ -126,7 +126,7 @@ void Controller::handleBeacnCommand(const QString &session, const QJsonObject &c
         reply(false, "Session expired");
         return;
     }
-    beacnModule.command(command["args"].toObject(), lease, commandEpoch, commandEpoch->load(), reply);
+    beacnModule.command(command["args"].toObject(), lease, commandEpoch, commandEpoch->load(), reply, startBy);
     emit changed();
 }
 

@@ -50,6 +50,8 @@
 #include <QtTest>
 #include <QTemporaryDir>
 #include "app/ConfigurationFile.h"
+#include "modules/desktop/DesktopArchive.h"
+#include "modules/desktop/DesktopBackend.h"
 #include <QApplication>
 #include <QDesktopServices>
 #include <QClipboard>
@@ -3501,6 +3503,41 @@ private slots:
         QCOMPARE(profile.value("device_id").toString(), QString("keep-device"));
     }
 
+    void configurationIncludesAllDesktopProfiles() {
+        QTemporaryDir dir, imported;
+        QSettings profile(dir.filePath("settings.yaml"), SettingsStore::format());
+        profile.setValue("ui/animations", true);
+        {
+            DesktopBackend desktop(nullptr, dir.filePath("desktop"));
+            const QVariantMap document{{"profile", QVariantMap{{"name", "Work"}, {"version", 1}}},
+                {"settings", QVariantMap{{"board.gridSize", 40}}}, {"widgets", QVariantList{}}};
+            QVERIFY(desktop.saveProfile("Work", document));
+            QVERIFY(desktop.saveProfile("Gaming", document));
+            QVERIFY(desktop.saveSetting("profile.current", "Gaming"));
+            QVERIFY(desktop.saveSetting("profile.default", "Work"));
+            QVERIFY(desktop.flushPendingWrites());
+        }
+        QString error;
+        const auto original = ConfigurationFile::snapshot(profile, &error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(original.contains("desktop/profiles"));
+        QCOMPARE(original["desktop/profiles"].toObject()["profiles"].toArray().size(), 3);
+        const auto decoded = ConfigurationFile::decode(ConfigurationFile::encode(original));
+        QVERIFY2(decoded.error.isEmpty(), qPrintable(decoded.error));
+        QCOMPARE(decoded.values, original);
+        QSettings destination(imported.filePath("settings.yaml"), SettingsStore::format());
+        destination.setValue("device_id", "unchanged");
+        destination.sync();
+        { DesktopBackend existing(nullptr, imported.filePath("desktop")); }
+        QVERIFY(ConfigurationFile::write(destination.fileName() + ".import.yaml", ConfigurationFile::encode(original)).isEmpty());
+        const auto result = ConfigurationFile::applyPending(destination);
+        QVERIFY2(result.startsWith("Configuration imported."), qPrintable(result));
+        QCOMPARE(destination.value("device_id").toString(), QString("unchanged"));
+        QVERIFY(!destination.contains("desktop/profiles"));
+        QCOMPARE(DesktopArchive::capture(imported.filePath("desktop"), error), original["desktop/profiles"].toObject());
+        QCOMPARE(QDir(imported.path()).entryList({"desktop.before-import-*"}, QDir::Dirs).size(), 1);
+    }
+
     void configurationPermissionsRequireOptIn() {
         QTemporaryDir dir;
         Controller local(dir.path(), true);
@@ -4337,6 +4374,8 @@ private slots:
         bridge.receive(bridge.base + "/in", auth, false);
         QVERIFY(bridge.peer);
         QSignalSpy delivered(bridge.peer, &WirePeer::textMessageReceived);
+        QVERIFY(bridge.lastReceived.isValid());
+        const auto authenticatedAt = bridge.lastReceived;
         logs.clear();
         for (int n = 0; n < 100; ++n) {
             bridge.receive(bridge.base + "/in", auth, true);
@@ -4348,7 +4387,10 @@ private slots:
         tampered["mac"] = "PRIVATE-BAD-SIGNATURE";
         bridge.receive(bridge.base + "/in", QJsonDocument(tampered).toJson(), false);
         QVERIFY(logs.last().contains("signature mismatch"));
+        QVERIFY(bridge.lastReceived == authenticatedAt);
+        bridge.lastReceived.invalidate();
         bridge.receive(bridge.base + "/in", bridge.envelope("{\"type\":\"ping\"}", sid, 2, "ha"), false);
+        QVERIFY(bridge.lastReceived.isValid());
         bridge.receive(bridge.base + "/in", bridge.envelope(
             "{\"type\":\"command\",\"args\":{\"text\":\"PRIVATE-PAYLOAD\"}}", sid, 3, "ha"), false);
         QCOMPARE(delivered.size(), 1);
@@ -6852,6 +6894,32 @@ private slots:
         QCOMPARE(changed.size(), 2);
     }
 
+    void sensorTrayInitialArtworkAndRestartIdentity() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("settings.yaml");
+        QList<QUuid> identities;
+        {
+            SensorTrayManager manager(path, false);
+            manager.setReadings({QVariantMap{{"id", "cpu"}, {"name", "CPU"}, {"kind", "number"}, {"value", 42}, {"available", true}},
+                                 QVariantMap{{"id", "gpu"}, {"name", "GPU"}, {"kind", "number"}, {"value", 52}, {"available", true}}});
+            manager.add("cpu"); manager.add("gpu");
+            // No event-loop wait: registration must not depend on asynchronous render completion.
+            for (auto *child : manager.children()) if (auto *icon = dynamic_cast<NativeSensorIcon *>(child)) {
+                QVERIFY(!icon->icon().isNull());
+                identities.append(icon->guid());
+            }
+            QCOMPARE(identities.size(), 2);
+            QVERIFY(identities[0] != identities[1]);
+        }
+        SensorTrayManager restarted(path, false);
+        QList<QUuid> restored;
+        for (auto *child : restarted.children()) if (auto *icon = dynamic_cast<NativeSensorIcon *>(child)) {
+            QVERIFY(!icon->icon().isNull());
+            restored.append(icon->guid());
+        }
+        QCOMPARE(restored, identities);
+    }
+
     void sensorTrayNativeUpdates() {
         // Qt reports tray support even when Explorer is absent on an isolated desktop.
         if (!FindWindowW(L"Shell_TrayWnd", nullptr))
@@ -6929,6 +6997,173 @@ private slots:
         QVERIFY(!remaining->registeredWithShell());
         remaining->setToolTip("Recover this icon");
         QTRY_VERIFY(remaining->registeredWithShell());
+    }
+
+
+    void desktopIconsKeepActionsAcrossArtworkAndBackup() {
+        QTemporaryDir dir, importedDir;
+        const auto file = dir.filePath("settings.yaml");
+        QSettings settings(file, SettingsStore::format());
+        settings.setValue("modules/desktop/enabled", true);
+        settings.sync();
+        SensorTrayManager manager(file, true);
+        auto *apps = manager.taskbarIcons();
+        manager.setBrowsing(true);
+        QVariantMap reading{{"id", "hotspot"}, {"name", "GPU Hot Spot Temperature"}, {"source", "hwinfo"},
+                            {"kind", "number"}, {"unit", "C"}, {"value", 59.32}, {"available", true}};
+        manager.setReadings({reading});
+        const auto trayId = manager.addDesktop(), appId = apps->addDesktop();
+        QVERIFY(!trayId.isEmpty() && !appId.isEmpty() && trayId != appId);
+        QCOMPARE(manager.entries()[1].toMap()["symbol"].toString(), QString("grid"));
+        const auto grid = SensorTrayManager::render({}, manager.entries()[1].toMap(), 32);
+        QVERIFY(!grid.isNull());
+        QVERIFY(grid.pixelColor(8, 8).alpha() > 0);
+        QCOMPARE(grid.pixelColor(0, 0).alpha(), 0);
+        QTRY_VERIFY(!manager.values()[trayId].toMap()["preview"].toString().isEmpty());
+        QSignalSpy actions(&manager, &SensorTrayManager::desktopActionRequested);
+        QSignalSpy normal(&manager, &SensorTrayManager::openRequested);
+        manager.setDesktopAction(trayId, "toggle");
+        apps->setDesktopAction(appId, "edit");
+        manager.setSensor(trayId, "hotspot");
+        apps->setSensor(appId, "hotspot");
+        QCOMPARE(manager.values()[trayId].toMap()["text"].toString(), QString("59"));
+        QCOMPARE(apps->entries()[1].toMap()["name"].toString(), QString("WHAT Desktop"));
+        QCOMPARE(manager.values()[trayId].toMap()["module"].toString(), QString("HWiNFO"));
+        manager.activate(trayId);
+        apps->activate(appId);
+        QCOMPARE(actions.size(), 2);
+        QCOMPARE(actions[0][0].toString(), QString("toggle"));
+        QCOMPARE(actions[1][0].toString(), QString("edit"));
+        QVERIFY(normal.isEmpty());
+        manager.setDesktopAction(trayId, "execute something");
+        QCOMPARE(manager.entries()[1].toMap()["action"].toString(), QString("toggle"));
+        manager.setDesktopEnabled(false);
+        manager.activate(trayId);
+        apps->activate(appId);
+        QCOMPARE(actions.size(), 2);
+        QVERIFY(manager.addDesktop().isEmpty());
+        QVERIFY(apps->addDesktop().isEmpty());
+        QCOMPARE(manager.entries().size(), 2);
+        manager.setDesktopEnabled(true);
+        apps->restoreDesktopGrid(appId);
+        QCOMPARE(apps->entries()[1].toMap()["symbol"].toString(), QString("grid"));
+        QCOMPARE(apps->entries()[1].toMap()["action"].toString(), QString("edit"));
+        manager.setSensor("main", "hotspot");
+        const auto snapshot = ConfigurationFile::snapshot(settings);
+        QVERIFY(snapshot.contains("tray/main"));
+        QCOMPARE(snapshot["tray/sensors"].toArray().size(), 1);
+        QCOMPARE(snapshot["taskbar/icons"].toArray().size(), 2);
+        const auto backup = ConfigurationFile::encode(snapshot);
+        QVERIFY(ConfigurationFile::decode(backup).error.isEmpty());
+        QSettings imported(importedDir.filePath("settings.yaml"), SettingsStore::format());
+        QVERIFY(ConfigurationFile::write(imported.fileName() + ".import.yaml", backup).isEmpty());
+        QVERIFY(ConfigurationFile::applyPending(imported).startsWith("Configuration imported."));
+        SensorTrayManager restored(imported.fileName(), true);
+        QCOMPARE(restored.entries(), manager.entries());
+        QCOMPARE(restored.taskbarIcons()->entries(), apps->entries());
+        restored.setReadings({reading});
+        QCOMPARE(restored.values()[trayId].toMap()["text"].toString(), QString("59"));
+        auto invalid = snapshot;
+        auto rows = invalid["tray/sensors"].toArray();
+        auto entry = rows[0].toObject();
+        entry["action"] = "powershell.exe";
+        rows[0] = entry;
+        invalid["tray/sensors"] = rows;
+        QVERIFY(!ConfigurationFile::decode(ConfigurationFile::encode(invalid)).error.isEmpty());
+        manager.remove(trayId);
+        apps->remove(appId);
+        manager.activate(trayId);
+        QCOMPARE(actions.size(), 2);
+    }
+
+    void desktopIconsNativeActivationAndDisable() {
+        QTemporaryDir dir;
+        SensorTrayManager manager(dir.filePath("settings.yaml"), false);
+        manager.setDesktopEnabled(true);
+        const auto trayId = manager.addDesktop();
+        const auto appId = manager.taskbarIcons()->addDesktop();
+        manager.setDesktopAction(trayId, "toggle");
+        manager.taskbarIcons()->setDesktopAction(appId, "edit");
+        QSignalSpy action(&manager, &SensorTrayManager::desktopActionRequested);
+        NativeSensorIcon *tray = nullptr;
+        for (auto *child : manager.children())
+            if (auto *candidate = dynamic_cast<NativeSensorIcon *>(child)) tray = candidate;
+        QVERIFY(tray);
+        const auto guid = tray->guid();
+        const auto logo = QIcon(":/assets/app-icon.ico").pixmap(32, 32).toImage();
+        QTRY_VERIFY(tray->icon().pixmap(32, 32).toImage() != logo);
+        const auto grid = tray->icon().pixmap(32, 32).toImage();
+        QPointer<NativeSensorIcon> oldTray = tray;
+        tray->activated(QSystemTrayIcon::Trigger);
+        tray->activated(QSystemTrayIcon::DoubleClick);
+        tray->activated(QSystemTrayIcon::Trigger);
+        QCOMPARE(action.size(), 1);
+        QCOMPARE(action[0][0].toString(), QString("toggle"));
+        QPointer<QWidget> panel;
+        QTRY_VERIFY(([&] {
+            for (auto *widget : QApplication::topLevelWidgets())
+                if (widget->objectName() == "taskbarPanel_" + appId) panel = widget;
+            return !panel.isNull();
+        })());
+        const auto hwnd = reinterpret_cast<HWND>(panel->winId());
+        SendMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+        SendMessageW(hwnd, WM_ACTIVATE, WA_ACTIVE, 0);
+        QTRY_COMPARE(action.size(), 2);
+        QCOMPARE(action[1][0].toString(), QString("edit"));
+        manager.setDesktopEnabled(false);
+        QTRY_VERIFY(panel.isNull() && oldTray.isNull());
+        // The preview may be prepared while the native tray entry is absent.
+        manager.setBrowsing(true);
+        QTRY_VERIFY(!manager.values().value(trayId).toMap()["preview"].toString().isEmpty());
+        manager.setDesktopEnabled(true);
+        NativeSensorIcon *replacement = nullptr;
+        for (auto *child : manager.children())
+            if (auto *candidate = dynamic_cast<NativeSensorIcon *>(child)) replacement = candidate;
+        QVERIFY(replacement);
+        QCOMPARE(replacement->guid(), guid);
+        QTRY_COMPARE(replacement->icon().pixmap(32, 32).toImage(), grid);
+    }
+
+    void desktopIconTaskbarControls() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        UpdateManager updater(dir.path(), true);
+        local.stopService();
+        local.sampleTimer.stop();
+        local.sensorTrayTimer.stop();
+        auto *manager = local.trayManager();
+        // Exercise the page independently of opening a second QML window.
+        manager->setDesktopEnabled(true);
+        QQmlApplicationEngine engine;
+        engine.setInitialProperties({{"controller", QVariant::fromValue(&local)}, {"updater", QVariant::fromValue(&updater)}});
+        engine.load(QUrl("qrc:/qml/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        window->show();
+        window->setProperty("previewPage", 7);
+        QQuickItem *addTray = nullptr, *addApp = nullptr;
+        QTRY_VERIFY((addTray = visualItem(window->contentItem(), "addDesktopTrayIcon")));
+        QTRY_VERIFY((addApp = visualItem(window->contentItem(), "addDesktopAppIcon")));
+        QVERIFY(QMetaObject::invokeMethod(addTray, "clicked"));
+        QCOMPARE(manager->entries().size(), 2);
+        const auto trayId = manager->entries()[1].toMap()["id"].toString();
+        QQuickItem *action = nullptr;
+        QTRY_VERIFY((action = visualItem(window->contentItem(), "desktopIconAction_tray:" + trayId)));
+        action->setProperty("currentIndex", 1);
+        QVERIFY(QMetaObject::invokeMethod(action, "activated", Q_ARG(int, 1)));
+        QCOMPARE(manager->entries()[1].toMap()["action"].toString(), QString("toggle"));
+        QVERIFY(QMetaObject::invokeMethod(addApp, "clicked"));
+        QCOMPARE(manager->taskbarIcons()->entries().size(), 2);
+        const auto appId = manager->taskbarIcons()->entries()[1].toMap()["id"].toString();
+        QTRY_VERIFY(visualItem(window->contentItem(), "restoreDesktopGrid_app:" + appId));
+        if (qEnvironmentVariableIsSet("WHAT_DESKTOP_ICONS_PREVIEW")) {
+            QTest::qWait(500);
+            QVERIFY(window->grabWindow().save(qEnvironmentVariable("WHAT_DESKTOP_ICONS_PREVIEW")));
+        }
+        manager->setDesktopEnabled(false);
+        QVERIFY(!addTray->isEnabled());
+        QVERIFY(!addApp->isEnabled());
+        window->setProperty("previewPage", 0);
     }
 
     void taskbarIconsPersistAndTrackReadings() {
@@ -7954,6 +8189,12 @@ private slots:
         const auto exported = ConfigurationFile::decode(ConfigurationFile::encode(ConfigurationFile::snapshot(disk)));
         QVERIFY2(exported.error.isEmpty(), qPrintable(exported.error));
         QCOMPARE(exported.values["ui/sidebar_width"].toInt(), width);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, grip->mapToScene(QPointF(3, 200)).toPoint());
+        QTRY_COMPARE(sidebar->width(), 64.0);
+        QTest::mouseClick(window, Qt::RightButton, Qt::NoModifier, grip->mapToScene(QPointF(3, 200)).toPoint());
+        QTRY_COMPARE(sidebar->width(), 204.0);
+        QCOMPARE(local.sidebarWidth(), 204);
+        QVERIFY(!local.sidebarCollapsed());
         QCOMPARE(warnings.size(), 0);
     }
 
@@ -8151,7 +8392,7 @@ private slots:
                 QList<QQuickItem *> pending{sidebar};
                 while (!pending.isEmpty()) {
                     auto *item = pending.takeLast();
-                    if (item->objectName() == "navigationIcon")
+                    if (item->objectName() == "navigationIcon" && item->parentItem()->parentItem()->isVisible())
                         icons.append(item);
                     pending.append(item->childItems());
                 }
@@ -12598,6 +12839,18 @@ private slots:
         };
         command("valid", 12000);
         QCOMPARE(commands.size(), 1);
+        const auto startBy = commands.first()[2].value<QDeadlineTimer>();
+        QVERIFY(!startBy.isForever());
+        QVERIFY(startBy.remainingTime() > 0 && startBy.remainingTime() <= 12000);
+        auto queued = commands.first()[1].toJsonObject();
+        queued["_policy_generation"] = double(c->server.policyGeneration());
+        const auto session = commands.first()[0].toString();
+        c->clearCommandStream();
+        // Advance the dispatch deadline deterministically, as if the GUI queue had stalled.
+        c->handleCommand(session, queued, startBy - 12001);
+        QVERIFY(c->commandStream().isEmpty());
+        c->handleCommand(session, queued, startBy);
+        QVERIFY(c->commandStream().contains("valid"));
         command("valid", 12000);
         QVERIFY(sent.last()["message"].toString().contains("Duplicate"));
         command("expired", -1);
@@ -12606,6 +12859,12 @@ private slots:
         QVERIFY(sent.last()["message"].toString().contains("deadline"));
         QCOMPARE(commands.size(), 1);
         worker.stop();
+    }
+
+    void expiredShellDoesNotLaunch() {
+        const QJsonObject args{{"shell", "cmd"}, {"command", "echo too late"}, {"timeout", 10}};
+        const auto result = ShellCommand::run(args, [] { return false; }, {}, QDeadlineTimer(0));
+        QCOMPARE(result["error"].toString(), QString("Command cancelled before launch"));
     }
 
     void shellCapturesOutputAndExit() {
@@ -14708,7 +14967,7 @@ private slots:
         {
             Controller local(dir.path(), true);
             const auto defaults = local.moduleOrder();
-            QCOMPARE(defaults.size(), 9);
+            QCOMPARE(defaults.size(), 10);
             expected = defaults;
             expected.removeAll("haweb");
             expected.prepend("haweb");

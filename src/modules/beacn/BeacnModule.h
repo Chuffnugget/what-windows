@@ -1,4 +1,5 @@
 #pragma once
+#include <QDeadlineTimer>
 #include <QObject>
 #include <QThread>
 #include <QElapsedTimer>
@@ -28,7 +29,7 @@ public:
     // Completion runs on this object's thread and is dropped if the module has been destroyed.
     void command(const QJsonObject &args, std::shared_ptr<std::atomic_bool> lease,
                  std::shared_ptr<std::atomic_uint64_t> epoch, quint64 generation,
-                 std::function<void(bool, QString)> done);
+                 std::function<void(bool, QString)> done, QDeadlineTimer startBy = QDeadlineTimer::Forever);
     static QString validate(const QJsonObject &args, const QVariantList &controls);
 signals:
     void snapshot(const QVariantMap &state);

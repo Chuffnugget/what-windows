@@ -125,9 +125,9 @@ Rectangle {
                     Layout.preferredHeight: 28
                     source: {
                         switch (card.moduleKey) {
-                        case "custom":
-                        case "haweb":
-                            return "qrc:/assets/Logo150.png";
+                        case "custom": return "qrc:/assets/brands/what-commands.svg";
+                        case "desktop": return "qrc:/assets/brands/what-desktop.svg";
+                        case "haweb": return "qrc:/assets/brands/what-web.svg";
                         case "wallpaper":
                             return "qrc:/assets/brands/wallpaper.png";
                         case "icue":

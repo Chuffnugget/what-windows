@@ -46,7 +46,8 @@ ColumnLayout {
         hwinfoSettings,
         customSettings,
         windowsSettings,
-        homeAssistantWebSettings]
+        homeAssistantWebSettings,
+        desktopSettings]
     spacing: Theme.spaceM
 
     InputField {
@@ -179,6 +180,13 @@ ColumnLayout {
                 query: moduleSearch.text
                 onPortableRequested: modulesPage.portableRequested()
                 onCommandsRequested: modulesPage.commandsRequested()
+            }
+
+            DesktopSettings {
+                id: desktopSettings
+                controller: modulesPage.controller
+                reorderHost: moduleReorder
+                query: moduleSearch.text
             }
 
             HomeAssistantWebSettings {

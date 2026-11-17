@@ -92,6 +92,8 @@ QVariantMap Controller::moduleIssues() const {
 
     if (customSources)
         issues["custom"] = customSources->issues();
+    if (desktop && desktop->enabled() && !desktop->lastError().isEmpty())
+        issues["desktop"] = {desktop->lastError()};
     if (homeAssistantWeb)
         issues["haweb"] = homeAssistantWeb->issues();
 

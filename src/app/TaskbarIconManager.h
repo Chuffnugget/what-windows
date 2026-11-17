@@ -14,6 +14,8 @@
 
 class TaskbarIconManager : public QObject {
     Q_OBJECT
+    Q_PROPERTY(bool desktopEnabled READ desktopEnabled NOTIFY desktopEnabledChanged)
+    Q_PROPERTY(QVariantList desktopActions READ desktopActions CONSTANT)
     Q_PROPERTY(QVariantList entries READ entries NOTIFY configurationChanged)
     Q_PROPERTY(QVariantMap values READ values NOTIFY valuesChanged)
     Q_PROPERTY(QString error MEMBER lastError NOTIFY valuesChanged)
@@ -48,12 +50,22 @@ public:
     Q_INVOKABLE void resetStyle(const QString &id);
     Q_INVOKABLE void restoreLogo();
     Q_INVOKABLE void openPanel(const QString &id);
+    bool desktopEnabled() const { return desktopEnabled_; }
+    QVariantList desktopActions() const;
+    void setDesktopEnabled(bool enabled);
+    Q_INVOKABLE QString addDesktop();
+    Q_INVOKABLE void setDesktopAction(const QString &id, const QString &action);
+    Q_INVOKABLE void restoreDesktopGrid(const QString &id);
+    void activate(const QString &id);
 signals:
+    void desktopEnabledChanged();
+    void desktopActionRequested(const QString &action);
     void configurationChanged();
     void valuesChanged();
     void openRequested();
 
 private:
+    bool desktopEnabled_ = false;
     void save();
     void refresh();
     void change(const QString &id, const QString &key, const QVariant &value);

@@ -68,7 +68,11 @@ QJsonObject Controller::controlState() const {
             {"power", permissions["power_plan"].toBool() ? powerInfo : QJsonObject{}}};
 }
 
-void Controller::handleCommand(const QString &session, const QJsonObject &command) {
+void Controller::handleCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy) {
+    if (startBy.hasExpired()) {
+        server.replyCommand(session, command["id"].toString(), false, "Command deadline expired before dispatch");
+        return;
+    }
     if (command.contains("_policy_generation") &&
         quint64(command["_policy_generation"].toDouble()) != server.policyGeneration()) {
         server.replyCommand(session, command["id"].toString(), false,
@@ -76,7 +80,7 @@ void Controller::handleCommand(const QString &session, const QJsonObject &comman
         return;
     }
     if (command["action"].toString().startsWith("app_")) {
-        handleAppCommand(session, command);
+        handleAppCommand(session, command, startBy);
         return;
     }
     if (command["action"] == "entity_cleanup_result") {
@@ -88,31 +92,31 @@ void Controller::handleCommand(const QString &session, const QJsonObject &comman
         return;
     }
     if (command["action"] == "beacn") {
-        handleBeacnCommand(session, command);
+        handleBeacnCommand(session, command, startBy);
         return;
     }
     if (command["action"] == "wallpaper") {
-        handleWallpaperCommand(session, command);
+        handleWallpaperCommand(session, command, startBy);
         return;
     }
     if (command["action"] == "notify") {
-        handleNotificationCommand(session, command);
+        handleNotificationCommand(session, command, startBy);
         return;
     }
     if (command["action"] == "display") {
-        handleDisplayCommand(session, command);
+        handleDisplayCommand(session, command, startBy);
         return;
     }
     if (command["action"] == "custom_action") {
-        handleCustomAction(session, command);
+        handleCustomAction(session, command, startBy);
         return;
     }
     if (QStringList{"speak", "play_audio", "audio_control"}.contains(command["action"].toString())) {
-        handleAnnouncementCommand(session, command);
+        handleAnnouncementCommand(session, command, startBy);
         return;
     }
     if (command["action"].toString().startsWith("icue_")) {
-        handleIcueCommand(session, command);
+        handleIcueCommand(session, command, startBy);
         return;
     }
     const auto id = command["id"].toString(), action = command["action"].toString();
@@ -170,15 +174,14 @@ void Controller::handleCommand(const QString &session, const QJsonObject &comman
                 server.replyCommand(session, id, false, error);
         }
     };
-    QElapsedTimer queued;
-    queued.start();
+    const auto launchBy = qMin(startBy, QDeadlineTimer(5000, Qt::PreciseTimer));
     if (action == "run_command") {
         auto streamBuffer = commandStreamBuffer;
         commandStreamTimer.start();
         shellJob.submit(
-            [lease, epoch, generation, queued, testing, args, streamBuffer] {
+            [lease, epoch, generation, launchBy, testing, args, streamBuffer] {
                 auto cancelled = [lease, epoch, generation] { return !lease->load() || epoch->load() != generation; };
-                if (cancelled() || queued.elapsed() > 5000)
+                if (cancelled() || launchBy.hasExpired())
                     return QJsonObject{{"error", "Command cancelled before launch"}};
                 if (testing)
                     return QJsonObject{{"stdout", ""},       {"stderr", ""},       {"exit_code", 0},
@@ -189,7 +192,7 @@ void Controller::handleCommand(const QString &session, const QJsonObject &comman
                     QMutexLocker lock(&streamBuffer->mutex);
                     streamBuffer->pending =
                         (streamBuffer->pending + (isError ? "[stderr] " : "") + text).right(65536);
-                });
+                }, launchBy);
             },
             [this, session, id](QJsonObject result) {
                 commandStreamTimer.stop();
@@ -216,15 +219,15 @@ void Controller::handleCommand(const QString &session, const QJsonObject &comman
         return;
     }
     commandJob.submit(
-        [lease, epoch, generation, queued, testing, disruptive, action, args] {
-            if (!lease->load() || epoch->load() != generation || queued.elapsed() > 5000)
+        [lease, epoch, generation, launchBy, testing, disruptive, action, args] {
+            if (!lease->load() || epoch->load() != generation || launchBy.hasExpired())
                 return QString("Command cancelled: session, permission or deadline changed");
             if (testing)
                 return QString();
             // Give the accepted reply a short opportunity to drain before suspend/shutdown.
             if (disruptive) {
                 QThread::msleep(250);
-                if (!lease->load() || epoch->load() != generation)
+                if (!lease->load() || epoch->load() != generation || launchBy.hasExpired())
                     return QString("Command cancelled");
             }
             return WindowsCommands::execute(action, args);

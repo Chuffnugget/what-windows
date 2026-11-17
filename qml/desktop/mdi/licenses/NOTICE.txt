@@ -1,0 +1,14 @@
+Material Design Icons 7.4.47 — Pictogrammers / Austin Andrews and contributors
+https://github.com/Templarian/MaterialDesign-SVG
+https://pictogrammers.com/docs/general/license/
+
+Icons: Apache License 2.0. Non-icon metadata: MIT, per the upstream licence.
+The upstream licence and Apache 2.0 / MIT texts accompany this notice.
+Individual author credits are preserved in catalog.json.
+
+Modifications for WHAT Desktop / ChuffHUD:
+The upstream Brand / Logos category has been excluded. Remaining SVG paths and
+metadata have been combined into catalog.json for vector rendering and search.
+The SVG path data, canonical names and aliases are unchanged. See provenance.json
+for the pinned package checksum and complete exclusion list. No Home Assistant
+source or branding is bundled as part of this icon library.

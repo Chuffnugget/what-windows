@@ -352,6 +352,14 @@ logs are retained for seven days. These artifact uploads are optional, so a quot
 does not fail an otherwise successful build. Build and test failures still stop
 publication. The local build scripts never publish.
 
+On a tag, both architectures share one set of source archives. The portable ZIP
+for each architecture comes from the same packaging run as its installer.
+
+Re-running runtime validation marks that staging directory as being tested.
+Packaging waits for a successful result before it can use that build again.
+A failed re-test invalidates the previous pass. An ARM64 cross-build that has
+never been runtime-tested can still be packaged with the existing warning.
+
 The installer checks that the source files still match the tested build. Python
 bytecode caches are excluded from this check and from the source archive, and
 the integration contract tests run with bytecode writing disabled. New or edited

@@ -6,7 +6,8 @@ param(
     [switch]$Clean,
     [string]$Tag,
     [string]$ResultPath,
-    [string]$ReleaseDirectory
+    [string]$ReleaseDirectory,
+    [switch]$SkipSourceArchives
 )
 . "$PSScriptRoot/Release.Common.ps1"
 
@@ -43,7 +44,7 @@ switch ($Stage) {
         & "$PSScriptRoot/Build-Release.ps1" -Architecture $Architecture -Clean:$Clean -ResultPath $ResultPath
     }
     'Package' {
-        & "$PSScriptRoot/Build-Installers.ps1" -Architecture $Architecture -ReleaseDirectory $ReleaseDirectory
+        & "$PSScriptRoot/Build-Installers.ps1" -Architecture $Architecture -ReleaseDirectory $ReleaseDirectory -SkipSourceArchives:$SkipSourceArchives
         $suffix = if ($Architecture -eq 'x64') { '' } else { '-arm64' }
         $result = Get-Content "$ProjectRoot/build/latest-installers$suffix.json" -Raw | ConvertFrom-Json
         if ($result.version -ne (Get-ProjectVersion)) { throw "Packaging did not produce the current version for $Architecture." }

@@ -1,4 +1,5 @@
 #pragma once
+#include <QDeadlineTimer>
 #include "core/BackgroundWorker.h"
 #include <QJsonArray>
 #include <QJsonObject>
@@ -64,7 +65,7 @@ public:
     Q_INVOKABLE void cancelTest();
     // Remote calls supply their session lease; local calls use the module's lifetime.
     void runAction(const QString &id, const QString &request, std::shared_ptr<std::atomic_bool> lease = {},
-                   bool viaCloud = false);
+                   bool viaCloud = false, QDeadlineTimer startBy = QDeadlineTimer::Forever);
 signals:
     void changed();
     void commandsChanged();

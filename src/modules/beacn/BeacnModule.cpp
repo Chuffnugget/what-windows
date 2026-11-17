@@ -33,7 +33,7 @@ public:
     void configure(quint64 generation, bool enabled, const QString &exe, const QString &dll);
     void command(const QJsonObject &args, std::shared_ptr<std::atomic_bool> lease,
                  std::shared_ptr<std::atomic_uint64_t> epoch, quint64 generation, quint64 config,
-                 QElapsedTimer age, std::function<void(bool, QString)> done);
+                 QDeadlineTimer startBy, std::function<void(bool, QString)> done);
 
     template <class Fn> void deliver(Fn callback) {
         QMutexLocker lock(&delivery->mutex);
@@ -333,31 +333,30 @@ QString BeacnModule::validate(const QJsonObject &args, const QVariantList &contr
 
 void BeacnModule::command(const QJsonObject &args, std::shared_ptr<std::atomic_bool> lease,
                           std::shared_ptr<std::atomic_uint64_t> epoch, quint64 generation,
-                          std::function<void(bool, QString)> done) {
+                          std::function<void(bool, QString)> done, QDeadlineTimer startBy) {
     if (pending) {
         done(false, "BEACN is busy; command was not queued");
         return;
     }
     pending = true;
     const auto config = revision->load();
-    QElapsedTimer age;
-    age.start();
+    startBy = qMin(startBy, QDeadlineTimer(5000, Qt::PreciseTimer));
     QMetaObject::invokeMethod(
         worker,
-        [state = worker, args, lease, epoch, generation, config, age, done] {
-            state->command(args, lease, epoch, generation, config, age, done);
+        [state = worker, args, lease, epoch, generation, config, startBy, done] {
+            state->command(args, lease, epoch, generation, config, startBy, done);
         },
         Qt::QueuedConnection);
 }
 
 void BeacnWorker::command(const QJsonObject &args, std::shared_ptr<std::atomic_bool> lease,
                           std::shared_ptr<std::atomic_uint64_t> epoch, quint64 generation, quint64 config,
-                          QElapsedTimer age, std::function<void(bool, QString)> done) {
+                          QDeadlineTimer startBy, std::function<void(bool, QString)> done) {
     bool ok = false;
     QString error;
     auto cancelled = [&] {
         return revision->load() != config || epoch->load() != generation || (lease && !lease->load()) ||
-               age.elapsed() > 5000;
+               startBy.hasExpired();
     };
     if (cancelled() || !backend)
         error = "BEACN command cancelled before dispatch";
@@ -370,9 +369,9 @@ void BeacnWorker::command(const QJsonObject &args, std::shared_ptr<std::atomic_b
             // Recheck at the final native dispatch too, after potentially slow
             // process discovery, so revoked permissions cannot launch queued work.
             auto revisionToken = revision;
-            backend->setCommandGuard([revisionToken, config, lease, epoch, generation, age] {
+            backend->setCommandGuard([revisionToken, config, lease, epoch, generation, startBy] {
                 return revisionToken->load() == config && epoch->load() == generation &&
-                       (!lease || lease->load()) && age.elapsed() <= 5000;
+                       (!lease || lease->load()) && !startBy.hasExpired();
             });
             const auto id = args["control"].toString();
             const auto v = args["value"];

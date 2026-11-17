@@ -47,7 +47,8 @@ private:
     QTimer announce, retry;
     QPointer<WirePeer> peer;
     QString session;
-    qint64 received = 0, sent = 0, lastReceived = 0;
+    qint64 received = 0, sent = 0;
+    QElapsedTimer lastReceived;
     QByteArray username, password, ca, certificate, key;
     std::unique_ptr<QTemporaryFile> defaultCa;
     bool diagnosticsEnabled = false;

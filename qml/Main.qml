@@ -660,6 +660,8 @@ ApplicationWindow {
 
         NavigationBar {
             id: sidebar
+            desktopEnabled: controller.desktop.enabled
+            onDesktopRequested: controller.desktop.open()
             expandedWidth: controller.sidebarWidth
             collapsed: controller.sidebarCollapsed
             maximumWidth: Math.max(180, Math.min(360, window.width - 790))

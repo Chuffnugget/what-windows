@@ -73,7 +73,7 @@ void Controller::wallpaperCommand(const QVariantMap &args) {
     handleWallpaperCommand({}, {{"args", QJsonObject::fromVariantMap(args)}});
 }
 
-void Controller::handleWallpaperCommand(const QString &session, const QJsonObject &command) {
+void Controller::handleWallpaperCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy) {
     const auto args = command["args"].toObject();
     const auto id = command["id"].toString();
     const bool local = session.isEmpty();
@@ -110,13 +110,13 @@ void Controller::handleWallpaperCommand(const QString &session, const QJsonObjec
     const auto generation = epoch->load();
     const bool testing = testMode;
     wallpaperJob.submit(
-        [local, lease, epoch, generation, testing, path, args] {
-            if ((!local && (!lease || !lease->load())) || epoch->load() != generation)
+        [local, lease, epoch, generation, testing, path, args, startBy] {
+            if (startBy.hasExpired() || (!local && (!lease || !lease->load())) || epoch->load() != generation)
                 return QJsonObject{{"error", "Command cancelled"}};
             if (testing)
                 return QJsonObject{{"error", "Wallpaper commands are disabled in test mode"}};
             const auto exe = WallpaperEngine::discover(path);
-            if ((!local && !lease->load()) || epoch->load() != generation)
+            if (startBy.hasExpired() || (!local && !lease->load()) || epoch->load() != generation)
                 return QJsonObject{{"error", "Command cancelled"}};
             return WallpaperEngine::execute(exe, args);
         },

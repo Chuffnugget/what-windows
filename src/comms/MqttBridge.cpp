@@ -27,7 +27,7 @@ MqttBridge::MqttBridge(QObject *parent) : QObject(parent) {
         advertise();
         if (diagnosticsEnabled && trafficClock.elapsed() >= 15000)
             reportTraffic();
-        if (peer && QDateTime::currentMSecsSinceEpoch() - lastReceived > 45000) {
+        if (peer && lastReceived.isValid() && lastReceived.hasExpired(45000)) {
             debug("Home Assistant session timed out: no valid inbound message for 45 s");
             peer->close();
         }
@@ -116,7 +116,7 @@ void MqttBridge::reportTraffic() {
               .arg(traffic.full).arg(traffic.delta).arg(traffic.lastReadings)
               .arg(traffic.feedback).arg(traffic.lastRoundTripMs).arg(traffic.maxRoundTripMs)
               .arg(traffic.resultsOk).arg(traffic.resultsFailed)
-              .arg(lastReceived ? QDateTime::currentMSecsSinceEpoch() - lastReceived : -1)
+              .arg(lastReceived.isValid() ? lastReceived.elapsed() : -1)
               .arg(sent).arg(received).arg(callbackDrops.load()).arg(reasons.join("; ")));
     trafficClock.restart();
 }
@@ -170,7 +170,7 @@ void MqttBridge::start() {
     completed = callbackDrops = 0;
     trafficClock.start();
     attemptClock.start();
-    lastReceived = 0;
+    lastReceived.invalidate();
     debug("connection attempt started; MQTT 3.1.1; clean session; keepalive=15 s; connect_timeout=10 s");
     for (const auto &name : {"ca", "certificate", "key"}) {
         const auto path = config[name].toString();
@@ -501,7 +501,7 @@ void MqttBridge::receive(QString topic, QByteArray payload, bool retained) {
         return;
     }
     received = sequence;
-    lastReceived = QDateTime::currentMSecsSinceEpoch();
+    lastReceived.start();
     if (diagnosticsEnabled) {
         ++traffic.accepted;
         if (inner["type"] == "ping")

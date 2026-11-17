@@ -642,7 +642,7 @@ void Controller::runLocalIcueCommand() {
     runLocalIcueCommand(); // The other independent lane may also be ready.
 }
 
-void Controller::handleIcueCommand(const QString &session, const QJsonObject &command) {
+void Controller::handleIcueCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy) {
     const auto id = command["id"].toString(), action = command["action"].toString();
     const auto args = command["args"].toObject();
     QString error = action == "icue_lighting" ? IcueAutomation::validateLighting(args, icueAutomationState())
@@ -671,7 +671,7 @@ void Controller::handleIcueCommand(const QString &session, const QJsonObject &co
     if (!lease || !lease->load())
         return;
     submitIcueCommand(
-        action, args, [lease, epoch, generation] { return !lease->load() || epoch->load() != generation; },
+        action, args, [lease, epoch, generation, startBy] { return startBy.hasExpired() || !lease->load() || epoch->load() != generation; },
         [this, session, id, action](QString message) {
             server.replyCommand(session, id, message.isEmpty(), message.isEmpty() ? "Completed" : message);
             log("iCUE " + action + (message.isEmpty() ? " completed" : " failed: " + message));

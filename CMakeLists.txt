@@ -156,6 +156,7 @@ qt_add_executable(
     src/modules/beacn/ControllerBeacn.cpp
     src/app/SensorTrayManager.cpp
     src/app/SensorTrayManager.h
+    src/app/DesktopIconOptions.h
     src/app/TaskbarIconManager.cpp
     src/app/TaskbarIconManager.h
     src/app/Controller.cpp
@@ -209,6 +210,7 @@ set_source_files_properties(qml/styles/WHATStyle/qmldir
 set_source_files_properties(qml/styles/WHATStyle/ToolTip.qml
     PROPERTIES QT_RESOURCE_ALIAS "qt/qml/WHATStyle/ToolTip.qml")
 set(WHAT_QML_FILES
+    qml/modules/DesktopSettings.qml
     qml/Main.qml
     qml/controls/GlassDialog.qml
     qml/dialogs/DisplayRecoveryPopup.qml
@@ -340,6 +342,13 @@ qt_add_shaders(WHAT openclose_shader
     BASE "qml/shaders"
     FILES qml/shaders/openclose.frag
 )
+# Keep the application's module icons and its QML test resources identical.
+set(WHAT_MODULE_ICON_FILES
+    assets/brands/what-sensors.svg
+    assets/brands/what-commands.svg
+    assets/brands/what-web.svg
+    assets/brands/what-desktop.svg
+)
 qt_add_resources(
     WHAT
     ui
@@ -354,6 +363,7 @@ qt_add_resources(
     assets/update-available.svg
     assets/brands/buy-me-a-coffee.svg
     assets/brands/paypal.svg
+    ${WHAT_MODULE_ICON_FILES}
     assets/brands/corsair.svg
     assets/brands/coretemp.svg
     assets/brands/hwinfo.png
@@ -435,6 +445,7 @@ set_target_properties(icue_runtime_probe PROPERTIES
 target_link_options(icue_runtime_probe PRIVATE $<$<CXX_COMPILER_ID:GNU>:-municode>)
 target_link_libraries(icon_builder PRIVATE Qt6::Gui)
 include(CTest)
+add_subdirectory(qml/desktop)
 if(BUILD_TESTING)
     add_library(icue_sdk_fixture SHARED tests/icue_sdk_fixture.cpp)
     find_package(Qt6 REQUIRED COMPONENTS Test)
@@ -458,6 +469,7 @@ if(BUILD_TESTING)
         src/modules/beacn/ControllerBeacn.cpp
         src/app/SensorTrayManager.cpp
         src/app/SensorTrayManager.h
+        src/app/DesktopIconOptions.h
         src/app/TaskbarIconManager.cpp
         src/app/TaskbarIconManager.h
         src/app/Controller.cpp
@@ -528,6 +540,7 @@ if(BUILD_TESTING)
         assets/update-available.svg
         assets/brands/buy-me-a-coffee.svg
         assets/brands/paypal.svg
+        ${WHAT_MODULE_ICON_FILES}
         assets/brands/corsair.svg
         assets/brands/coretemp.svg
         assets/brands/hwinfo.png
@@ -666,12 +679,33 @@ target_include_directories(what_optional_windows PRIVATE src)
 target_compile_features(what_optional_windows PRIVATE cxx_std_20)
 target_compile_definitions(what_optional_windows PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(what_optional_windows PUBLIC Qt6::Core Qt6::Gui windowsapp ole32 uuid winspool propsys)
-target_link_libraries(WHAT PRIVATE what_media what_haweb what_startup what_optional_windows)
+target_link_libraries(WHAT PRIVATE what_media what_haweb what_desktop what_startup what_optional_windows)
+# Qt is dynamically deployed by Build-Release's explicit qml/ scan. Do not scan
+# the repository root (including old staging/build trees) for static plugins.
+set_target_properties(WHAT PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
 if(TARGET controller_tests)
     if(MSVC)
         # Qt's template-heavy Debug test translation unit exceeds COFF's
         # ordinary section limit; Release optimizes many of these sections away.
         target_compile_options(controller_tests PRIVATE /bigobj)
     endif()
-    target_link_libraries(controller_tests PRIVATE what_media what_haweb what_startup what_optional_windows)
+    target_link_libraries(controller_tests PRIVATE what_media what_haweb what_desktop what_startup what_optional_windows)
+    set_target_properties(controller_tests PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
+endif()
+
+if(BUILD_TESTING)
+    # Offscreen shader readback tests use QRhi; the Qt kit is pinned exactly above.
+    set(QT_NO_PRIVATE_MODULE_WARNING ON)
+    find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
+    foreach(name desktop_tests desktop_border_tests desktop_grid_tests desktop_module_tests)
+        qt_add_executable(${name} tests/${name}.cpp)
+        target_link_libraries(${name} PRIVATE what_desktop Qt6::Test Qt6::Widgets Qt6::QuickControls2)
+        set_target_properties(${name} PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
+        add_test(NAME ${name} COMMAND ${name} -platform offscreen)
+        set_tests_properties(${name} PROPERTIES TIMEOUT 180)
+        if(NOT name STREQUAL "desktop_grid_tests")
+            set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QUICK_BACKEND=software")
+        endif()
+    endforeach()
+    target_link_libraries(desktop_grid_tests PRIVATE Qt6::GuiPrivate)
 endif()

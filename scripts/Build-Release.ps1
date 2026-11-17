@@ -5,6 +5,7 @@ param(
     [string]$ResultPath
 )
 . "$PSScriptRoot/Release.Common.ps1"
+. "$PSScriptRoot/Release.Stage.ps1"
 $config = Read-Configuration
 $tools = Get-ReleaseTools $config $Architecture
 $version = Get-ProjectVersion
@@ -81,6 +82,9 @@ try {
     foreach ($dll in @("libcrypto-3-$Architecture.dll","libssl-3-$Architecture.dll")) { Copy-Item -LiteralPath "$($tools.OpenSSLRoot)/bin/$dll" -Destination $runtime -Force }
     foreach ($name in @('LICENSE','COPYING.GPL-3.0','COPYRIGHT')) { Copy-Item -LiteralPath "$ProjectRoot/$name" -Destination $runtime }
     Copy-Item -LiteralPath "$ProjectRoot/licenses" -Destination $runtime -Recurse
+    # Keep generated icon notices paired with the exact catalogue compiled above.
+    Get-ChildItem -LiteralPath "$ProjectRoot/qml/desktop/mdi/licenses" -File | Copy-Item -Destination "$runtime/licenses/mdi" -Force
+    Copy-Item -LiteralPath "$ProjectRoot/qml/desktop/mdi/provenance.json" -Destination "$runtime/licenses/mdi/provenance.json" -Force
     Get-ChildItem -LiteralPath "$ProjectRoot/documentation/licenses" | Copy-Item -Destination "$runtime/licenses" -Recurse -Force
     if ($Architecture -eq 'x64') { Copy-Item -LiteralPath "$ProjectRoot/build/dependencies/icue-4.0.84/iCUESDK/doc/iCUE SDK - Overview and Reference.pdf" -Destination "$runtime/licenses/Corsair-SDK-Overview-and-EULA.pdf" }
     Copy-Item -LiteralPath "$ProjectRoot/documentation/REBUILDING.md" -Destination "$runtime/licenses/REBUILDING.md"
@@ -90,18 +94,21 @@ try {
     # Run tests beside exactly the deployed libraries, without leaving test EXEs in portable.
     $tests = Join-Path $release 'test-runtime'
     Copy-Item -LiteralPath $runtime -Destination $tests -Recurse
-    foreach ($name in @('controller_tests.exe','reader_tests.exe','update_tests.exe','settings_tests.exe','diagnostic_crash_fixture.exe','icue_sdk_fixture.dll')) { Copy-Item -LiteralPath "$build/$name" -Destination $tests }
+    foreach ($name in @('controller_tests.exe','desktop_tests.exe','desktop_border_tests.exe','desktop_grid_tests.exe','desktop_module_tests.exe','reader_tests.exe','update_tests.exe','settings_tests.exe','diagnostic_crash_fixture.exe','icue_sdk_fixture.dll')) { Copy-Item -LiteralPath "$build/$name" -Destination $tests }
     Copy-Item -LiteralPath "$ProjectRoot/tests/fixtures" -Destination "$tests/fixtures" -Recurse
     Copy-Item -LiteralPath "$($tools.Qt)/bin/Qt6Test.dll" -Destination $tests
+    # Private render targets need this platform only in the test deployment.
+    # Keep it (and the test executables) out of the distributed application.
+    Copy-Item -LiteralPath "$($tools.Qt)/plugins/platforms/qoffscreen.dll" -Destination "$tests/platforms"
     Write-Host 'WHAT build task: Verifying runtime architecture and file hashes'
     & "$PSScriptRoot/Test-RuntimeArchitecture.ps1" -Runtime $runtime -Architecture $Architecture
     Write-FileHashes $runtime
     Write-FileHashes $tests
     $state = [ordered]@{ version=$version; architecture=$Architecture; release=$release; runtime=$runtime; tools=$tools; sources=(Get-SourceHashes); builtAt=(Get-Date).ToString('o'); tests='pending' }
-    $state | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath "$release/release.json" -Encoding UTF8
+    Write-ReleaseRecord "$release/release.json" $state
     $nativeArchitecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     if ($Architecture -eq 'arm64' -and $nativeArchitecture -ne 'ARM64') {
-        $state | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath "$ProjectRoot/build/latest-release-arm64.json" -Encoding UTF8
+        Write-ReleaseRecord "$ProjectRoot/build/latest-release-arm64.json" $state
         Write-Warning "ARM64 build staged, not runtime-tested: $release. Installer packaging is allowed; runtime validation remains pending."
     } else {
         Write-Host "WHAT build task: Validating $Architecture runtime"

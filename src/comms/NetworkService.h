@@ -12,6 +12,7 @@
 #include <QMutex>
 #include <QQueue>
 #include <QElapsedTimer>
+#include <QDeadlineTimer>
 #include <memory>
 #include <atomic>
 
@@ -79,7 +80,7 @@ signals:
     void entityLookupResult(QString reading, QStringList entities, QString message);
     void installationEntityLookup(QString installation, QString reading, QStringList entities, QString message);
     void diagnostic(QString text);
-    void commandRequested(QString session, QJsonObject command);
+    void commandRequested(QString session, QJsonObject command, QDeadlineTimer startBy);
 
 private:
     friend class ControllerTests;
@@ -220,7 +221,7 @@ signals:
     void entityLookupResult(QString reading, QStringList entities, QString message);
     void installationEntityLookup(QString installation, QString reading, QStringList entities, QString message);
     void diagnostic(QString text);
-    void commandRequested(QString session, QJsonObject command);
+    void commandRequested(QString session, QJsonObject command, QDeadlineTimer startBy);
 
 private:
     friend class ControllerTests;

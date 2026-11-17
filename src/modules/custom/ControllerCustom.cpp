@@ -69,7 +69,7 @@ void Controller::runCustomAction(const QString &id) {
     customSources->runAction(id, QUuid::createUuid().toString(QUuid::Id128));
 }
 
-void Controller::handleCustomAction(const QString &session, const QJsonObject &command) {
+void Controller::handleCustomAction(const QString &session, const QJsonObject &command, QDeadlineTimer startBy) {
     const auto args = command["args"].toObject();
     if (args.size() != 1 || !args["id"].isString()) {
         server.replyCommand(session, command["id"].toString(), false, "Expected a saved command ID");
@@ -78,5 +78,5 @@ void Controller::handleCustomAction(const QString &session, const QJsonObject &c
     const auto lease = server.commandLease(session);
     if (lease && lease->load())
         customSources->runAction(args["id"].toString(), session + '\n' + command["id"].toString(), lease,
-                                 command["_custom_cloud"].toBool());
+                                 command["_custom_cloud"].toBool(), startBy);
 }

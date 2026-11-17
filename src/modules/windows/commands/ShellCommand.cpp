@@ -98,11 +98,11 @@ QString ShellCommand::validate(const QJsonObject &args) {
 }
 
 QJsonObject ShellCommand::run(const QJsonObject &args, const std::function<bool()> &cancelled,
-                              const std::function<void(bool, const QString &)> &stream) {
+                              const std::function<void(bool, const QString &)> &stream, QDeadlineTimer startBy) {
     const auto invalid = validate(args);
     if (!invalid.isEmpty())
         return error(invalid);
-    if (cancelled())
+    if (cancelled() || startBy.hasExpired())
         return error("Command cancelled before launch");
     const auto shell = args["shell"].toString(), command = args["command"].toString();
     const int timeout = args["timeout"].toInt();
@@ -209,7 +209,7 @@ QJsonObject ShellCommand::run(const QJsonObject &args, const std::function<bool(
     outWrite.value = nullptr;
     CloseHandle(errWrite.value);
     errWrite.value = nullptr;
-    if (cancelled()) {
+    if (cancelled() || startBy.hasExpired()) {
         TerminateJobObject(job.value, 1);
         return error("Command cancelled before execution");
     }

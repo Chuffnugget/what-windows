@@ -23,10 +23,11 @@ param($Architecture, [switch]$Clean, $ResultPath)
 @{ architecture=$Architecture; clean=[bool]$Clean } | ConvertTo-Json | Set-Content $ResultPath
 '@ | Set-Content "$fixture/scripts/Build-Release.ps1"
 @'
-param($Architecture, $ReleaseDirectory)
+param($Architecture, $ReleaseDirectory, [switch]$SkipSourceArchives)
 $root = Split-Path $PSScriptRoot -Parent
 $expected = Get-Content "$root/build/package-arguments.json" -Encoding UTF8 -Raw | ConvertFrom-Json
 if ($ReleaseDirectory -ne $expected.releaseDirectory) { throw 'Wrong release directory.' }
+if ([bool]$SkipSourceArchives -ne $expected.skipSourceArchives) { throw 'Wrong source archive policy passed to packaging.' }
 $suffix = if ($Architecture -eq 'x64') { '' } else { '-arm64' }
 @{version='0.1.0'; updatePackage=$expected.packagePath} | ConvertTo-Json | Set-Content "$root/build/latest-installers$suffix.json"
 '@ | Set-Content "$fixture/scripts/Build-Installers.ps1"
@@ -75,15 +76,19 @@ foreach ($architecture in @('x64', 'arm64')) {
     # The dot segment also exercises differing spellings on machines without 8.3 names.
     $releaseDirectory = "$fixture/build/./release with spaces"
     $packagePath = "$fixture/build/$architecture/update.msix"
+    # Exercise both the local default and the tagged workflow's shared archives.
+    $packageOptions = @{}
+    if ($architecture -eq 'arm64') { $packageOptions.SkipSourceArchives = $true }
     @{
         releaseDirectory = $releaseDirectory
         packagePath = $packagePath
+        skipSourceArchives = $packageOptions.ContainsKey('SkipSourceArchives')
         certificatePath = Join-Path (Split-Path $packagePath -Parent) 'MSIX/WHAT.cer'
     } | ConvertTo-Json | Set-Content "$fixture/build/package-arguments.json"
     foreach ($failure in @('', 'updater')) {
         Reset-Fixture $failure
         $rejected = $false
-        try { & "$fixture/scripts/Invoke-ReleasePipeline.ps1" -Stage Package -Architecture $architecture -ReleaseDirectory $releaseDirectory 6>$null }
+        try { & "$fixture/scripts/Invoke-ReleasePipeline.ps1" -Stage Package -Architecture $architecture -ReleaseDirectory $releaseDirectory @packageOptions 6>$null }
         catch { $rejected = $_.Exception.Message -like 'update-helper-tests failed with exit code 11*'; if (!$rejected) { throw } }
         if ($rejected -ne [bool]$failure -or (Get-Calls) -ne 'updater') { throw 'Signed-package validation result was lost.' }
     }

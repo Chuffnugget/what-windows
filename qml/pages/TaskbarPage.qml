@@ -39,7 +39,7 @@ ColumnLayout {
 
     Label {
         textFormat: Text.PlainText
-        text: "Add readings beside the clock or as separate app icons. You can also customise WHAT's own app and system tray icons."
+        text: "Add sensor readings or WHAT Desktop shortcuts beside the clock or as separate app icons. You can also customise WHAT's own icons."
         color: Theme.muted
         Layout.fillWidth: true
         Layout.rightMargin: Theme.scrollGutter
@@ -101,6 +101,35 @@ ColumnLayout {
                 picker.open();
             }
         }
+    }
+
+    Flow {
+        Layout.fillWidth: true
+        Layout.rightMargin: Theme.scrollGutter
+        spacing: Theme.spaceS
+
+        ActionButton {
+            objectName: "addDesktopTrayIcon"
+            text: "Add Desktop System Tray Icon"
+            enabled: root.manager.desktopEnabled && root.manager.entries.length < 65
+            ToolTip.text: "Add a WHAT Desktop shortcut beside the clock. Choose its click action and optionally display a sensor reading. Enable WHAT Desktop in Modules first."
+            onClicked: root.expandedIcon = "tray:" + root.manager.addDesktop()
+        }
+        ActionButton {
+            objectName: "addDesktopAppIcon"
+            text: "Add Desktop App Icon"
+            enabled: root.manager.desktopEnabled && root.manager.appIcons.entries.length < 33
+            ToolTip.text: "Add a separate taskbar shortcut for WHAT Desktop, with configurable artwork and click action. Enable WHAT Desktop in Modules first."
+            onClicked: root.expandedIcon = "app:" + root.manager.appIcons.addDesktop()
+        }
+    }
+
+    HintLabel {
+        visible: !root.manager.desktopEnabled
+        text: "Enable WHAT Desktop in Modules to add Desktop shortcuts."
+        color: Theme.muted
+        Layout.fillWidth: true
+        wrapMode: Text.WordWrap
     }
 
     GlassDialog {
@@ -405,6 +434,7 @@ ColumnLayout {
                     id: entry
 
                     required property var modelData
+                    readonly property bool desktopIcon: modelData.target === "desktop"
                     readonly property var editor: modelData.appIcon ? root.manager.appIcons : root.manager
                     readonly property var reading: editor.values[modelData.id] || ({})
                     Layout.fillWidth: true
@@ -454,6 +484,7 @@ ColumnLayout {
                                     source: entry.reading.preview || ""
                                     fillMode: Image.PreserveAspectFit
                                     smooth: true
+                                    sourceSize: Qt.size(192, 192)
                                     mipmap: true
                                 }
 
@@ -558,6 +589,25 @@ ColumnLayout {
                                     wrapMode: Text.WordWrap
                                 }
 
+                                RowLayout {
+                                    visible: entry.desktopIcon
+                                    Layout.fillWidth: true
+                                    Label {
+                                        text: "On Click"
+                                        color: Theme.ink
+                                    }
+                                    ChoiceBox {
+                                        objectName: "desktopIconAction_" + entry.key
+                                        Layout.fillWidth: true
+                                        model: root.manager.desktopActions
+                                        textRole: "name"
+                                        valueRole: "id"
+                                        currentIndex: root.manager.desktopActions.findIndex(a => a.id === entry.modelData.action)
+                                        onActivated: entry.editor.setDesktopAction(entry.modelData.id, currentValue)
+                                        ToolTip.text: "What this icon does when clicked. Its action stays the same if you change its picture to a sensor reading."
+                                    }
+                                }
+
                                 Flow {
                                     Layout.fillWidth: true
                                     Layout.minimumWidth: 0
@@ -566,7 +616,7 @@ ColumnLayout {
 
                                     ActionButton {
                                         ToolTip.text: "Replace this icon with a live sensor reading. This does not change its Home Assistant sharing permissions."
-                                        visible: entry.modelData.appIcon || entry.modelData.id === "main"
+                                        visible: entry.desktopIcon || entry.modelData.appIcon || entry.modelData.id === "main"
                                         text: "Choose Sensor…"
 
                                         onClicked: {
@@ -579,9 +629,17 @@ ColumnLayout {
 
                                     ActionButton {
                                         ToolTip.text: "Replace this icon with an image from your PC. You can choose a sensor again later."
-                                        visible: entry.modelData.appIcon || entry.modelData.id === "main"
+                                        visible: entry.desktopIcon || entry.modelData.appIcon || entry.modelData.id === "main"
                                         text: "Choose Image…"
                                         onClicked: entry.editor.chooseImage(entry.modelData.id)
+                                    }
+
+                                    ActionButton {
+                                        objectName: "restoreDesktopGrid_" + entry.key
+                                        visible: entry.desktopIcon
+                                        text: "Restore Grid Icon"
+                                        ToolTip.text: "Use the Desktop grid artwork again. Keep this icon's click action."
+                                        onClicked: entry.editor.restoreDesktopGrid(entry.modelData.id)
                                     }
 
                                     ActionButton {
@@ -592,10 +650,10 @@ ColumnLayout {
                                     }
 
                                     ActionButton {
-                                        ToolTip.text: "Choose the colour used to draw the sensor value on this icon."
-                                        enabled: (!entry.modelData.appIcon && entry.modelData.id !== "main")
-                                            || !!entry.modelData.sensor
-                                        text: "Text Colour…"
+                                        ToolTip.text: "Choose the colour used to draw the sensor value or grid on this icon."
+                                        enabled: (!entry.modelData.appIcon && entry.modelData.id !== "main" && !entry.desktopIcon)
+                                            || !!entry.modelData.sensor || entry.modelData.symbol === "grid"
+                                        text: entry.modelData.symbol === "grid" ? "Grid Colour…" : "Text Colour…"
 
                                         onClicked: {
                                             const target = entry.editor;
@@ -609,8 +667,8 @@ ColumnLayout {
 
                                     ActionButton {
                                         ToolTip.text: "Choose the icon background colour and transparency. A fully transparent background leaves just the reading visible."
-                                        enabled: (!entry.modelData.appIcon && entry.modelData.id !== "main")
-                                            || !!entry.modelData.sensor
+                                        enabled: (!entry.modelData.appIcon && entry.modelData.id !== "main" && !entry.desktopIcon)
+                                            || !!entry.modelData.sensor || entry.modelData.symbol === "grid"
                                         text: "Background / Opacity…"
 
                                         onClicked: {
@@ -625,7 +683,7 @@ ColumnLayout {
 
                                     ActionButton {
                                         ToolTip.text: "Choose the font for this sensor icon. WHAT reduces the text size as needed to fit the icon."
-                                        enabled: (!entry.modelData.appIcon && entry.modelData.id !== "main")
+                                        enabled: (!entry.modelData.appIcon && entry.modelData.id !== "main" && !entry.desktopIcon)
                                             || !!entry.modelData.sensor
                                         text: "Font…"
                                         onClicked: entry.editor.chooseFont(entry.modelData.id)
@@ -678,7 +736,7 @@ ColumnLayout {
 
     Label {
         textFormat: Text.PlainText
-        text: (manager.entries.length - 1) + " / 64 extra system tray icons · " + (manager.appIcons.entries.length - 1) + " / 32 extra app icons. App icons run while WHAT is open. Clicking one opens this page without a separate sensor window. Remove an icon here to stop it. Windows may put system tray icons in the tray overflow."
+        text: (manager.entries.length - 1) + " / 64 extra system tray icons · " + (manager.appIcons.entries.length - 1) + " / 32 extra app icons. Icons run while WHAT is open. Sensor icons open this page; Desktop shortcuts use their configured click action. Remove an icon here to stop it. Windows may put system tray icons in the tray overflow."
         color: Theme.muted
         Layout.fillWidth: true
         wrapMode: Text.WordWrap

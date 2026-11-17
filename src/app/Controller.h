@@ -5,6 +5,7 @@
 #include "app/ColourPalette.h"
 #include "modules/custom/CustomModule.h"
 #include "modules/haweb/HomeAssistantWeb.h"
+#include "modules/desktop/WhatDesktop.h"
 #include "modules/windows/media/Announcements.h"
 #include "modules/windows/notifications/RichNotifications.h"
 #include "modules/hwinfo/HwinfoReader.h"
@@ -52,6 +53,7 @@ class Controller : public QObject, public QAbstractNativeEventFilter {
     Q_PROPERTY(SensorTrayManager *trayManager READ trayManager CONSTANT)
     Q_PROPERTY(ColourPalette *colourPalette READ colourPalette CONSTANT)
     Q_PROPERTY(CustomModule *customSources MEMBER customSources CONSTANT)
+    Q_PROPERTY(WhatDesktop *desktop MEMBER desktop CONSTANT)
     Q_PROPERTY(HomeAssistantWeb *homeAssistantWeb MEMBER homeAssistantWeb CONSTANT)
     Q_PROPERTY(Announcements *announcements MEMBER announcements CONSTANT)
     Q_PROPERTY(QVariantMap info READ uiInfo NOTIFY uiChanged)
@@ -86,13 +88,14 @@ public:
     Q_INVOKABLE void saveAudioMeterInterval(int milliseconds);
     CustomModule *customSources = nullptr;
     HomeAssistantWeb *homeAssistantWeb = nullptr;
+    WhatDesktop *desktop = nullptr;
     Announcements *announcements = nullptr;
     RichNotifications *richNotifications = nullptr;
     void initAnnouncements();
-    void handleAnnouncementCommand(const QString &session, const QJsonObject &command);
+    void handleAnnouncementCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy = QDeadlineTimer::Forever);
     Q_INVOKABLE void runCustomAction(const QString &id);
     Q_SIGNAL void customActionFinished(bool ok, const QString &message);
-    void handleCustomAction(const QString &session, const QJsonObject &command);
+    void handleCustomAction(const QString &session, const QJsonObject &command, QDeadlineTimer startBy = QDeadlineTimer::Forever);
     void initCustomSources();
     void refreshCustomReadings();
     QTimer customRefreshTimer;
@@ -200,14 +203,14 @@ public:
     Q_INVOKABLE void browseBeacn(bool executable);
     Q_INVOKABLE void reconnectBeacn();
     Q_INVOKABLE void saveBeacnPaths(const QString &exe, const QString &dll);
-    void handleBeacnCommand(const QString &session, const QJsonObject &command);
+    void handleBeacnCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy = QDeadlineTimer::Forever);
     QVariantMap wallpaperState() const;
     Q_INVOKABLE void saveWallpaper(bool enabled, bool control, bool sharePath, bool cloud,
                                    const QString &path);
     Q_INVOKABLE QString browseWallpaper(bool executable);
     Q_INVOKABLE void wallpaperCommand(const QVariantMap &args);
     Q_INVOKABLE void refreshWallpaper();
-    void handleWallpaperCommand(const QString &session, const QJsonObject &command);
+    void handleWallpaperCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy = QDeadlineTimer::Forever);
     Q_INVOKABLE QString browseMqttFile(bool privateKey = false);
     QVariantMap trayConnectionInfo() const;
     void startTrayConnection();
@@ -547,9 +550,9 @@ private:
     QJsonObject controlPermissions() const;
     QElapsedTimer notificationClock;
     QString sendDesktopNotification(const QJsonObject &args);
-    void handleNotificationCommand(const QString &session, const QJsonObject &command);
-    void handleCommand(const QString &session, const QJsonObject &command);
-    void handleAppCommand(const QString &session, const QJsonObject &command);
+    void handleNotificationCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy = QDeadlineTimer::Forever);
+    void handleCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy);
+    void handleAppCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy = QDeadlineTimer::Forever);
     void startAppMonitoring();
     QJsonObject appState() const;
     QTimer appStatusTimer;
@@ -562,13 +565,15 @@ private:
     QJsonObject displaysState(bool forSharing = false) const;
     void setupDisplays();
     void pollDisplays();
-    void handleDisplayCommand(const QString &session, const QJsonObject &command);
-    void runDisplayCommand(const QString &session, const QJsonObject &args, const QString &id = {});
+    void handleDisplayCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy = QDeadlineTimer::Forever);
+    void runDisplayCommand(const QString &session, const QJsonObject &args, const QString &id = {},
+                           QDeadlineTimer startBy = QDeadlineTimer::Forever);
     BackgroundWorker displayJob{"Windows display configuration"};
     bool displayQuerying = false;
     QJsonObject queuedDisplayArgs;
     QString queuedDisplaySession, queuedDisplayId;
     quint64 queuedDisplayEpoch = 0;
+    QDeadlineTimer queuedDisplayDeadline = QDeadlineTimer::Forever;
     bool displayCommandQueued = false;
     void drainDisplayCommand();
     QElapsedTimer displayClock;
@@ -580,7 +585,7 @@ private:
     void acceptIcue(QJsonObject data);
     void acceptIcueAutomation(QJsonObject data);
     QJsonObject icueAutomationState() const;
-    void handleIcueCommand(const QString &session, const QJsonObject &command);
+    void handleIcueCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy = QDeadlineTimer::Forever);
     QVariantList icueBrowserRows(QVariantList rows) const;
     void runLocalIcueCommand();
     QList<QJsonObject> localIcueQueue;

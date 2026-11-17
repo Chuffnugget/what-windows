@@ -1,6 +1,7 @@
 param([string]$OutputDirectory = (Join-Path $env:TEMP ('what-release-tests-'+[guid]::NewGuid().ToString('N'))))
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
+& "$PSScriptRoot/desktop-icons-tests.ps1"
 & "$PSScriptRoot/build-all-tests.ps1" -OutputDirectory (Join-Path $OutputDirectory 'build-all')
 & "$PSScriptRoot/build-progress-tests.ps1" -OutputDirectory (Join-Path $OutputDirectory 'build-progress')
 & "$PSScriptRoot/release-pipeline-tests.ps1" -OutputDirectory (Join-Path $OutputDirectory 'pipeline')

@@ -44,7 +44,7 @@ Only one import can be queued; confirming another replaces it. The file is valid
 - Live audio sensor update interval (200 to 2000 ms, default 500 ms).
 - Selected sensors, per-sensor Local/Cloud/Fast update policies, favourites and collapsed categories.
 - Sampling/publishing intervals, startup presentation, animation timings and update preferences.
-- Tray sensor assignments, colours and fonts.
+- Main and extra system tray/app icons: sensor assignments, custom images, colours, fonts and WHAT Desktop click actions.
 - Valid Home Assistant remote addresses and MQTT broker host, port, TLS choice, scope and username.
 
 Defaults that have never been explicitly saved may be absent. Sensor IDs refer to the original hardware; importing onto another PC does not recreate hardware or guarantee that all saved sensor IDs exist.
@@ -59,7 +59,7 @@ The YAML is not encrypted. It contains addresses, usernames and sensor names, so
 
 ## File format
 
-Schema version 1 uses a deliberately limited YAML 1.2 format, with JSON flow syntax for values. Keep the three header lines in order and quote setting names. Arrays and objects are written on one line; strings use JSON double quotes and escaping. Comments and blank lines are accepted. General YAML features such as aliases, tags, block strings and unquoted strings are not supported. Unknown settings, duplicate names, invalid types, out-of-range values and files over 4 MiB are rejected.
+Schema version 1 uses a deliberately limited YAML 1.2 format, with JSON flow syntax for values. Keep the three header lines in order and quote setting names. Arrays and objects are written on one line; strings use JSON double quotes and escaping. Comments and blank lines are accepted. General YAML features such as aliases, tags, block strings and unquoted strings are not supported. Unknown settings, duplicate names, invalid types, out-of-range values and files over 32 MiB are rejected.
 
 ```yaml
 format: "WHAT configuration"
@@ -71,3 +71,12 @@ settings:
 ```
 
 Prefer editing a WHAT-generated export so the setting names match this version. Re-importing changes only the listed supported settings. Export/import work runs on a worker thread; the queued settings merge occurs during startup before modules and connections are initialised.
+
+## WHAT Desktop profiles
+
+The full configuration export embeds all Desktop profiles, the current/default
+selection, and widget collapse states. A full import replaces the Desktop profile
+collection after validation and retains a local `desktop.before-import-*` backup.
+Use Desktop’s **Export Profile** / **Import Profile** actions to share a single
+`.whatdesktop` layout without other WHAT settings. Importing one layout adds it
+under a new name if needed; it does not replace or activate an existing profile.

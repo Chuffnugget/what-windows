@@ -372,7 +372,7 @@ void CustomModule::schedule() {
 }
 
 void CustomModule::runAction(const QString &identifier, const QString &request,
-                             std::shared_ptr<std::atomic_bool> remote, bool viaCloud) {
+                             std::shared_ptr<std::atomic_bool> remote, bool viaCloud, QDeadlineTimer startBy) {
     const auto id = identifier.startsWith("custom_action_") ? identifier.mid(14) : identifier;
     for (auto value : sources) {
         const auto definition = value.toObject();
@@ -391,11 +391,11 @@ void CustomModule::runAction(const QString &identifier, const QString &request,
             actions = std::make_unique<BackgroundWorker>("Custom actions");
         states[id].running = true;
         actions->submit(
-            [definition, lease, remote] {
+            [definition, lease, remote, startBy] {
                 return CustomSources::run(definition, [lease, remote] {
                     return !lease->load() || (remote && !remote->load()) ||
                            QThread::currentThread()->isInterruptionRequested();
-                });
+                }, startBy);
             },
             [this, id, lease, request, remote](QJsonObject result) {
                 if (states.contains(id) && states[id].lease == lease) {

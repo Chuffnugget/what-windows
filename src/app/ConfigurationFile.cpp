@@ -1,5 +1,8 @@
 #include "app/UiMotion.h"
 #include "ConfigurationFile.h"
+#include "DesktopIconOptions.h"
+#include "modules/desktop/DesktopArchive.h"
+#include <QUuid>
 #include "InstallationConfig.h"
 #include "modules/haweb/WebOptions.h"
 #include <QFile>
@@ -55,6 +58,9 @@ const QSet<QString> booleanKeys = {"start_minimised",
                                    "modules/coretemp/enabled",
                                    "modules/nvidia/enabled",
                                    "modules/haweb/enabled",
+                                   "modules/desktop/enabled",
+                                   "modules/desktop/open_on_start",
+                                   "modules/desktop/windowed",
                                    "modules/icue/enabled",
                                    "modules/windows/enabled",
                                    "modules/icue/direct",
@@ -118,6 +124,7 @@ bool number(const QJsonValue &value, double minimum, double maximum, bool intege
 }
 
 bool valid(const QString &key, const QJsonValue &value) {
+    if (key == "desktop/profiles") return value.isObject() && DesktopArchive::valid(value.toObject());
     if (key == "connections/installations") {
         if (!value.isArray()) return false;
         QSet<QString> ids;
@@ -209,19 +216,32 @@ bool valid(const QString &key, const QJsonValue &value) {
                object["tls"].isBool() && string(object["username"], 1024) &&
                (object["scope"] == "local" || (object["scope"] == "cloud" && object["tls"].toBool()));
     }
-    if (key == "tray/sensors") {
-        if (!value.isArray() || value.toArray().size() > 64)
-            return false;
-        for (auto entry : value.toArray()) {
-            if (!entry.isObject())
-                return false;
+    if (key == "tray/sensors" || key == "taskbar/icons" || key == "tray/main") {
+        const bool primary = key == "tray/main";
+        if (primary ? !value.isObject() : !value.isArray()) return false;
+        const auto entries = primary ? QJsonArray{value} : value.toArray();
+        if (entries.size() > (key == "tray/sensors" ? 64 : 33)) return false;
+        QSet<QString> ids;
+        const QSet<QString> allowed{"id", "name", "source", "foreground", "background", "font",
+                                    "sensor", "image", "target", "action", "symbol"};
+        for (const auto &entry : entries) {
+            if (!entry.isObject()) return false;
             const auto row = entry.toObject();
-            const bool hasSource = row.contains("source");
-            if (row.size() != (hasSource ? 6 : 5) || (hasSource && !string(row["source"], 64)) ||
-                !string(row["id"]) || row["id"].toString().isEmpty() ||
+            for (auto it = row.begin(); it != row.end(); ++it)
+                if (!allowed.contains(it.key())) return false;
+            const auto id = row["id"].toString();
+            if (!string(row["id"], key == "taskbar/icons" ? 80 : 512) || id.isEmpty() || ids.contains(id) ||
+                (primary && id != "main") || (key == "tray/sensors" && id == "main") ||
                 !string(row["name"], 255) || !string(row["foreground"], 32) ||
-                !string(row["background"], 32) || !string(row["font"], 512))
-                return false;
+                !string(row["background"], 32) || !string(row["font"], 512)) return false;
+            ids.insert(id);
+            if ((row.contains("source") && !string(row["source"], 64)) ||
+                (row.contains("sensor") && !string(row["sensor"], 512)) ||
+                (row.contains("image") && !string(row["image"], 1024 * 1024))) return false;
+            const bool desktop = row["target"] == "desktop";
+            if (row.contains("target") && (!desktop || id == "main")) return false;
+            if (row.contains("action") && (!desktop || !DesktopIconOptions::validAction(row["action"].toString()))) return false;
+            if (row.contains("symbol") && row["symbol"] != "" && (!desktop || row["symbol"] != "grid")) return false;
         }
         return true;
     }
@@ -240,7 +260,7 @@ bool permission(const QString &key) {
            key == "service_enabled" || key == "connections/installations";
 }
 
-QJsonObject snapshot(QSettings &settings) {
+QJsonObject snapshot(QSettings &settings, QString *error) {
     settings.sync();
     QJsonObject values;
     for (const auto &key : settings.allKeys()) {
@@ -249,7 +269,7 @@ QJsonObject snapshot(QSettings &settings) {
             key != "modules/haweb/url" && key != "modules/haweb/mode" && key != "modules/haweb/hotkey" && key != "modules/haweb/options" &&
             key != "ui/window_mode" && key != "ui/theme" && key != "ui/transition_style" && key != "ui/module_order" && key != "browser/source" &&
             key != "remote/url" && key != "selected" && key != "favourites" && key != "colours/recent" &&
-            key != "colours/favourites" && key != "mqtt/options" && key != "tray/sensors" &&
+            key != "colours/favourites" && key != "mqtt/options" && key != "tray/sensors" && key != "tray/main" && key != "taskbar/icons" &&
             key != "connections/installations" && !key.startsWith("publishing/"))
             continue;
         auto value = QJsonValue::fromVariant(settings.value(key));
@@ -260,8 +280,10 @@ QJsonObject snapshot(QSettings &settings) {
         if (key == "selected" || key == "favourites" || key == "colours/recent" ||
             key == "colours/favourites" || key == "ui/module_order")
             value = QJsonArray::fromStringList(settings.value(key).toStringList());
-        if (key == "tray/sensors")
+        if (key == "tray/sensors" || key == "taskbar/icons")
             value = QJsonDocument::fromJson(settings.value(key).toByteArray()).array();
+        if (key == "tray/main")
+            value = QJsonDocument::fromJson(settings.value(key).toByteArray()).object();
         if (key == "connections/installations") {
             QJsonArray entries;
             for (const auto &entry : value.toArray())
@@ -278,6 +300,11 @@ QJsonObject snapshot(QSettings &settings) {
         if (valid(key, value))
             values[key] = value;
     }
+    QString desktopError;
+    const auto desktop = DesktopArchive::capture(QFileInfo(settings.fileName()).absolutePath() + "/desktop", desktopError);
+    if (error) *error = desktopError;
+    if (!desktopError.isEmpty()) return {};
+    if (!desktop.isEmpty()) values["desktop/profiles"] = desktop;
     return values;
 }
 
@@ -294,7 +321,7 @@ Result decode(const QByteArray &data) {
     Result result;
     auto fail = [&](const QString &message) { return Result{{}, message}; };
     if (data.size() > maximumBytes)
-        return fail("Configuration is larger than 4 MiB.");
+        return fail("Configuration is larger than 32 MiB.");
     bool format = false, version = false, settings = false;
     const QRegularExpression entry(R"yaml(^  ("(?:[^"\\]|\\.)*"):\s*(.+)$)yaml");
     QStringDecoder utf8(QStringDecoder::Utf8);
@@ -371,7 +398,7 @@ Result read(const QString &path) {
 
 QString write(const QString &path, const QByteArray &data) {
     if (data.size() > maximumBytes)
-        return "Configuration is larger than 4 MiB.";
+        return "Configuration is larger than 32 MiB.";
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit())
         return file.errorString();
@@ -398,9 +425,11 @@ QString applyPending(QSettings &settings) {
         for (const auto &key : settings.allKeys())
             merged.setValue(key, settings.value(key));
         for (auto it = result.values.begin(); it != result.values.end(); ++it) {
-            if (it.key() == "collapsed" || it.key() == "browser/query")
+            if (it.key() == "collapsed" || it.key() == "browser/query" || it.key() == "desktop/profiles")
                 continue;
-            if (it.key() == "tray/sensors")
+            if (it.key() == "tray/main")
+                merged.setValue(it.key(), QJsonDocument(it.value().toObject()).toJson(QJsonDocument::Compact));
+            else if (it.key() == "tray/sensors" || it.key() == "taskbar/icons")
                 merged.setValue(it.key(), QJsonDocument(it.value().toArray()).toJson(QJsonDocument::Compact));
             else if (it.key() == "selected" || it.key() == "favourites") {
                 QStringList ids;
@@ -446,6 +475,15 @@ QString applyPending(QSettings &settings) {
         if (merged.status() != QSettings::NoError)
             return "Could not prepare imported settings.";
     }
+    const auto desktopPath = QFileInfo(settings.fileName()).absolutePath() + "/desktop";
+    const auto stagedDesktop = temporary.filePath("desktop");
+    const bool restoreDesktop = result.values.contains("desktop/profiles");
+    if (restoreDesktop) {
+        if (QFileInfo(desktopPath).isSymbolicLink() || QFileInfo(desktopPath).isJunction())
+            return "Desktop import refused: its destination is a linked directory.";
+        const auto error = DesktopArchive::prepare(stagedDesktop, result.values["desktop/profiles"].toObject());
+        if (!error.isEmpty()) return error;
+    }
     QFile original(settings.fileName());
     if (original.exists()) {
         if (!original.open(QIODevice::ReadOnly))
@@ -461,11 +499,29 @@ QString applyPending(QSettings &settings) {
     if (!replacement.open(QIODevice::ReadOnly))
         return replacement.errorString();
     // The local profile may contain caches larger than the portable export limit.
+    // Keep the previous Desktop directory alongside the settings rollback copy.
+    // Only fixed, locally derived paths participate in this transaction.
+    const auto desktopBackup = desktopPath + ".before-import-" + QUuid::createUuid().toString(QUuid::Id128);
+    bool movedDesktop = false;
+    if (restoreDesktop) {
+        movedDesktop = QFileInfo::exists(desktopPath);
+        if (movedDesktop && !QDir().rename(desktopPath, desktopBackup))
+            return "Could not back up Desktop profiles; nothing was imported.";
+        if (!QDir().rename(stagedDesktop, desktopPath)) {
+            if (movedDesktop) QDir().rename(desktopBackup, desktopPath);
+            return "Could not restore Desktop profiles; nothing was imported.";
+        }
+    }
     QSaveFile destination(settings.fileName());
     const auto bytes = replacement.readAll();
     if (!destination.open(QIODevice::WriteOnly) || destination.write(bytes) != bytes.size() ||
-        !destination.commit())
+        !destination.commit()) {
+        if (restoreDesktop) {
+            QDir().rename(desktopPath, stagedDesktop);
+            if (movedDesktop) QDir().rename(desktopBackup, desktopPath);
+        }
         return destination.errorString();
+    }
     settings.sync();
     if (!QFile::remove(pending))
         return "Configuration imported, but its pending file could not be removed.";

@@ -104,17 +104,21 @@ jobs:
         run: |
           Set-Location $env:PROJECT_DIR
           ./scripts/Invoke-ReleasePipeline.ps1 -Stage Build -Architecture arm64
-      - name: Prepare portable and source artifacts
+      - name: Prepare shared sources and manual-build portable archives
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
         run: |
           $artifacts = Join-Path $env:RUNNER_TEMP 'public-artifacts'
           New-Item -ItemType Directory -Path $artifacts -Force | Out-Null
           "ARTIFACT_DIR=$artifacts" >> $env:GITHUB_ENV
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          foreach ($stateFile in @('latest-release.json', 'latest-release-arm64.json')) {
-            $state = Get-Content "$env:PROJECT_DIR/build/$stateFile" -Raw | ConvertFrom-Json
-            [IO.Compression.ZipFile]::CreateFromDirectory($state.runtime,"$artifacts/WHAT-$($state.version)-Windows-$($state.architecture)-Portable.zip")
+          # Tagged builds get both portable ZIPs from the packaging stage.
+          if ($env:GITHUB_REF_TYPE -ne 'tag') {
+              foreach ($stateFile in @('latest-release.json', 'latest-release-arm64.json')) {
+                $state = Get-Content "$env:PROJECT_DIR/build/$stateFile" -Raw | ConvertFrom-Json
+                [IO.Compression.ZipFile]::CreateFromDirectory($state.runtime,"$artifacts/WHAT-$($state.version)-Windows-$($state.architecture)-Portable.zip")
+              }
           }
+          $state = Get-Content "$env:PROJECT_DIR/build/latest-release.json" -Raw | ConvertFrom-Json
           & "$env:PROJECT_DIR/scripts/Write-SourceArchive.ps1" -Destination "$artifacts/WHAT-$($state.version)-Source.zip"
           & "$env:PROJECT_DIR/scripts/Prepare-CorrespondingSource.ps1" -Runtime $state.runtime -Destination $artifacts
       - name: Sign x64 and ARM64 installer and updater assets
@@ -167,7 +171,7 @@ jobs:
             Write-Host "Temporary trust is ready; building and signing installers."
             . ./scripts/Release.Common.ps1
             foreach ($architecture in @('x64', 'arm64')) {
-              ./scripts/Invoke-ReleasePipeline.ps1 -Stage Package -Architecture $architecture
+              ./scripts/Invoke-ReleasePipeline.ps1 -Stage Package -Architecture $architecture -SkipSourceArchives
               $suffix = if ($architecture -eq 'x64') { '' } else { '-arm64' }
               $result = Get-Content "build/latest-installers$suffix.json" -Raw | ConvertFrom-Json
               Copy-Item -LiteralPath $result.installer,$result.updatePackage,$result.updateManifest,$result.portable -Destination $env:ARTIFACT_DIR -Force

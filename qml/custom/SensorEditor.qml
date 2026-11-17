@@ -230,6 +230,13 @@ ColumnLayout {
     }
 
     RowLayout {
+        Image {
+            source: "qrc:/assets/brands/what-sensors.svg"
+            Layout.preferredWidth: 24
+            Layout.preferredHeight: 24
+            sourceSize: Qt.size(72, 72)
+            fillMode: Image.PreserveAspectFit
+        }
         HintLabel {
             text: "Check Every (Seconds)"
         }

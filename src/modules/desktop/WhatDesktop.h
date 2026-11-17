@@ -1,0 +1,68 @@
+#pragma once
+#include <QObject>
+#include <QAbstractNativeEventFilter>
+#include <QPointer>
+#include <QSettings>
+#include <memory>
+
+class DesktopBackend;
+class DesktopWindowPlacement;
+class QQmlApplicationEngine;
+class QQuickWindow;
+
+// One optional canvas, owned by WHAT. No separate app identity, startup entry,
+// mandatory tray icon or process; its QML engine and profile writer exist only while open.
+class WhatDesktop final : public QObject, public QAbstractNativeEventFilter {
+    Q_OBJECT
+    Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY configurationChanged)
+    Q_PROPERTY(bool openOnStart READ openOnStart WRITE setOpenOnStart NOTIFY configurationChanged)
+    Q_PROPERTY(bool windowed READ windowed WRITE setWindowed NOTIFY configurationChanged)
+    Q_PROPERTY(bool running READ running NOTIFY stateChanged)
+    Q_PROPERTY(QString lastError READ lastError NOTIFY stateChanged)
+    Q_PROPERTY(QString profileDirectory READ profileDirectory CONSTANT)
+public:
+    WhatDesktop(QSettings &settings, const QString &directory, bool testing, QObject *parent = nullptr);
+    ~WhatDesktop() override;
+    bool enabled() const;
+    bool openOnStart() const;
+    bool windowed() const;
+    bool running() const;
+    QString lastError() const { return error_; }
+    QString profileDirectory() const { return directory_; }
+    QQuickWindow *window() const;
+    void setMainWindow(QQuickWindow *window);
+    void setEnabled(bool enabled);
+    void setOpenOnStart(bool enabled);
+    void setWindowed(bool enabled);
+    Q_INVOKABLE bool open();
+    Q_INVOKABLE bool open(bool windowed);
+    Q_INVOKABLE void minimise();
+    void performIconAction(const QString &action);
+    Q_INVOKABLE void close();
+    bool flush();
+    void shutdown();
+signals:
+    void configurationChanged();
+    void stateChanged();
+    void diagnostic(const QString &message);
+private slots:
+    void finishClose() { shutdown(); }
+private:
+    bool eventFilter(QObject *watched, QEvent *event) override;
+    bool nativeEventFilter(const QByteArray &type, void *message, qintptr *result) override;
+    bool glowUpdateQueued_ = false;
+    void updateMainWindowGlow();
+    void reportError(const QString &message);
+    QPointer<QQuickWindow> mainWindow_;
+    QSettings &settings_;
+    QString directory_;
+    QString error_;
+    bool testing_;
+    bool shuttingDown_ = false;
+    bool windowed_ = false;
+    // Destroy QML first: its destruction handlers may still save to the backend.
+    std::unique_ptr<DesktopBackend> backend_;
+    std::unique_ptr<DesktopWindowPlacement> placement_;
+    std::unique_ptr<QQmlApplicationEngine> engine_;
+    QPointer<QQuickWindow> window_;
+};

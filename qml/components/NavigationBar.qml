@@ -7,6 +7,8 @@ Rectangle {
     id: sidebar
 
     property int currentPage: 0
+    property bool desktopEnabled: false
+    signal desktopRequested
     property int expandedWidth: 204
     property bool collapsed: false
     property int maximumWidth: 360
@@ -300,6 +302,8 @@ Rectangle {
                 ToolTip.text: modelData.title + ": " + modelData.help
                 text: modelData.title
                 glyph: modelData.glyph
+                iconSource: modelData.page === 8 ? "qrc:/assets/brands/what-commands.svg"
+                    : modelData.page === 9 ? "qrc:/assets/brands/what-web.svg" : ""
                 selected: sidebar.currentPage === modelData.page
                 onClicked: sidebar.navigationRequested(modelData.page)
             }
@@ -307,6 +311,20 @@ Rectangle {
 
         Item {
             Layout.fillHeight: true
+        }
+
+        NavigationButton {
+            objectName: "desktopNavigation"
+            visible: sidebar.desktopEnabled
+            iconOnly: sidebar.collapsed
+            textExpansion: sidebar.expansion
+            expandedWidth: sidebar.expandedContentWidth
+            collapsedWidth: 48 - sidebar.dividerWidth
+            implicitHeight: sidebar.compact ? 36 : 43
+            text: "Desktop"
+            ToolTip.text: "Desktop: Open your WHAT Desktop widgets and profiles."
+            iconSource: "qrc:/assets/brands/what-desktop.svg"
+            onClicked: sidebar.desktopRequested()
         }
 
         Repeater {
@@ -417,6 +435,7 @@ Rectangle {
         anchors.top: parent.top
         anchors.bottom: parent.bottom
         width: 8
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
         cursorShape: Qt.SizeHorCursor
         hoverEnabled: true
         activeFocusOnTab: true
@@ -428,11 +447,16 @@ Rectangle {
         Accessible.name: sidebar.collapsed ? "Expand Navigation" : "Collapse Navigation"
         Accessible.description: "Click to collapse or expand navigation. Drag to resize, or use the arrow keys."
         Accessible.onPressAction: sidebar.toggleCollapsed()
-        ToolTip.text: "Navigation: Click to collapse or expand navigation. Drag to resize. When focused, use Enter or Space to toggle, or the arrow keys to resize."
+        ToolTip.text: "Navigation: Click to collapse or expand navigation. Drag to resize. Right-click to reset the width. When focused, use Enter or Space to toggle, or the arrow keys to resize."
         ToolTip.visible: containsMouse && !pressed
         ToolTip.delay: Theme.toolTipDelay
         ToolTip.timeout: Theme.toolTipTimeout
         onPressed: mouse => {
+            if (mouse.button === Qt.RightButton) {
+                sidebar.resizeTo(204);
+                sidebar.layoutEdited(sidebar.expandedWidth, false);
+                return;
+            }
             forceActiveFocus(Qt.MouseFocusReason);
             pressX = mapToItem(sidebar, mouse.x, mouse.y).x;
             pressWidth = sidebar.width;
@@ -440,7 +464,7 @@ Rectangle {
             dragging = false;
         }
         onPositionChanged: mouse => {
-            if (!pressed)
+            if (!(pressedButtons & Qt.LeftButton))
                 return;
             const delta = mapToItem(sidebar, mouse.x, mouse.y).x - pressX;
             if (!dragging && Math.abs(delta) >= Qt.styleHints.startDragDistance) {
@@ -457,7 +481,9 @@ Rectangle {
             dragging = false;
             sidebar.layoutEdited(sidebar.expandedWidth, sidebar.collapsed);
         }
-        onReleased: {
+        onReleased: mouse => {
+            if (mouse.button !== Qt.LeftButton)
+                return;
             if (dragging)
                 finishResize();
             else

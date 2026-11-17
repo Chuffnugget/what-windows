@@ -538,16 +538,20 @@ void NetworkWorker::attachPeer(WirePeer *s) {
                 replyCommand(client.session, id, false, "Too many commands; wait a few seconds and try again");
                 return;
             }
+            // Legacy direct clients do not negotiate a comparable clock. Bound their queue
+            // wait locally. New clients carry their actual remaining budget across threads.
+            QDeadlineTimer startBy(5000, Qt::PreciseTimer);
             if (client.relativeDeadlines || s->mqtt || (s->socket == outbound && outbound)) {
                 const auto key = client.relativeDeadlines ? "deadline_ms" : "expires_at";
                 const auto expires = object[key].toDouble();
                 const auto now = client.relativeDeadlines ? receivedAt : QDateTime::currentMSecsSinceEpoch();
-                if (!object[key].isDouble() || !std::isfinite(expires) || expires < now ||
+                if (!object[key].isDouble() || !std::isfinite(expires) || expires <= now ||
                     expires > now + 60000) {
                     replyCommand(client.session, id, false, client.relativeDeadlines ? "Command deadline expired"
                         : "Expired command or clock mismatch; synchronise the PC and Home Assistant clocks or update both to support session-relative deadlines");
                     return;
                 }
+                startBy.setRemainingTime(qint64(expires - now), Qt::PreciseTimer);
             }
             if (client.seen.contains(id)) {
                 replyCommand(client.session, id, false, "Duplicate command rejected");
@@ -586,7 +590,7 @@ void NetworkWorker::attachPeer(WirePeer *s) {
             }
             client.seen.insert(id);
             client.seenOrder.enqueue({receivedAt, id});
-            emit commandRequested(client.session, object);
+            emit commandRequested(client.session, object, startBy);
             return;
         }
         const auto provided = object["token"].toString().toLatin1(), expected = token.toLatin1();

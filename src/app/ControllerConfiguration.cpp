@@ -1,6 +1,7 @@
 #include "app/SettingsStore.h"
 #include "Controller.h"
 #include "ConfigurationFile.h"
+#include "modules/desktop/WhatDesktop.h"
 #include <QFileDialog>
 #include <QFile>
 #include <QFutureWatcher>
@@ -13,6 +14,10 @@ void Controller::exportConfiguration() {
                                                    "WHAT configuration (*.yaml)");
     if (path.isEmpty())
         return;
+    if (!desktop->flush()) {
+        emit configurationResult("Could not save Desktop profiles. Export cancelled.");
+        return;
+    }
     settings.sync();
     const auto profilePath = settings.fileName();
     configurationBusy = true;
@@ -27,7 +32,10 @@ void Controller::exportConfiguration() {
     });
     watcher->setFuture(QtConcurrent::run([path, profilePath] {
         QSettings profile(profilePath, SettingsStore::format());
-        const auto data = ConfigurationFile::encode(ConfigurationFile::snapshot(profile));
+        QString error;
+        const auto values = ConfigurationFile::snapshot(profile, &error);
+        if (!error.isEmpty()) return error;
+        const auto data = ConfigurationFile::encode(values);
         if (profile.status() != QSettings::NoError)
             return QString("Could not read the current configuration.");
         return ConfigurationFile::write(path, data);

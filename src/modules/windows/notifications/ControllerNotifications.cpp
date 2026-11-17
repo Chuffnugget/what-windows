@@ -23,11 +23,11 @@ void Controller::initAnnouncements() {
     });
 }
 
-void Controller::handleAnnouncementCommand(const QString &session, const QJsonObject &command) {
+void Controller::handleAnnouncementCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy) {
     const auto lease = server.commandLease(session);
     if (lease && lease->load())
         announcements->execute(command["action"].toString(), command["args"].toObject(),
-                               session + '\n' + command["id"].toString(), lease);
+                               session + '\n' + command["id"].toString(), lease, startBy);
 }
 
 QString Controller::sendDesktopNotification(const QJsonObject &args) {
@@ -65,7 +65,7 @@ QString Controller::sendDesktopNotification(const QJsonObject &args) {
     return {};
 }
 
-void Controller::handleNotificationCommand(const QString &session, const QJsonObject &command) {
+void Controller::handleNotificationCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy) {
     const auto lease = server.commandLease(session);
     if (!lease || !lease->load())
         return;
@@ -80,7 +80,7 @@ void Controller::handleNotificationCommand(const QString &session, const QJsonOb
         }
         notificationClock.restart();
         richNotifications->send(args, session + '\n' + command["id"].toString(), lease,
-                                server.installationForSession(session), server.installationLease(session));
+                                server.installationForSession(session), server.installationLease(session), startBy);
         return;
     }
     const auto error = sendDesktopNotification(command["args"].toObject());

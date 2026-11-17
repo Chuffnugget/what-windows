@@ -128,6 +128,8 @@ void Controller::selectFiltered(bool enabled) {
 bool Controller::moduleEnabled(const QString &module) const {
     if (!Architecture::moduleAvailable(module))
         return false;
+    if (module == "desktop")
+        return desktop && desktop->enabled();
     if (module == "custom")
         return customSources && customSources->enabled();
     if (module == "beacn")
@@ -197,6 +199,10 @@ bool Controller::readingBrowserEnabled(const QJsonObject &row) const {
 void Controller::setModuleEnabled(const QString &module, bool enabled) {
     if (!Architecture::moduleAvailable(module))
         return;
+    if (module == "desktop") {
+        desktop->setEnabled(enabled);
+        return;
+    }
     if (module == "haweb") {
         homeAssistantWeb->setEnabled(enabled);
         return;

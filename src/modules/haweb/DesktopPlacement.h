@@ -14,7 +14,8 @@
 // Only WHAT's window is changed; Explorer and wallpaper settings stay intact.
 class DesktopPlacement final : public QObject, public QAbstractNativeEventFilter {
 public:
-    explicit DesktopPlacement(QObject *parent) : QObject(parent) {
+    explicit DesktopPlacement(QObject *parent, bool allowTaskbarActivation = false)
+        : QObject(parent), allowTaskbarActivation(allowTaskbarActivation) {
         pending.setSingleShot(true);
         connect(&pending, &QTimer::timeout, this, [this] { place(); });
     }
@@ -71,6 +72,7 @@ private:
     HWND own = nullptr;
     bool placing = false;
     bool showingDesktop = false;
+    const bool allowTaskbarActivation;
 
     static void CALLBACK changed(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG object, LONG, DWORD,
                                  DWORD) {
@@ -99,6 +101,10 @@ private:
         if (!IsWindow(shell))
             return;
         const auto foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
+        // WHAT Desktop can be brought forward from its taskbar button for
+        // editing. Return it to the desktop when another app becomes active.
+        if (allowTaskbarActivation && foreground == own)
+            return;
         if (foreground == shell || foreground == GetShellWindow())
             showingDesktop = true;
         else if (foreground && foreground != own && foreground != FindWindowW(L"Shell_TrayWnd", nullptr))
@@ -145,7 +151,8 @@ private:
         const auto message = static_cast<MSG *>(raw);
         if (!window || !own || message->hwnd != own)
             return false;
-        if (message->message == WM_WINDOWPOSCHANGING && !placing)
+        if (message->message == WM_WINDOWPOSCHANGING && !placing &&
+            !(allowTaskbarActivation && GetForegroundWindow() == own))
             reinterpret_cast<WINDOWPOS *>(message->lParam)->flags |= SWP_NOZORDER;
         if (message->message == WM_SYSCOMMAND && (message->wParam & 0xfff0) == SC_MINIMIZE) {
             if (result)
