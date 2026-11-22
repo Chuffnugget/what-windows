@@ -90,57 +90,61 @@ Item {
         fpsTimer.lastRendered = root.renderedFrames;
     }
 
-    Component.onCompleted: {
-        console.log("[HUDPerformanceWidget] onCompleted id=", widgetIdKey, "settings=", JSON.stringify(widgetSettings), "hasWin=", !!_win);
-    }
-
     WidgetScroll {
-        id: widgetScroll
+        id: scroll
         anchors.fill: parent
+        contentHeight: metrics.implicitHeight
         ColumnLayout {
-            width: widgetScroll.availableWidth - 12
-            spacing: 12
-            Text {
-                font.family: Theme.fontFamily
-                text: root.measuring ? qsTr("RENDER RATE · LIVE") : qsTr("RENDER RATE · PAUSED")
-                color: Theme.muted
-                font.pixelSize: Theme.fontCaption
-            }
+            id: metrics
+            width: Math.max(0, scroll.availableWidth - (scroll.contentHeight > scroll.availableHeight ? 10 : 0))
+            spacing: Theme.spaceS
             RowLayout {
-                spacing: 8
+                Layout.fillWidth: true
                 Text {
-                    font.family: Theme.fontFamily
                     text: root.fpsRendered.toFixed(1)
                     color: Theme.ink
-                    font.pixelSize: Theme.fontTitle
+                    font.family: Theme.fontFamily
+                    font.pixelSize: 32
                     font.weight: Font.DemiBold
                 }
+                Text { text: qsTr("FPS"); color: Theme.secondary; font.family: Theme.fontFamily; font.pixelSize: Theme.fontBody }
+                Item { Layout.fillWidth: true }
                 Text {
+                    text: root.measuring ? qsTr("Live") : qsTr("Paused")
+                    color: root.measuring ? Theme.timeInk : Theme.secondary
                     font.family: Theme.fontFamily
-                    text: qsTr("FPS")
-                    color: Theme.secondary
-                    font.pixelSize: Theme.fontBody
+                    font.pixelSize: Theme.fontCaption
                 }
-            }
-            Text {
-                font.family: Theme.fontFamily
-                Layout.fillWidth: true
-                text: qsTr("%1 ms / frame   ·   %2 presented FPS").arg(root.fpsRendered > 0 ? (1000 / root.fpsRendered).toFixed(1) : "—").arg(root.fpsPresented.toFixed(1))
-                color: Theme.muted
-                font.pixelSize: Theme.fontCaption
-                wrapMode: Text.WordWrap
             }
             RowLayout {
-                spacing: 8
-                ActionButton {
-                    text: root.measuring ? qsTr("Pause") : qsTr("Resume")
-                    onClicked: root.measuring = !root.measuring
-                }
-                ActionButton {
-                    text: qsTr("Reset")
-                    onClicked: root.resetCounters()
-                }
+                Layout.fillWidth: true
+                spacing: Theme.spaceS
+                Metric { label: qsTr("Frame time"); value: root.fpsRendered > 0 ? qsTr("%1 ms").arg((1000 / root.fpsRendered).toFixed(1)) : "—" }
+                Metric { label: qsTr("Presented"); value: qsTr("%1 FPS").arg(root.fpsPresented.toFixed(1)) }
             }
+            RowLayout {
+                ActionButton { compact: true; text: root.measuring ? qsTr("Pause") : qsTr("Resume"); onClicked: root.measuring = !root.measuring }
+                QuietButton { compact: true; text: qsTr("Reset"); onClicked: root.resetCounters() }
+            }
+        }
+    }
+
+    component Metric: Rectangle {
+        id: metric
+        required property string label
+        required property string value
+        Layout.fillWidth: true
+        Layout.preferredWidth: 1
+        implicitHeight: 42
+        radius: Theme.cornerRadius
+        color: Theme.field
+        Column {
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.margins: Theme.spaceS
+            anchors.verticalCenter: parent.verticalCenter
+            Text { width: parent.width; text: metric.label; color: Theme.muted; font.family: Theme.fontFamily; font.pixelSize: Theme.fontSmall; elide: Text.ElideRight }
+            Text { width: parent.width; text: metric.value; color: Theme.ink; font.family: Theme.fontFamily; font.pixelSize: Theme.fontBody; font.weight: Font.DemiBold; elide: Text.ElideRight }
         }
     }
 }

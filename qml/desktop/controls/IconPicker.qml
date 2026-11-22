@@ -2,9 +2,8 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 
-Popup {
+GridPopup {
     id: root
-    popupType: Popup.Item
     property real reveal: 0
     opacity: reveal
     enter: Transition { NumberAnimation { target: root; property: "reveal"; to: 1; duration: Theme.menuAnimations ? 220 : 0; easing.type: Easing.OutCubic } }
@@ -26,7 +25,6 @@ Popup {
     y: parent ? (parent.height - height) / 2 : 0
     padding: 16
     modal: true
-    dim: false
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
     property var results: []

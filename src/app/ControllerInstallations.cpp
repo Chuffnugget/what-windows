@@ -133,6 +133,31 @@ QVariantList Controller::installations() const {
     return result;
 }
 
+QString Controller::defaultInstallationId() const {
+    const auto rows = settings.value("connections/installations").toList();
+    const auto preferred = settings.value("connections/default_installation").toString();
+    for (const auto &row : rows) {
+        if (!preferred.isEmpty() && row.toMap().value("id").toString() == preferred)
+            return preferred;
+    }
+    return rows.value(0).toMap().value("id").toString();
+}
+
+bool Controller::setDefaultInstallation(const QString &id) {
+    const auto rows = settings.value("connections/installations").toList();
+    for (const auto &row : rows) {
+        if (row.toMap().value("id").toString() == id && !id.isEmpty()) {
+            if (defaultInstallationId() != id) {
+                settings.setValue("connections/default_installation", id);
+                scheduleSettingsFlush();
+                emit installationConfigurationChanged();
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
 QVariantList Controller::installationConfiguration() const {
     auto entries = installations();
     for (auto &value : entries) {
@@ -311,6 +336,8 @@ bool Controller::deleteInstallation(const QString &id) {
         return false;
     settings.setValue("connections/installations", values);
     settings.remove(credentialKey(id));
+    if (settings.value("connections/default_installation").toString() == id)
+        settings.remove("connections/default_installation");
     installationStates.remove(id);
     installationFailure.clear();
     scheduleSettingsFlush();

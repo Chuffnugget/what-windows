@@ -1,14 +1,16 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Executable)
+param([Parameter(Mandatory)][string]$Executable, [switch]$GracefulOnly)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$targetPath = (Resolve-Path -LiteralPath $Executable).Path
-if ([IO.Path]::GetFileName($targetPath) -ine 'WHAT.exe') {
+if ([IO.Path]::GetFileName($Executable) -ine 'WHAT.exe') {
     throw 'Specify the WHAT.exe that needs to be rebuilt.'
 }
+if ($GracefulOnly -and !(Test-Path -LiteralPath $Executable -PathType Leaf)) { return }
+$targetPath = (Resolve-Path -LiteralPath $Executable).Path
 
-if (-not ('WhatBuildShutdown' -as [type])) {
+function Initialize-WhatBuildShutdown {
+    if ('WhatBuildShutdown' -as [type]) { return }
     Add-Type @'
 using System;
 using System.Runtime.InteropServices;
@@ -48,10 +50,21 @@ foreach ($appProcess in @(Get-Process -Name WHAT -ErrorAction SilentlyContinue))
         if ($appProcess.Path -ine $targetPath) { continue }
         $null = $appProcess.Handle
         if ($appProcess.HasExited) { continue }
+        Initialize-WhatBuildShutdown
         Write-Output "Closing WHAT process $($appProcess.Id): $targetPath"
-        $requested = [WhatBuildShutdown]::RequestQuit($appProcess.Id)
-        if ($requested -and $appProcess.WaitForExit(15000)) { continue }
+        # A copy launched just before the build may still be creating its window.
+        $timer = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            if ([WhatBuildShutdown]::RequestQuit($appProcess.Id)) {
+                $remaining = [int][Math]::Max(0, 15000 - $timer.ElapsedMilliseconds)
+                $null = $appProcess.WaitForExit($remaining)
+                break
+            }
+        } while (!$appProcess.WaitForExit(100) -and $timer.ElapsedMilliseconds -lt 15000)
         if (!$appProcess.HasExited) {
+            if ($GracefulOnly) {
+                throw "WHAT did not close in time. Quit $targetPath and rebuild."
+            }
             Write-Warning 'WHAT did not finish shutting down; stopping this build process.'
             $appProcess.Kill()
             if (!$appProcess.WaitForExit(5000)) { throw 'WHAT is still running.' }

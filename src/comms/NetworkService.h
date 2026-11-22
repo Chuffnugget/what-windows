@@ -43,6 +43,7 @@ class NetworkWorker : public QObject {
     Q_OBJECT
 public:
     explicit NetworkWorker(QObject *parent = nullptr) : QObject(parent) {}
+    void sendDesktopRequest(QString installation, QString route, QJsonObject request);
     void setInstallations(QJsonArray definitions,
                          QHash<QString, std::shared_ptr<std::atomic_bool>> guards);
     std::shared_ptr<NetworkControl> control = std::make_shared<NetworkControl>();
@@ -67,6 +68,8 @@ public:
     QString error;
 signals:
     void installationState(QString id, QVariantMap state);
+    void desktopRoute(QString installation, QString route);
+    void desktopMessage(QString installation, QString route, QVariantMap message);
     void installationTransportFailed(QString id, QString requested, QString retained, QString message);
     void listenFinished(quint64 request, bool ok, quint16 port, QString error);
     void clientCount(int count, quint64 total);
@@ -92,6 +95,13 @@ private:
     QString transportRevision;
     QTimer *transportDeadline = nullptr;
     QSet<WirePeer *> transportPeers;
+    QSet<WirePeer *> desktopPeers;
+    WirePeer *desktopPeer = nullptr;
+    QString desktopRouteId;
+    QString desktopSubscription;
+    QHash<QString, QDeadlineTimer> desktopPending;
+    void changeDesktopPeer(WirePeer *peer);
+    bool receiveDesktopMessage(WirePeer *peer, const QJsonObject &message);
     void applyInstallationOptions(QJsonObject options);
     void activateInstallationTransport(WirePeer *peer, const QJsonObject &request);
     bool isActiveInstallationPeer(WirePeer *peer) const;
@@ -178,6 +188,7 @@ public:
     void setMqtt(QJsonObject options);
     void setDiagnostics(bool enabled);
     void setInstallations(QJsonArray definitions);
+    void sendDesktopRequest(QString installation, QString route, QJsonObject request);
     QString installationForSession(const QString &session) const;
     std::shared_ptr<std::atomic_bool> installationLease(const QString &session) const;
 
@@ -208,6 +219,8 @@ public:
     std::shared_ptr<std::atomic_bool> commandLease(const QString &session);
 signals:
     void installationState(QString id, QVariantMap state);
+    void desktopRoute(QString installation, QString route);
+    void desktopMessage(QString installation, QString route, QVariantMap message);
     void installationTransportFailed(QString id, QString requested, QString retained, QString message);
     void listenFinished(quint64 request, bool ok, quint16 port, QString error);
     void clientCount(int count, quint64 total);

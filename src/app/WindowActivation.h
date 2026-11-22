@@ -4,20 +4,22 @@
 #include <QQuickWindow>
 #include <QScreen>
 #include <QTimer>
+#include <limits>
 
 inline UINT whatOpenWindowMessage() {
     static const UINT message = RegisterWindowMessageW(L"WHAT.OpenMainWindow.1");
     return message;
 }
 
-// Setup sends this only after the user approves closing WHAT for installation.
-// Unlike WM_QUIT, it does not ask auxiliary icon windows to accept a close event.
+// Setup and local development builds use this to exit through normal cleanup.
 inline UINT whatInstallerQuitMessage() {
     static const UINT message = RegisterWindowMessageW(L"WHAT.QuitForInstaller.1");
     return message;
 }
 
-inline bool notifyExistingWhatWindow(qint64 processId) {
+inline HWND findWhatMainWindow(qint64 processId) {
+    if (processId <= 0 || processId > std::numeric_limits<DWORD>::max())
+        return nullptr;
     struct Search {
         DWORD pid;
         HWND window = nullptr;
@@ -35,10 +37,21 @@ inline bool notifyExistingWhatWindow(qint64 processId) {
             return TRUE;
         },
         reinterpret_cast<LPARAM>(&search));
-    if (!search.window)
+    return search.window;
+}
+
+inline bool notifyExistingWhatWindow(qint64 processId) {
+    const HWND window = findWhatMainWindow(processId);
+    if (!window)
         return false;
-    AllowSetForegroundWindow(search.pid);
-    return PostMessageW(search.window, whatOpenWindowMessage(), 1, 0) != FALSE;
+    AllowSetForegroundWindow(DWORD(processId));
+    return PostMessageW(window, whatOpenWindowMessage(), 1, 0) != FALSE;
+}
+
+inline bool requestExistingWhatWindowQuit(qint64 processId) {
+    const HWND window = findWhatMainWindow(processId);
+    return window && GetPropW(window, L"WHAT.InstallerQuit")
+           && PostMessageW(window, whatInstallerQuitMessage(), 0, 0);
 }
 
 inline void restoreWhatWindow(QQuickWindow *window, const QString &savedMode = {}) {

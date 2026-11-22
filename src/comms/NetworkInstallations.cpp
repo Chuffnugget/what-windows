@@ -104,6 +104,8 @@ void NetworkWorker::setInstallations(QJsonArray definitions,
         connect(child, &NetworkWorker::diagnostic, this, [this, child](const QString &text) {
             emit diagnostic("Installation [" + child->installationOptions["name"].toString() + "]: " + text);
         });
+        connect(child, &NetworkWorker::desktopRoute, this, &NetworkWorker::desktopRoute);
+        connect(child, &NetworkWorker::desktopMessage, this, &NetworkWorker::desktopMessage);
         connect(child, &NetworkWorker::commandRequested, this, &NetworkWorker::commandRequested);
         connect(child, &NetworkWorker::installationTransportFailed, this,
                 &NetworkWorker::installationTransportFailed);

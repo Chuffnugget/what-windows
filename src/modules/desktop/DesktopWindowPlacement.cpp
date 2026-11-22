@@ -24,8 +24,7 @@ void DesktopWindowPlacement::setMainWindow(QWindow* win)
 #ifdef Q_OS_WIN
     desktop_.reset();
     if (mainWindow_) connect(mainWindow_, &QWindow::visibilityChanged, this, [this](QWindow::Visibility visibility) {
-        // Restoring through the taskbar bypasses WhatDesktop::open(). Reattach
-        // after an explicit minimise so it still returns to the desktop.
+        // Reattach when a minimised canvas is restored, including by Windows.
         if (sticky_ && visibility == QWindow::Windowed && !desktop_) {
             desktop_ = std::make_unique<DesktopPlacement>(nullptr, true);
             desktop_->attach(mainWindow_);
@@ -45,8 +44,7 @@ void DesktopWindowPlacement::sizeToAvailableGeometry()
     // availableGeometry excludes the taskbar/dock
     const QRect r = s->availableGeometry();
 
-    mainWindow_->setVisibility(QWindow::Windowed);
-    mainWindow_->setFlags(Qt::FramelessWindowHint | Qt::Window);
+    mainWindow_->setFlags(Qt::FramelessWindowHint | Qt::Tool);
     mainWindow_->setGeometry(r);
 }
 
@@ -59,14 +57,9 @@ void DesktopWindowPlacement::applyStartupChrome()
     desktop_.reset();
 #endif
     sizeToAvailableGeometry();
-    mainWindow_->show();
+    mainWindow_->setVisibility(QWindow::Windowed);
     sticky_ = true;
 #ifdef Q_OS_WIN
-    // Keep a top-level taskbar window; parenting to Explorer would remove it
-    // from the taskbar and can change the process's DPI awareness.
-    const auto hwnd = reinterpret_cast<HWND>(mainWindow_->winId());
-    const auto style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (style | WS_EX_APPWINDOW) & ~WS_EX_TOOLWINDOW);
     if (!desktop_) desktop_ = std::make_unique<DesktopPlacement>(nullptr, true);
     desktop_->attach(mainWindow_);
 #endif
@@ -81,11 +74,24 @@ void DesktopWindowPlacement::showNormal()
     desktop_.reset();
 #endif
 
-    mainWindow_->setFlags(Qt::Window);
+    mainWindow_->setFlags(Qt::Tool | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
+                          Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint);
     mainWindow_->setVisibility(QWindow::Windowed);
-    mainWindow_->show();
-    mainWindow_->raise();
+}
+
+void DesktopWindowPlacement::bringToFront()
+{
+    if (!mainWindow_) return;
+    if (!mainWindow_->isVisible() || mainWindow_->visibility() == QWindow::Minimized)
+        mainWindow_->showNormal();
+#ifdef Q_OS_WIN
+    if (desktop_) {
+        desktop_->bringToFront();
+        return;
+    }
+#endif
     mainWindow_->requestActivate();
+    mainWindow_->raise();
 }
 
 void DesktopWindowPlacement::minimize()

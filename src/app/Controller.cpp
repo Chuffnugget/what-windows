@@ -362,6 +362,15 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
     } else
         generateToken();
     initialiseInstallations();
+    auto *desktopBridge = desktop->homeAssistant();
+    desktopBridge->setInstallations(installations(), defaultInstallationId());
+    connect(this, &Controller::installationConfigurationChanged, desktopBridge, [this, desktopBridge] {
+        desktopBridge->setInstallations(installations(), defaultInstallationId());
+    });
+    connect(&server, &NetworkService::installationState, desktopBridge, &DesktopHomeAssistant::setConnection);
+    connect(&server, &NetworkService::desktopRoute, desktopBridge, &DesktopHomeAssistant::setRoute);
+    connect(&server, &NetworkService::desktopMessage, desktopBridge, &DesktopHomeAssistant::receiveMessage);
+    connect(desktopBridge, &DesktopHomeAssistant::request, &server, &NetworkService::sendDesktopRequest);
     for (const auto &s : settings.value("selected").toStringList())
         selected.insert(s);
     if (!QSslSocket::supportsSsl())
@@ -1060,21 +1069,15 @@ void Controller::saveSettings(double sampling, int publishing, int port, const Q
 }
 
 void Controller::copyPairing() {
-    const auto entries = settings.value("connections/installations").toList();
-    if (!entries.isEmpty()) {
-        copyInstallationPairing(entries.first().toMap().value("id").toString());
-        return;
-    }
-
+    const auto id = defaultInstallationId();
+    if (!id.isEmpty())
+        copyInstallationPairing(id);
 }
 
 void Controller::copyToken() {
-    const auto entries = settings.value("connections/installations").toList();
-    if (!entries.isEmpty()) {
-        copyInstallationToken(entries.first().toMap().value("id").toString());
-        return;
-    }
-
+    const auto id = defaultInstallationId();
+    if (!id.isEmpty())
+        copyInstallationToken(id);
 }
 
 void Controller::copyFingerprint() {

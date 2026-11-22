@@ -27,6 +27,7 @@ public:
 
     void setPreferred(bool value);
     void setDiagnostics(bool enabled);
+    void setDesktopFrames(bool enabled) { desktopFrames.store(enabled); }
     void recordFrame(bool delta, int readings);
     void recordFeedback(qint64 elapsedMs);
     void recordResult(bool ok, bool submitted);
@@ -38,6 +39,7 @@ signals:
 
 private:
     friend class ControllerTests;
+    std::atomic_bool desktopFrames{false};
     MQTTAsync client = nullptr;
     QJsonObject config;
     QString device, secret, epoch, base;

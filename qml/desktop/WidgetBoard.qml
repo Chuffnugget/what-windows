@@ -5,6 +5,7 @@ import "widgets"
 import "contexts"
 import "controls"
 import "BoardLayout.js" as BoardLayout
+import "widgets/homeassistant/Bindings.js" as EntityBindings
 
 Item {
     id: board
@@ -85,6 +86,8 @@ Item {
     property bool inspectorOpen: false
     property rect inspectorGlowRect: Qt.rect(0, 0, 0, 0)
     property bool inspectorGlowActive: false
+    readonly property alias promptGridGlow: promptGlow
+    readonly property alias dropdownGridGlow: dropdownGlow
     readonly property bool widgetPickerOpen: ctx.visible
     property string inspectorPage: "widget"
     property string selectedWidgetId: ""
@@ -199,17 +202,34 @@ Item {
     }
     signal profileApplied(string name)
 
-    function defaultWidgetIcon(kind) {
-        return ({Performance: "mdi:chart-line", HomeMarker: "mdi:home-outline", JumpLink: "mdi:arrow-top-right", Profiles: "mdi:layers-outline", GridSettings: "mdi:grid"})[kind] || "mdi:cog-outline";
+    readonly property var widgetCatalogue: backendManager ? backendManager.widgetCatalogue : []
+    readonly property var catalogueByKind: {
+        const entries = Object.create(null);
+        for (const entry of widgetCatalogue) entries[entry.kind] = entry;
+        return entries;
+    }
+    function definition(kind) {
+        return Object.prototype.hasOwnProperty.call(catalogueByKind, kind) ? catalogueByKind[kind] : {};
+    }
+
+    function desktopIconForEntity(row) {
+        const library = backendManager ? backendManager.iconLibrary : null;
+        return library && library.ready && row.icon ? library.canonicalId(row.icon) : "";
+    }
+    function defaultWidgetIcon(kind, settings) {
+        if (kind === "HaEntity" && settings && settings.display && settings.display.icon)
+            return settings.display.icon;
+        return definition(kind).icon || "mdi:help-circle-outline";
     }
 
     function isNavigationKind(kind) {
-        return kind === "JumpLink" || kind === "HomeMarker";
+        return definition(kind).navigation === true;
     }
 
     TextMetrics {
         id: jumpTextMetrics
         font.pixelSize: Theme.fontBody
+        font.weight: Font.DemiBold
     }
     function jumpLabelFor(id) {
         const index = indexForWidgetId(id);
@@ -255,10 +275,7 @@ Item {
     }
 
     function configurationPage(kind) {
-        return ({
-                Settings: "settings",
-                GridSettings: "board"
-            })[kind] || "";
+        return definition(kind).page || "";
     }
 
     function openInspector(page, id) {
@@ -514,7 +531,9 @@ Item {
 
     // ---- Grid appearance (shader uniforms) ----
     property string gridBgHex: backendManager ? backendManager.loadSetting("board.gridBgHex", "#10151e").toString() : "#10151e"
-    property real gridBgAlpha: backendManager ? clamp01(backendManager.loadSetting("board.gridBgAlpha", 1.0), 1.0) : 1.0
+    property real gridBgAlpha: backendManager
+        ? clamp01(backendManager.loadSetting("board.gridBgAlpha", Theme.defaultBoardBackground.a), Theme.defaultBoardBackground.a)
+        : Theme.defaultBoardBackground.a
 
     property string gridMinorHex: backendManager ? backendManager.loadSetting("board.gridMinorHex", "#16212b").toString() : "#16212b"
     property real gridMinorAlpha: backendManager ? clamp01(backendManager.loadSetting("board.gridMinorAlpha", 1.0), 1.0) : 1.0
@@ -652,7 +671,7 @@ Item {
         const key = _sid(idKey);
         const idx = indexForWidgetId(key);
         if (idx < 0) {
-            console.warn("[WidgetBoard] patchWidgetSettings: no widget idKey=", key, "patch=", JSON.stringify(patch));
+            console.warn("[WidgetBoard] patchWidgetSettings: no widget idKey=", key);
             dumpWidgetIds("patch-miss");
             return false;
         }
@@ -665,7 +684,6 @@ Item {
         for (const p in patch)
             next[p] = patch[p];
 
-        console.log("[WidgetBoard] patchWidgetSettings OK id=", key, "kind=", m.kind, "patch=", JSON.stringify(patch));
 
         cardsModel.set(idx, {
             idKey: m.idKey,
@@ -1006,7 +1024,7 @@ Item {
             if (key === "board.gridBgHex")
                 gridBgHex = String(value);
             else if (key === "board.gridBgAlpha")
-                gridBgAlpha = clamp01(value, (isFinite(gridBgAlpha) ? gridBgAlpha : 1.0));
+                gridBgAlpha = clamp01(value, (isFinite(gridBgAlpha) ? gridBgAlpha : Theme.defaultBoardBackground.a));
             else if (key === "board.gridMinorHex")
                 gridMinorHex = String(value);
             else if (key === "board.gridMinorAlpha")
@@ -1277,19 +1295,8 @@ Item {
     }
 
     function _defaultTitleForKind(kind) {
-        if (kind === "Profiles")
-            return "Profiles";
-        if (kind === "Performance")
-            return "HUD Performance";
-        if (kind === "Settings")
-            return "Settings";
-        if (kind === "GridSettings")
-            return "Grid Settings";
-        if (kind === "HomeMarker")
-            return "Home Marker";
-        if (kind === "JumpLink")
-            return "Jump Link";
-        return kind || "Widget";
+        const entry = definition(kind);
+        return entry.cardTitle || entry.title || kind || "Widget";
     }
 
     function _isGenericTitle(t) {
@@ -1552,6 +1559,23 @@ Item {
         objectName: "inspectorGridGlow"
         active: board.inspectorGlowActive && !board.exiting
     }
+    component PopupLight: GridGlow {
+        property var popups: []
+        readonly property var current: popups.length ? popups[popups.length - 1] : null
+        readonly property rect bounds: current ? current.glowBounds : Qt.rect(0, 0, 0, 0)
+        // Keep the last visible footprint while the grid light fades after close.
+        property rect footprint: Qt.rect(0, 0, 0, 0)
+        onBoundsChanged: if (bounds.width > 0 && bounds.height > 0) footprint = bounds
+        active: !!current && !board.exiting
+        function addPopup(popup) {
+            popups = [...popups.filter(other => other !== popup), popup];
+        }
+        function removePopup(popup) {
+            popups = popups.filter(other => other !== popup);
+        }
+    }
+    PopupLight { id: promptGlow }
+    PopupLight { id: dropdownGlow }
 
     ListModel {
         id: cardsModel
@@ -1559,8 +1583,23 @@ Item {
 
     property point lastClick: Qt.point(0, 0)
 
-    function addWidget(kind, screenX, screenY, worldPosition) {
-        if (exiting || kind === "HomeAssistant")
+    function addEntityWidget(installation, entity, worldPosition, inspect) {
+        if (exiting || _exitRunning || _applyingProfile)
+            return "";
+        // Sensor Browser can add while the canvas is still showing its startup animation.
+        loadAfterSplash();
+        if (!_activeProfileName.length || _activeProfileName !== currentProfileName())
+            return "";
+        const id = addWidget("HaEntity", undefined, undefined, worldPosition, inspect);
+        if (id) {
+            patchWidgetSettings(id, {display: EntityBindings.automaticDisplay(installation, entity)});
+            updateWidgetTitle(id, entity.name || entity.entity_id);
+        }
+        return id;
+    }
+
+    function addWidget(kind, screenX, screenY, worldPosition, inspect) {
+        if (exiting || !definition(kind).view && !definition(kind).page)
             return "";
         if (kind === "HomeMarker" && homeMarkerIdKey().length) {
             centerOnWidgetId(homeMarkerIdKey());
@@ -1571,8 +1610,8 @@ Item {
             openInspector(page);
             return "";
         }
-        const baseW = kind === "JumpLink" ? measuredJumpWidth(qsTr("Choose destination")) : kind === "HomeMarker" ? measuredJumpWidth(qsTr("Home")) : 320;
-        const baseH = isNavigationKind(kind) ? 44 : kind === "Performance" ? 240 : 200;
+        const baseW = kind === "JumpLink" ? measuredJumpWidth(qsTr("Choose destination")) : kind === "HomeMarker" ? measuredJumpWidth(qsTr("Home")) : definition(kind).initialWidth || 320;
+        const baseH = isNavigationKind(kind) ? 44 : kind === "Performance" ? 240 : definition(kind).initialHeight || 200;
         const viewport = viewportForLayout();
         if (worldPosition) {
             viewport.x = safeNumber(worldPosition.x, viewport.x);
@@ -1598,9 +1637,12 @@ Item {
         });
         tidyUndo = [];
         layoutRevision++;
-        selectWidget(newId);
+        if (inspect !== false)
+            selectWidget(newId);
         if (spawn.y * zoom - offsetY + baseH * zoom > height - 16)
             centerOnWidgetId(newId);
+        if (inspect !== false && definition(kind).editor)
+            openInspector("widget", newId);
         scheduleAutoSave("addWidget");
         return newId;
     }
@@ -1630,6 +1672,7 @@ Item {
             return Qt.vector4d(rect.x, rect.y, rect.width, rect.height);
         }
         property vector4d u_windowLight: Qt.vector4d(board.accentColor.r, board.accentColor.g, board.accentColor.b, u_windowRect.z > 0 ? 0.8 : 0)
+        property real u_screenGlowRadius: board.dragGlowRadius * board.zoom
         property real u_edit: board.editReveal
         property vector4d u_dragRect: Qt.vector4d(board.dragRect.x, board.dragRect.y, board.dragRect.width, board.dragRect.height)
         property vector4d u_dragLight: Qt.vector4d(board.dragLightColor.r, board.dragLightColor.g, board.dragLightColor.b, board.dragGlow)
@@ -1637,10 +1680,14 @@ Item {
         readonly property rect menuRect: board.menuGlowIsContext ? board.widgetMenuGlowRect : ctx.glowRect
         property vector4d u_menuRect: Qt.vector4d(menuRect.x, menuRect.y, menuRect.width, menuRect.height)
         property vector4d u_menuLight: Qt.vector4d(board.accentColor.r, board.accentColor.g, board.accentColor.b, pickerGlow.strength)
-        property real u_menuRadius: board.dragGlowRadius * board.zoom * pickerGlow.spread
+        property real u_menuRadius: u_screenGlowRadius * pickerGlow.spread
         property vector4d u_panelRect: Qt.vector4d(board.inspectorGlowRect.x, board.inspectorGlowRect.y, board.inspectorGlowRect.width, board.inspectorGlowRect.height)
         property vector4d u_panelLight: Qt.vector4d(board.accentColor.r, board.accentColor.g, board.accentColor.b, inspectorGlow.strength)
-        property real u_panelRadius: board.dragGlowRadius * board.zoom * inspectorGlow.spread
+        property real u_panelRadius: u_screenGlowRadius * inspectorGlow.spread
+        property vector4d u_promptRect: Qt.vector4d(promptGlow.footprint.x, promptGlow.footprint.y, promptGlow.footprint.width, promptGlow.footprint.height)
+        property vector4d u_dropdownRect: Qt.vector4d(dropdownGlow.footprint.x, dropdownGlow.footprint.y, dropdownGlow.footprint.width, dropdownGlow.footprint.height)
+        property vector2d u_promptGlow: Qt.vector2d(promptGlow.strength, u_screenGlowRadius * promptGlow.spread)
+        property vector2d u_dropdownGlow: Qt.vector2d(dropdownGlow.strength, u_screenGlowRadius * dropdownGlow.spread)
 
         vertexShader: "qrc:/what/desktop/shaders/grid.vert.qsb"
         fragmentShader: "qrc:/what/desktop/shaders/grid.frag.qsb"
@@ -1659,9 +1706,6 @@ Item {
         width: board.width
         height: board.height
 
-        function componentForKind(k) {
-            return k === "Profiles" ? profilesComp : k === "Performance" ? perfComp : k === "GridSettings" ? gridSettingsComp : k === "HomeMarker" ? homeMarkerComp : k === "JumpLink" ? jumpLinkComp : settingsComp;
-        }
 
         Repeater {
             model: cardsModel
@@ -1722,7 +1766,7 @@ Item {
                 }
                 modelId: idKey
                 title: cardTitle
-                iconName: settings && settings.icon ? String(settings.icon) : board.defaultWidgetIcon(kind)
+                iconName: settings && settings.icon ? String(settings.icon) : board.defaultWidgetIcon(kind, settings)
                 iconColor: Theme.widgetIconColor(settings)
                 x: posX
                 y: posY
@@ -1780,7 +1824,7 @@ Item {
                     anchors.fill: parent
                     active: false
                     asynchronous: true
-                    sourceComponent: world.componentForKind(kind)
+                    source: Qt.resolvedUrl(board.definition(widgetCard.kind).view || "widgets/MissingWidget.qml")
 
                     // Load once on first exposure; keep draft state on later pans/collapses.
                     function loadIfVisible() {
@@ -1801,6 +1845,12 @@ Item {
                     onLoaded: {
                         if (status !== Loader.Ready || !item)
                             return;
+                        if ("definition" in item)
+                            item.definition = board.definition(widgetCard.kind);
+                        if ("activeOnBoard" in item)
+                            item.activeOnBoard = Qt.binding(() => widgetCard.inViewport && !widgetCard.collapsed
+                                && board.visible && !board.exiting && !widgetCard.removing && board.window
+                                && board.window.visible && board.window.visibility !== Window.Minimized);
                         if ("board" in item)
                             item.board = world.boardRef;
                         if ("widgetIdKey" in item)
@@ -1818,30 +1868,6 @@ Item {
             board._onCardExitFinished();
         }
 
-        Component {
-            id: settingsComp
-            SettingsWidget {}
-        }
-        Component {
-            id: gridSettingsComp
-            GridSettingsWidget {}
-        }
-        Component {
-            id: profilesComp
-            ProfileSwitcher {}
-        }
-        Component {
-            id: perfComp
-            HUDPerformanceWidget {}
-        }
-        Component {
-            id: homeMarkerComp
-            HomeMarkerWidget {}
-        }
-        Component {
-            id: jumpLinkComp
-            JumpLinkWidget {}
-        }
     }
 
     Rectangle {

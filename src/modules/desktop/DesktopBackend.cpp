@@ -13,8 +13,9 @@
 #include <QDir>
 #include <QRegularExpression>
 
-DesktopBackend::DesktopBackend(QObject* parent, const QString &dataDirectory)
+DesktopBackend::DesktopBackend(QObject* parent, const QString &dataDirectory, DesktopHomeAssistant *homeAssistant)
     : QObject(parent),
+    homeAssistant_(homeAssistant ? homeAssistant : new DesktopHomeAssistant(this)),
     settings_(new DesktopSettingsStore(this, dataDirectory))
 {
     qDebug() << "[DesktopBackend] init"
@@ -41,6 +42,8 @@ QColor DesktopBackend::accentColor() const
     if (hex.match(name).hasMatch()) return QColor(name);
     return QColor("#1eb9e8");
 }
+
+QVariantList DesktopBackend::widgetCatalogue() const { return DesktopArchive::widgetCatalogue(); }
 
 bool DesktopBackend::saveSetting(const QString& key, const QVariant& value)
 {
@@ -237,6 +240,15 @@ void DesktopBackend::importProfile(QString path) {
     auto *watcher = new QFutureWatcher<Result>(this);
     connect(watcher, &QFutureWatcher<Result>::finished, this, [this, watcher] {
         auto result = watcher->result();
+        if (result.second.isEmpty()) {
+            importSources_ = DesktopArchive::importSources(result.first);
+            if (!importSources_.isEmpty()) {
+                pendingImport_ = std::move(result.first);
+                emit importSourcesChanged();
+                watcher->deleteLater();
+                return;
+            }
+        }
         bool success = result.second.isEmpty() && acceptImportedProfile(result.first, result.second);
         transferBusy_ = false;
         emit transferBusyChanged();
@@ -248,4 +260,27 @@ void DesktopBackend::importProfile(QString path) {
         const auto profile = DesktopArchive::readProfile(path, error);
         return Result{profile, error};
     }));
+}
+
+void DesktopBackend::finishProfileImport(const QVariantMap &destinations) {
+    if (pendingImport_.isEmpty()) return;
+    QString error;
+    auto profile = DesktopArchive::remapImportedProfile(pendingImport_, destinations,
+            homeAssistant() ? homeAssistant()->installations() : QVariantList{}, error);
+    if (!error.isEmpty()) {
+        emit transferResult(error, false);
+        return;
+    }
+    const bool success = acceptImportedProfile(profile, error);
+    cancelProfileImport();
+    emit transferResult(success ? "Desktop profile imported. Select it to load." : error, success);
+}
+
+void DesktopBackend::cancelProfileImport() {
+    if (pendingImport_.isEmpty()) return;
+    pendingImport_ = {};
+    importSources_.clear();
+    transferBusy_ = false;
+    emit importSourcesChanged();
+    emit transferBusyChanged();
 }

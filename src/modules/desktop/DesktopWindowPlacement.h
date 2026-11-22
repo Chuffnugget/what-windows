@@ -23,6 +23,7 @@ public:
 
     // Convenience ops used by tray:
     Q_INVOKABLE void showNormal();
+    void bringToFront();
     Q_INVOKABLE void minimize();
     Q_INVOKABLE void stickyFullscreen(); // same as applyStartupChrome()
 

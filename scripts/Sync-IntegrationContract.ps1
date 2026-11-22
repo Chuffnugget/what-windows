@@ -5,6 +5,7 @@ $IntegrationRoot = [IO.Path]::GetFullPath($IntegrationRoot)
 $destination = Join-Path (Split-Path $PSScriptRoot -Parent) 'tests/integration_contract'
 $files = @(
     'custom_components/what/api.py',
+    'custom_components/what/mqtt_transport.py',
     'custom_components/what/protocol.py',
     'custom_components/what/custom_protocol.py',
     'custom_components/what/beacn_protocol.py',

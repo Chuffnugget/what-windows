@@ -27,7 +27,7 @@ Item {
             spacing: 16
             Text {
                 font.family: Theme.fontFamily
-                text: panel.widget ? panel.widget.kind : ""
+                text: panel.widget ? panel.board.definition(panel.widget.kind).title || panel.widget.kind : ""
                 font.pixelSize: Theme.fontCaption
                 color: Theme.muted
             }
@@ -46,6 +46,17 @@ Item {
                 maximumLength: 100
                 onEditingFinished: if (canCommit(panel.board))
                     panel.board.updateWidgetTitle(editingTarget, text)
+            }
+            Loader {
+                id: entityInspectorLoader
+                Layout.fillWidth: true
+                visible: active
+                active: !!panel.widget && !!panel.board.definition(panel.widget.kind).editor
+                source: active ? Qt.resolvedUrl(panel.board.definition(panel.widget.kind).editor) : ""
+                onLoaded: {
+                    item.board = panel.board;
+                    item.widget = Qt.binding(() => panel.widget);
+                }
             }
             WidgetIconEditor {
                 Layout.fillWidth: true

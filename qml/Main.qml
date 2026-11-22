@@ -101,11 +101,12 @@ ApplicationWindow {
 
     Component.onCompleted: {
         syncWidgetTheme();
-        controller.setBrowserVisible(browserPresented);
+        controller.setBrowserVisible(windowsBrowserPresented);
     }
     // Hidden and minimised pages do not need browser-model refreshes.
     readonly property bool browserPresented: visible && visibility !== Window.Minimized && previewPage === 1
-    onBrowserPresentedChanged: controller.setBrowserVisible(browserPresented)
+    readonly property bool windowsBrowserPresented: browserPresented && !sensorsPage.browsingHomeAssistant
+    onWindowsBrowserPresentedChanged: controller.setBrowserVisible(windowsBrowserPresented)
     property string feedback: ""
     readonly property bool mqttActive: status.running && (status.connectionTls || "").indexOf("MQTT") >= 0
     readonly property bool apiActive: status.running
@@ -661,7 +662,7 @@ ApplicationWindow {
         NavigationBar {
             id: sidebar
             desktopEnabled: controller.desktop.enabled
-            onDesktopRequested: controller.desktop.open()
+            onDesktopRequested: controller.desktop.bringToFront()
             expandedWidth: controller.sidebarWidth
             collapsed: controller.sidebarCollapsed
             maximumWidth: Math.max(180, Math.min(360, window.width - 790))
@@ -732,11 +733,12 @@ ApplicationWindow {
 
                 AppPage {
                     title: "Sensors"
-                    subtitle: "Choose exactly which readings Home Assistant receives."
+                    subtitle: "Browse readings and controls from this PC and your Home Assistant installations."
 
                     contentItem: SensorsPage {
                         id: sensorsPage
 
+                        active: window.browserPresented
                         controller: window.controller
                         backdropSource: applicationSurface
                         onCustomSensorRequested: definitionDialog.edit(controller.customSources.newDefinition("sensor"))

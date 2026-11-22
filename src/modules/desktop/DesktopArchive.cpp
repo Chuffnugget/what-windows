@@ -11,6 +11,42 @@
 #include <cmath>
 
 namespace {
+struct WidgetCatalogue {
+    QVariantList entries;
+    QSet<QString> kinds;
+    WidgetCatalogue() {
+        QFile file(":/what/desktop/widgets/catalog.json");
+        if (!file.open(QIODevice::ReadOnly)) {
+            qCritical("Could not load the built-in Desktop widget catalogue");
+            return;
+        }
+        entries = QJsonDocument::fromJson(file.readAll()).array().toVariantList();
+        for (const auto &entry : entries)
+            kinds.insert(entry.toMap().value("kind").toString());
+    }
+};
+const WidgetCatalogue &catalogue() {
+    static const WidgetCatalogue data;
+    return data;
+}
+
+bool validBindings(const QJsonObject &settings) {
+    for (const auto *key : {"action", "display"}) {
+        const auto value = settings.value(key);
+        if (value.isUndefined()) continue;
+        if (!value.isObject()) return false;
+        const auto binding = value.toObject();
+        for (const auto *field : {"installationId", "installationName", "sourceSlot", "sourceName",
+                                  "entityId", "registryId", "service"}) {
+            const auto v = binding.value(field);
+            if (!v.isUndefined() && (!v.isString() || v.toString().size() > 512)) return false;
+        }
+        if (binding.contains("reviewRequired") && !binding["reviewRequired"].isBool()) return false;
+        if (binding.contains("data") && !binding["data"].isObject()) return false;
+    }
+    return true;
+}
+
 bool safeName(const QString &name, int maximumLength) {
     static const QRegularExpression allowed("\\A[A-Za-z0-9 _-]+\\z");
     static const QRegularExpression reserved("^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$", QRegularExpression::CaseInsensitiveOption);
@@ -26,11 +62,16 @@ bool validProfile(const QJsonObject &p) {
     for (const auto &key : settings.keys())
         if (!key.startsWith("ui.") && !key.startsWith("board.")) return false;
     QSet<QString> ids;
-    const QSet<QString> kinds{"Performance", "HomeMarker", "JumpLink", "Profiles", "Settings", "GridSettings"};
+    static const QRegularExpression kindIdentifier("\\A[A-Za-z][A-Za-z0-9_.-]{0,79}\\z");
     for (const auto &value : p["widgets"].toArray()) {
         const auto widget = value.toObject();
         const auto id = widget["idKey"].toVariant().toString();
-        if (!safeName(id, 100) || ids.contains(id) || !kinds.contains(widget["kind"].toString())) return false;
+        const auto kind = widget["kind"].toString();
+        // Unrecognised kinds are retained as inert placeholders. Only shipped registry entries
+        // can supply executable widget views or editors.
+        if (!safeName(id, 100) || ids.contains(id) || !kindIdentifier.match(kind).hasMatch()) return false;
+        if (catalogue().kinds.contains(kind) && kind.startsWith("Ha") &&
+            !validBindings(widget["settings"].toObject())) return false;
         ids.insert(id);
         for (const auto *key : {"posX", "posY", "w", "h"}) {
             const auto v = widget.value(key);
@@ -45,6 +86,60 @@ bool validProfile(const QJsonObject &p) {
             value["expandedHeight"].toDouble() < 0 || value["expandedHeight"].toDouble() > 1600) return false;
     }
     return QJsonDocument(p).toJson(QJsonDocument::Compact).size() <= 4 * 1024 * 1024;
+}
+
+// Share layouts using file-local installation slots. Identically named houses still get
+// separate slots. Treat hand-authored files containing local IDs exactly like exports.
+QJsonObject portableBindings(QJsonObject profile) {
+    QHash<QString, QString> slotsBySource;
+    auto widgets = profile["widgets"].toArray();
+    for (qsizetype index = 0; index < widgets.size(); ++index) {
+        auto widget = widgets[index].toObject();
+        const auto kind = widget["kind"].toString();
+        const bool displayCanControl = kind == "HaLight" || kind == "HaEntity";
+        auto settings = widget["settings"].toObject();
+        bool changed = false;
+        for (const auto *role : {"display", "action"}) {
+            if (!settings.value(role).isObject()) continue;
+            auto binding = settings.value(role).toObject();
+            if (QLatin1StringView(role) == "action" && binding.isEmpty() && displayCanControl) {
+                settings.remove(role);
+                changed = true;
+                continue;
+            }
+            // A future widget may use these property names for unrelated presentation data.
+            if (!widget["kind"].toString().startsWith("Ha") && !binding.contains("installationId") &&
+                !binding.contains("sourceSlot")) continue;
+            const auto localId = binding.take("installationId").toString();
+            const auto oldSlot = binding.take("sourceSlot").toString();
+            const auto localName = binding.take("installationName").toString();
+            const auto oldName = binding.take("sourceName").toString();
+            const auto name = localName.isEmpty() ? oldName : localName;
+            if (!localId.isEmpty() || !oldSlot.isEmpty()) {
+                const QString source = localId.isEmpty() ? "slot:" + oldSlot : "id:" + localId;
+                if (!slotsBySource.contains(source))
+                    slotsBySource.insert(source, QString("home-%1").arg(slotsBySource.size() + 1));
+                binding["sourceSlot"] = slotsBySource.value(source);
+                binding["sourceName"] = name.left(512);
+            }
+            binding.remove("registryId");
+            if (QLatin1StringView(role) == "action") {
+                binding.remove("data"); // Script parameters can include private text and codes.
+                binding["reviewRequired"] = true;
+            } else if (displayCanControl) {
+                // Re-selecting the entity confirms the control target on its remapped home.
+                binding["reviewRequired"] = true;
+            }
+            settings[role] = binding;
+            changed = true;
+        }
+        if (changed) {
+            widget["settings"] = settings;
+            widgets[index] = widget;
+        }
+    }
+    profile["widgets"] = widgets;
+    return profile;
 }
 QJsonObject readObject(const QString &path, QString &error) {
     QFile file(path);
@@ -101,6 +196,71 @@ QJsonObject loadLayout(const QDir &profiles, const QString &name, QSettings &sta
 
 bool DesktopArchive::validProfileName(const QString &name) {
     return safeName(name, maximumProfileNameLength);
+}
+QVariantList DesktopArchive::widgetCatalogue() { return catalogue().entries; }
+
+QVariantList DesktopArchive::importSources(const QJsonObject &profile) {
+    QVariantList sources;
+    QHash<QString, qsizetype> lookup;
+    for (const auto &item : profile["widgets"].toArray()) {
+        const auto widget = item.toObject();
+        for (const auto *role : {"display", "action"}) {
+            const auto binding = widget["settings"].toObject().value(role).toObject();
+            const auto slot = binding.value("sourceSlot").toString();
+            if (slot.isEmpty()) continue;
+            if (!lookup.contains(slot)) {
+                lookup.insert(slot, sources.size());
+                sources.append(QVariantMap{{"slot", slot}, {"name", binding["sourceName"].toString()},
+                                           {"targets", QStringList{}}});
+            }
+            auto source = sources[lookup[slot]].toMap();
+            auto targets = source["targets"].toStringList();
+            QStringList reference{widget["title"].toString(widget["kind"].toString()), QString::fromLatin1(role)};
+            for (const auto *field : {"entityId", "service"}) {
+                const auto id = binding.value(field).toString();
+                if (!id.isEmpty()) reference.append(id);
+            }
+            targets.append(reference.join(" · "));
+            source["targets"] = targets;
+            sources[lookup[slot]] = source;
+        }
+    }
+    return sources;
+}
+
+QJsonObject DesktopArchive::remapImportedProfile(QJsonObject profile, const QVariantMap &destinations,
+                                                 const QVariantList &installations, QString &error) {
+    QHash<QString, QString> names;
+    for (const auto &item : installations) {
+        const auto house = item.toMap();
+        names.insert(house.value("id").toString(), house.value("name").toString());
+    }
+    auto widgets = profile["widgets"].toArray();
+    for (qsizetype i = 0; i < widgets.size(); ++i) {
+        auto widget = widgets[i].toObject();
+        auto settings = widget["settings"].toObject();
+        for (const auto *role : {"display", "action"}) {
+            if (!settings.value(role).isObject()) continue;
+            auto binding = settings.value(role).toObject();
+            const auto slot = binding.value("sourceSlot").toString();
+            const auto id = slot.isEmpty() ? QString{} : destinations.value(slot).toString();
+            if (!id.isEmpty()) {
+                if (!names.contains(id)) {
+                    error = "A selected Home Assistant installation no longer exists. Choose another installation.";
+                    return {};
+                }
+                binding["installationId"] = id;
+                binding["installationName"] = names.value(id);
+                binding.remove("sourceSlot");
+                binding.remove("sourceName");
+            }
+            settings[role] = binding;
+        }
+        if (widget.contains("settings")) widget["settings"] = settings;
+        widgets[i] = widget;
+    }
+    profile["widgets"] = widgets;
+    return profile;
 }
 
 bool DesktopArchive::supportedProfileVersion(const QJsonObject &document) {
@@ -184,9 +344,9 @@ QJsonObject DesktopArchive::readProfile(const QString &path, QString &error) {
     const auto p = wrapper["profile"].toObject();
     if (error.isEmpty() && (wrapper["format"] != "WHAT Desktop profile" || wrapper["version"].toInt() != 1 || !validProfile(p)))
         error = "This is not a supported WHAT Desktop profile.";
-    return error.isEmpty() ? p : QJsonObject{};
+    return error.isEmpty() ? portableBindings(p) : QJsonObject{};
 }
 QString DesktopArchive::writeProfile(const QString &path, const QJsonObject &p) {
     if (!validProfile(p)) return "Invalid Desktop profile.";
-    return writeObject(path, {{"format", "WHAT Desktop profile"}, {"version", 1}, {"profile", p}});
+    return writeObject(path, {{"format", "WHAT Desktop profile"}, {"version", 1}, {"profile", portableBindings(p)}});
 }

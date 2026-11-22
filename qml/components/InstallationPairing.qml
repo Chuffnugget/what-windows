@@ -10,7 +10,8 @@ ColumnLayout {
     required property var controller
     required property Item backdropSource
     property bool hideAddress: true
-    property string selectedInstallationId: ""
+    property string chosenInstallationId: ""
+    readonly property string selectedInstallationId: chosenInstallationId || controller.defaultInstallationId
     readonly property var installations: controller.installationConfiguration
     readonly property var selectedInstallation: installations.find(row => row.id === selectedInstallationId) || null
     readonly property var status: controller.info
@@ -21,12 +22,13 @@ ColumnLayout {
 
     // Model refreshes must not move the selection to another installation's token.
     function syncSelection() {
-        if (!selectedInstallation)
-            selectedInstallationId = installations.length ? installations[0].id : "";
+        if (chosenInstallationId && !installations.some(row => row.id === chosenInstallationId))
+            chosenInstallationId = "";
         installationChoice.currentIndex = installationChoice.indexOfValue(selectedInstallationId);
     }
 
     onInstallationsChanged: Qt.callLater(syncSelection)
+    onSelectedInstallationIdChanged: Qt.callLater(syncSelection)
     Component.onCompleted: syncSelection()
 
     InstallationEditor {
@@ -35,7 +37,7 @@ ColumnLayout {
         controller: pairing.controller
         backdropSource: pairing.backdropSource
         onSaved: id => {
-            pairing.selectedInstallationId = id;
+            pairing.chosenInstallationId = id;
             pairing.syncSelection();
         }
     }
@@ -51,7 +53,7 @@ ColumnLayout {
     HintLabel {
         Layout.fillWidth: true
         wrapMode: Text.WordWrap
-        text: "Choose an existing installation to pair again or update its details. Use Add for another Home Assistant server."
+        text: "Choose an existing home or add another. When pairing in Home Assistant, choose what this PC can do. By default, WHAT Desktop can view and control the home’s shared entities. Windows permissions separately govern what the home can do on this PC."
     }
 
     RowLayout {
@@ -70,7 +72,10 @@ ColumnLayout {
             enabled: count > 0
             displayText: count ? currentText : "No Installations Yet"
             ToolTip.text: "Choose the Home Assistant server you want to pair. Each installation has its own token."
-            onActivated: pairing.selectedInstallationId = currentValue
+            onActivated: {
+                pairing.chosenInstallationId = currentValue;
+                pairing.syncSelection();
+            }
         }
 
         ActionButton {

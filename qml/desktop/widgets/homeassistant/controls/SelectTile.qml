@@ -1,0 +1,23 @@
+import QtQuick
+import QtQuick.Layouts
+import ".."
+import "../Bindings.js" as Bindings
+import "../../../controls"
+
+ColumnLayout {
+    id: root
+    property var tile: null
+    readonly property var spec: tile ? tile.primaryField : ({})
+    ReadingLabel { Layout.fillWidth: true; text: root.tile?.hasReading ? root.tile.valueText : "—" }
+    ChoiceBox {
+        Layout.fillWidth: true
+        objectName: "desktopEntityChoice"
+        readonly property string optionList: JSON.stringify(Array.from(root.spec.options || []))
+        model: JSON.parse(optionList)
+        currentIndex: root.tile ? model.indexOf(Bindings.controlValue(root.tile.actionRow, root.spec.name)) : -1
+        displayText: currentIndex < 0 ? qsTr("Choose an option") : currentText
+        enabled: !!root.tile && root.tile.canAct && !!root.spec.name
+        Accessible.name: root.spec.label || qsTr("Option")
+        onActivated: index => { const data = {}; data[root.spec.name] = model[index]; root.tile.run(root.tile.descriptor, data); }
+    }
+}

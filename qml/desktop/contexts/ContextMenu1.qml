@@ -2,6 +2,8 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import "../controls"
+import "../widgets/homeassistant"
+import "../widgets/homeassistant/Bindings.js" as EntityBindings
 
 Popup {
     id: root
@@ -10,8 +12,8 @@ Popup {
     property var board: null
     readonly property var hostWindow: board ? board.window : null
     parent: hostWindow ? hostWindow.contentItem : null
-    width: Math.min(428, parent ? parent.width - 16 : 428)
-    height: Math.min(implicitHeight, parent ? parent.height - 16 : implicitHeight)
+    width: Math.min(browsing ? 760 : 428, parent ? parent.width - 16 : 428)
+    height: Math.min(browsing ? 596 : implicitHeight, parent ? parent.height - 16 : implicitHeight)
     padding: 16
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
@@ -54,36 +56,19 @@ Popup {
     property Item sidebarAnchor: null
     property point spawnPosition: Qt.point(0, 0)
     property point worldPosition: Qt.point(0, 0)
-    readonly property var catalogue: [
-        {
-            kind: "Performance",
-            glyph: "mdi:chart-line",
-            name: qsTr("Performance"),
-            description: qsTr("Frame rate and rendering"),
-            category: qsTr("Widget")
-        },
-        {
-            kind: "HomeMarker",
-            glyph: "mdi:home-outline",
-            name: qsTr("Home"),
-            description: qsTr("Return to this marker"),
-            category: qsTr("Shortcut")
-        },
-        {
-            kind: "JumpLink",
-            glyph: "mdi:arrow-top-right",
-            name: qsTr("Jump link"),
-            description: qsTr("Go to another widget"),
-            category: qsTr("Shortcut")
-        }
-,
-        {kind: "Profiles", glyph: "mdi:layers-outline", name: qsTr("Profiles"),
-         description: qsTr("Switch between Desktop layouts"), category: qsTr("Widget")}
-    ]
+    property bool browsing: false
+    property bool chooseWidgetType: false
+    property var selectedEntity: null
+    property var selectedInstallation: null
+    readonly property var catalogue: board ? board.widgetCatalogue.filter(entry => !entry.page) : []
     readonly property var filteredWidgets: {
-        const words = searchInput.text.trim().toLowerCase().split(/\s+/);
+        const words = widgetList.query.split(/\s+/);
         return catalogue.filter(entry => {
-            const terms = (entry.name + " " + entry.description + " " + entry.category + " " + entry.kind).toLowerCase();
+            if (entry.kind === "HaEntity" && !root.selectedEntity && !searchInput.text.trim())
+                return false; // Already offered by the primary button.
+            if (root.selectedEntity && !EntityBindings.compatible(entry, root.selectedEntity))
+                return false;
+            const terms = [entry.title, entry.description, entry.pickerCategory, entry.group, entry.kind].join(" ").toLowerCase();
             return words.every(word => terms.includes(word));
         });
     }
@@ -107,6 +92,9 @@ Popup {
         spawnPosition = Qt.point(boardX, boardY);
         worldPosition = Qt.point((boardX + board.offsetX) / board.zoom, (boardY + board.offsetY) / board.zoom);
         sidebarAnchor = null;
+        browsing = false;
+        chooseWidgetType = false;
+        selectedEntity = null;
         searchInput.clear();
         clampToWindow();
         open();
@@ -119,26 +107,63 @@ Popup {
         travelEnabled = false;
         placeAtPointer = false;
         sidebarAnchor = anchor || null;
+        browsing = false;
+        chooseWidgetType = false;
+        selectedEntity = null;
         searchInput.clear();
         clampToWindow();
         open();
         Qt.callLater(clampToWindow);
     }
 
-    function activateIndex(index) {
-        const entry = filteredWidgets[index];
+    function activateEntry(entry) {
         if (!entry || !board)
             return;
-        if (placeAtPointer)
-            board.addWidget(entry.kind, undefined, undefined, worldPosition);
-        else
-            board.addWidget(entry.kind);
+        if (entry.kind === "HaEntity" && !selectedEntity) {
+            startBrowsing(false);
+            return;
+        }
+        addEntry(entry, selectedInstallation, selectedEntity);
+    }
+
+    function startBrowsing(customType) {
+        chooseWidgetType = customType;
+        selectedEntity = null;
+        selectedInstallation = null;
+        searchInput.clear();
+        browsing = true;
+    }
+
+    function addEntry(entry, installation, entity) {
+        const position = placeAtPointer ? worldPosition : undefined;
+        if (entry.kind === "HaEntity" && entity && installation) {
+            board.addEntityWidget(installation, entity, position, true);
+            close();
+            return;
+        }
+        const id = board.addWidget(entry.kind, undefined, undefined, position);
+        if (id && entity && installation) {
+            const binding = EntityBindings.saved(installation, entity);
+            const patch = {display: binding};
+            const glyph = board.desktopIconForEntity(entity);
+            if (glyph) patch.icon = glyph;
+            if (entry.control && entry.kind !== "HaLight") {
+                patch.action = binding;
+                const actions = EntityBindings.actionsFor(entry, entity);
+                if (actions.length === 1) {
+                    const field = EntityBindings.actionField(entry.filter, actions[0]);
+                    patch.action = Object.assign({}, binding, {service:actions[0].id, variant:EntityBindings.variant(actions[0]), field:field ? field.name : ""});
+                }
+            }
+            board.patchWidgetSettings(id, patch);
+            board.updateWidgetTitle(id, entity.name || entity.entity_id);
+        }
         close();
     }
 
     onOpened: {
         clampToWindow();
-        grid.currentIndex = grid.count ? 0 : -1;
+        widgetList.positionViewAtBeginning();
         searchInput.forceActiveFocus();
     }
     onWidthChanged: if (visible)
@@ -196,10 +221,24 @@ Popup {
                 Text {
                     font.family: Theme.fontFamily
                     Layout.fillWidth: true
-                    text: qsTr("Add to board")
+                    text: root.browsing ? qsTr("Home Assistant entities")
+                          : root.selectedEntity ? qsTr("Widgets for %1").arg(root.selectedEntity.name || root.selectedEntity.entity_id)
+                                              : qsTr("Add to board")
+                    textFormat: Text.PlainText
+                    elide: Text.ElideRight
                     color: Theme.ink
                     font.pixelSize: Theme.fontSection
                     font.weight: Font.DemiBold
+                }
+                QuietButton {
+                    visible: root.browsing || !!root.selectedEntity
+                    text: qsTr("All widgets")
+                    onClicked: {
+                        root.browsing = false;
+                        root.selectedEntity = null;
+                        searchInput.clear();
+                        searchInput.forceActiveFocus();
+                    }
                 }
                 QuietButton {
                     compact: true
@@ -208,113 +247,66 @@ Popup {
                     onClicked: root.close()
                 }
             }
-            InputField {
-                id: searchInput
-                objectName: "widgetPickerSearch"
+            ActionButton {
+                objectName: "browseDesktopEntities"
                 Layout.fillWidth: true
-                placeholderText: qsTr("Find a widget or shortcut…")
-                Accessible.name: qsTr("Find a widget or shortcut")
-                onTextChanged: grid.currentIndex = 0
-                Keys.onDownPressed: if (grid.count) {
-                    grid.currentIndex = 0;
-                    grid.forceActiveFocus();
-                }
-                Keys.onReturnPressed: root.activateIndex(grid.currentIndex)
-                Keys.onEnterPressed: root.activateIndex(grid.currentIndex)
-                Keys.onEscapePressed: root.close()
+                visible: !root.browsing
+                primary: !root.selectedEntity
+                glyph: "home"
+                text: root.selectedEntity ? qsTr("Choose another entity") : qsTr("Home Assistant entity")
+                onClicked: root.startBrowsing(!!root.selectedEntity)
             }
-            GridView {
-                id: grid
-                objectName: "widgetPickerGrid"
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
-                Layout.preferredHeight: count ? Math.ceil(count / 2) * cellHeight : 96
-                cellWidth: width / 2
-                cellHeight: 150
-                clip: true
-                boundsBehavior: Flickable.StopAtBounds
-                model: root.filteredWidgets
-                keyNavigationEnabled: true
-                Keys.onReturnPressed: root.activateIndex(currentIndex)
-                Keys.onEnterPressed: root.activateIndex(currentIndex)
-                Keys.onEscapePressed: root.close()
-                Keys.onUpPressed: event => {
-                    if (currentIndex < 2)
+                active: root.browsing && root.visible
+                visible: active
+                sourceComponent: EntityPicker {
+                    bridge: backendManager.homeAssistant
+                    onChosen: (installation, row) => {
+                        if (!root.chooseWidgetType) {
+                            root.addEntry(root.board.definition("HaEntity"), installation, row);
+                            return;
+                        }
+                        root.selectedEntity = row;
+                        root.selectedInstallation = installation;
+                        root.browsing = false;
                         searchInput.forceActiveFocus();
-                    else
-                        event.accepted = false;
-                }
-                ScrollBar.vertical: ScrollBar {
-                    policy: ScrollBar.AsNeeded
-                }
-                delegate: Button {
-                    id: tile
-                    required property var modelData
-                    required property int index
-                    objectName: "pickerItem-" + modelData.kind
-                    readonly property string glyphName: modelData.glyph
-                    width: grid.cellWidth - 8
-                    height: grid.cellHeight - 8
-                    padding: 12
-                    hoverEnabled: true
-                    text: modelData.kind === "HomeMarker" && root.board.homeMarkerIdKey().length ? qsTr("Go to Home") : modelData.name
-                    Accessible.description: modelData.description
-                    onActiveFocusChanged: if (activeFocus)
-                        grid.currentIndex = index
-                    onClicked: root.activateIndex(index)
-                    background: Rectangle {
-                        radius: Theme.cornerRadius
-                        color: tile.down ? Theme.pressed : tile.hovered ? Theme.hover : Theme.field
-                        border.color: tile.hovered || tile.down || tile.visualFocus || (grid.activeFocus && grid.currentIndex === tile.index) ? Theme.accent : Theme.separator
-                    }
-                    contentItem: ColumnLayout {
-                        spacing: 6
-                        RowLayout {
-                            Layout.fillWidth: true
-                            Glyph {
-                                name: tile.glyphName
-                                ink: Theme.accent
-                                Layout.preferredWidth: 28
-                                Layout.preferredHeight: 28
-                            }
-                            Item {
-                                Layout.fillWidth: true
-                            }
-                            Text {
-                                font.family: Theme.fontFamily
-                                text: tile.modelData.category
-                                color: Theme.muted
-                                font.pixelSize: Theme.fontSmall
-                            }
-                        }
-                        Text {
-                            font.family: Theme.fontFamily
-                            Layout.fillWidth: true
-                            text: tile.text
-                            color: Theme.ink
-                            font.pixelSize: Theme.fontBody
-                            font.weight: Font.DemiBold
-                            elide: Text.ElideRight
-                        }
-                        Text {
-                            font.family: Theme.fontFamily
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-                            text: tile.modelData.description
-                            color: Theme.secondary
-                            font.pixelSize: Theme.fontCaption
-                            wrapMode: Text.WordWrap
-                        }
                     }
                 }
-                Text {
-                    font.family: Theme.fontFamily
-                    anchors.centerIn: parent
-                    visible: grid.count === 0
-                    text: qsTr("No matching widgets")
-                    color: Theme.muted
-                    font.pixelSize: Theme.fontBody
-                }
+            }
+            OptionCheckBox {
+                objectName: "desktopChooseWidgetType"
+                visible: root.browsing
+                text: qsTr("Choose a custom widget type")
+                checked: root.chooseWidgetType
+                onToggled: root.chooseWidgetType = checked
+            }
+            InputField {
+                id: searchInput
+                visible: !root.browsing
+                objectName: "widgetPickerSearch"
+                Layout.fillWidth: true
+                placeholderText: root.selectedEntity ? qsTr("Filter compatible widgets…") : qsTr("Find a widget or shortcut…")
+                Accessible.name: placeholderText
+                Keys.onDownPressed: widgetList.focusFromSearch()
+                Keys.onReturnPressed: widgetList.activate(widgetList.defaultIndex())
+                Keys.onEnterPressed: widgetList.activate(widgetList.defaultIndex())
+                Keys.onEscapePressed: root.close()
+            }
+            WidgetCategoryList {
+                id: widgetList
+                visible: !root.browsing
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.minimumHeight: 0
+                Layout.preferredHeight: 320
+                entries: root.filteredWidgets
+                query: searchInput.text.trim().toLowerCase()
+                hasHome: !!root.board && !!root.board.homeMarkerIdKey()
+                onEntryChosen: entry => root.activateEntry(entry)
+                onSearchFocusRequested: searchInput.forceActiveFocus()
+                Keys.onEscapePressed: root.close()
             }
         }
     }

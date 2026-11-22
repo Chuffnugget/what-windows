@@ -3,6 +3,8 @@
 #include <QAbstractNativeEventFilter>
 #include <QPointer>
 #include <QSettings>
+#include "DesktopHomeAssistant.h"
+#include "DesktopIconLibrary.h"
 #include <memory>
 
 class DesktopBackend;
@@ -20,6 +22,8 @@ class WhatDesktop final : public QObject, public QAbstractNativeEventFilter {
     Q_PROPERTY(bool running READ running NOTIFY stateChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY stateChanged)
     Q_PROPERTY(QString profileDirectory READ profileDirectory CONSTANT)
+    Q_PROPERTY(DesktopHomeAssistant *homeAssistant READ homeAssistant CONSTANT)
+    Q_PROPERTY(DesktopIconLibrary *iconLibrary READ iconLibrary CONSTANT)
 public:
     WhatDesktop(QSettings &settings, const QString &directory, bool testing, QObject *parent = nullptr);
     ~WhatDesktop() override;
@@ -29,6 +33,9 @@ public:
     bool running() const;
     QString lastError() const { return error_; }
     QString profileDirectory() const { return directory_; }
+    DesktopHomeAssistant *homeAssistant() const { return homeAssistant_; }
+    DesktopIconLibrary *iconLibrary();
+    Q_INVOKABLE bool addEntityWidget(const QString &installationId, const QVariantMap &entity);
     QQuickWindow *window() const;
     void setMainWindow(QQuickWindow *window);
     void setEnabled(bool enabled);
@@ -36,6 +43,7 @@ public:
     void setWindowed(bool enabled);
     Q_INVOKABLE bool open();
     Q_INVOKABLE bool open(bool windowed);
+    Q_INVOKABLE bool bringToFront();
     Q_INVOKABLE void minimise();
     void performIconAction(const QString &action);
     Q_INVOKABLE void close();
@@ -52,9 +60,12 @@ private:
     bool nativeEventFilter(const QByteArray &type, void *message, qintptr *result) override;
     bool glowUpdateQueued_ = false;
     void updateMainWindowGlow();
+    bool showCanvas(bool asWindow, bool activate);
     void reportError(const QString &message);
     QPointer<QQuickWindow> mainWindow_;
     QSettings &settings_;
+    DesktopHomeAssistant *homeAssistant_;
+    DesktopIconLibrary *iconLibrary_ = nullptr;
     QString directory_;
     QString error_;
     bool testing_;

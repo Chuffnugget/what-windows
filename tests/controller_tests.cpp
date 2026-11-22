@@ -485,6 +485,8 @@ private slots:
             QCOMPARE(local.installations().size(), 1);
             auto original = local.installations().first().toMap();
             ids.append(original["id"].toString());
+            QCOMPARE(local.defaultInstallationId(), ids.first());
+            QCOMPARE(local.desktop->homeAssistant()->defaultInstallationId(), ids.first());
             const auto credential = "connections/credentials/" + ids.first();
             originalToken = unprotectSecret(local.settings.value(credential).toMap()["token"].toByteArray());
             original["name"] = "Main House";
@@ -497,7 +499,11 @@ private slots:
                 ids.append(local.installations().last().toMap()["id"].toString());
             }
             QCOMPARE(local.installations().size(), 4);
+            QVERIFY(local.setDefaultInstallation(ids.last()));
+            QVERIFY(!local.setDefaultInstallation("missing-home"));
+            QCOMPARE(local.desktop->homeAssistant()->defaultInstallationId(), ids.last());
             auto broker = local.installations().last().toMap();
+            broker["name"] = "Renamed Default Home";
             broker["type"] = "mqtt";
             broker["mqtt"] = QVariantMap{{"host", "localhost"}, {"port", 1883}, {"tls", false},
                 {"scope", "local"}, {"username", "fixture"}, {"ca", ""}, {"certificate", ""}, {"key", ""}};
@@ -515,6 +521,7 @@ private slots:
             const auto imported = ConfigurationFile::decode(backup);
             QVERIFY2(imported.error.isEmpty(), qPrintable(imported.error));
             QCOMPARE(imported.values["connections/installations"].toArray().size(), 4);
+            QCOMPARE(imported.values["connections/default_installation"].toString(), ids.last());
             QVERIFY(local.setInstallationEnabled(ids[1], true));
             QVERIFY(local.deleteInstallation(ids[2]));
             QCOMPARE(local.installations().size(), 3);
@@ -523,6 +530,9 @@ private slots:
             Controller restored(dir.path(), true);
             restored.stopService();
             QCOMPARE(restored.installations().size(), 3);
+            QCOMPARE(restored.defaultInstallationId(), ids.last());
+            QVERIFY(restored.deleteInstallation(ids.last()));
+            QCOMPARE(restored.desktop->homeAssistant()->defaultInstallationId(), ids.first());
             QCOMPARE(restored.installations().first().toMap()["name"].toString(), QString("Main House"));
             QVERIFY(restored.installations()[1].toMap()["enabled"].toBool());
             const auto key = "connections/credentials/" + ids.first();
@@ -533,6 +543,127 @@ private slots:
         Controller empty(dir.path(), true);
         empty.stopService();
         QVERIFY(empty.installations().isEmpty()); // An empty list is deliberate, not a migration trigger.
+        QVERIFY(empty.defaultInstallationId().isEmpty());
+        QVERIFY(empty.desktop->homeAssistant()->defaultInstallationId().isEmpty());
+    }
+
+    void desktopHomeAssistantLiveFixture() {
+        QTemporaryDir dir;
+        const auto identity = TlsIdentity::renew(dir.path(), true);
+        auto ssl = QSslConfiguration::defaultConfiguration();
+        ssl.setLocalCertificate(identity.certificate);
+        ssl.setPrivateKey(identity.key);
+        ssl.setPeerVerifyMode(QSslSocket::VerifyNone);
+
+        NetworkService service;
+        DesktopHomeAssistant desktop;
+        connect(&desktop, &DesktopHomeAssistant::request, &service, &NetworkService::sendDesktopRequest);
+        connect(&service, &NetworkService::desktopRoute, &desktop, &DesktopHomeAssistant::setRoute);
+        connect(&service, &NetworkService::desktopMessage, &desktop, &DesktopHomeAssistant::receiveMessage);
+        connect(&service, &NetworkService::installationState, &desktop, &DesktopHomeAssistant::setConnection);
+        QSignalSpy results(&desktop, &DesktopHomeAssistant::result);
+        const QStringList houses{QString(32, 'a'), QString(32, 'b')};
+        QJsonArray definitions;
+        for (const auto &house : houses) {
+            definitions.append(QJsonObject{{"id", house}, {"name", house.left(1)}, {"type", "api"},
+                                           {"enabled", true}, {"token", house + house}});
+        }
+        desktop.setInstallations(definitions.toVariantList());
+        service.configure("desktop-fixture", QString(64, 'z'), ssl);
+        service.setInstallations(definitions);
+        QVERIFY(service.listen(QHostAddress::LocalHost, 0));
+        quint16 port = 0;
+        QMetaObject::invokeMethod(service.worker, [&] { port = service.worker->server->serverPort(); },
+                                  Qt::BlockingQueuedConnection);
+        QList<QJsonObject> inbox[2];
+        QWebSocket peers[2];
+        auto post = [&](int i, QJsonObject message) {
+            peers[i].sendTextMessage(QString::fromUtf8(QJsonDocument(message).toJson(QJsonDocument::Compact)));
+        };
+        using Frames = QList<QJsonObject>;
+        auto find = [](const Frames &frames, const QString &key, const QString &value) {
+            for (const auto &frame : frames)
+                if (frame[key] == value) return frame;
+            return QJsonObject{};
+        };
+        for (int i = 0; i < 2; ++i) {
+            peers[i].setSslConfiguration(ssl);
+            connect(&peers[i], &QWebSocket::connected, this, [&, i] {
+                post(i, {{"type", "auth"}, {"protocol", 2}, {"token", houses[i] + houses[i]}, {"desktop_v1", true}});
+            });
+            connect(&peers[i], &QWebSocket::textMessageReceived, this, [&, i](const QString &wire) {
+                inbox[i].append(QJsonDocument::fromJson(wire.toUtf8()).object());
+            });
+            peers[i].open(QUrl(QString("wss://localhost:%1").arg(port)));
+        }
+        for (int i = 0; i < 2; ++i) {
+            QTRY_VERIFY(find(inbox[i], "type", "hello")["desktop_v1"].toBool());
+            QVERIFY(!desktop.installations().at(i).toMap()["supported"].toBool());
+            post(i, {{"type", "desktop_ready"}, {"web_url", i ? "file:///tmp" : "https://home.example"}});
+            QTRY_VERIFY(desktop.installations().at(i).toMap()["supported"].toBool());
+        }
+        QTRY_VERIFY(desktop.installations().first().toMap()["webAvailable"].toBool());
+        QVERIFY(!desktop.installations().last().toMap()["webAvailable"].toBool());
+        QVERIFY(!desktop.openPage(houses[0], "https://elsewhere.example"));
+        const QVariantMap binding{{"entity_id", "light.kitchen"}, {"registry_id", "same-registry-id"}};
+        const auto first = desktop.watch(houses[0], binding).value("handle").toString();
+        const auto duplicate = desktop.watch(houses[0], binding).value("handle").toString();
+        const auto second = desktop.watch(houses[1], binding).value("handle").toString();
+        QVERIFY(!first.isEmpty() && !duplicate.isEmpty() && !second.isEmpty());
+        QString subscriptions[2];
+        for (int i = 0; i < 2; ++i) {
+            QTRY_VERIFY(!find(inbox[i], "op", "subscribe").isEmpty());
+            const auto subscription = find(inbox[i], "op", "subscribe");
+            QCOMPARE(subscription["bindings"].toArray().size(), 1);
+            subscriptions[i] = subscription["id"].toString();
+            auto reading = QJsonObject::fromVariantMap(binding);
+            reading["state"] = i ? "off" : "on";
+            post(i, {{"type", "desktop_result"}, {"id", subscriptions[i]}, {"ok", true}, {"rows", QJsonArray{reading}}});
+        }
+        QTRY_COMPARE(desktop.state(houses[0], binding)["state"].toString(), "on");
+        QTRY_COMPARE(desktop.state(houses[1], binding)["state"].toString(), "off");
+        const auto action = desktop.act(houses[0], binding, "light.turn_off", {});
+        QTRY_VERIFY(!find(inbox[0], "id", action).isEmpty());
+        QVERIFY(find(inbox[1], "id", action).isEmpty());
+        post(1, {{"type", "desktop_result"}, {"id", action}, {"ok", true}});
+        const auto search = desktop.search(houses[1], "ceiling", "button", 25, "kitchen", "light");
+        QTRY_COMPARE(find(inbox[1], "id", search)["offset"].toInt(), 25);
+        QCOMPARE(find(inbox[1], "id", search)["area"].toString(), "kitchen");
+        QCOMPARE(find(inbox[1], "id", search)["domain"].toString(), "light");
+        QVERIFY(find(inbox[0], "id", search).isEmpty());
+        post(1, {{"type", "desktop_result"}, {"id", search}, {"ok", true}, {"rows", QJsonArray{}}});
+        QTRY_COMPARE(results.size(), 1);
+        QCOMPARE(results.first().first().toString(), search);
+        const auto stale = desktop.detail(houses[1], binding, "history", {});
+        QTRY_VERIFY(!find(inbox[1], "id", stale).isEmpty());
+        desktop.cancel(stale);
+        QTRY_COMPARE(find(inbox[1], "op", "cancel")["target"].toString(), stale);
+        post(1, {{"type", "desktop_result"}, {"id", stale}, {"ok", true}});
+        desktop.cancel(action); // An in-flight action must still report its outcome.
+        post(0, {{"type", "desktop_result"}, {"id", action}, {"ok", false}, {"message", "Permission denied"}});
+        QTRY_COMPARE(results.size(), 2);
+        QCOMPARE(results.last()[0].toString(), action);
+        QVERIFY(!results.last()[1].toBool());
+        QCOMPARE(results.last()[2].toMap()["message"].toString(), "Permission denied");
+        auto updated = QJsonObject::fromVariantMap(binding);
+        updated["state"] = "off";
+        post(0, {{"type", "desktop_states"}, {"id", subscriptions[0]}, {"rows", QJsonArray{updated}}});
+        QTRY_COMPARE(desktop.state(houses[0], binding)["state"].toString(), "off");
+
+        const auto unconfirmed = desktop.act(houses[0], binding, "light.turn_on", {});
+        QTRY_VERIFY(!find(inbox[0], "id", unconfirmed).isEmpty());
+        peers[0].close();
+        QTRY_COMPARE(results.size(), 3);
+        QCOMPARE(results.last()[0].toString(), unconfirmed);
+        QVERIFY(!results.last()[1].toBool());
+        QCOMPARE(desktop.state(houses[0], binding)["state"].toString(), "unavailable");
+        QCOMPARE(desktop.state(houses[1], binding)["state"].toString(), "off");
+        inbox[1].clear();
+        desktop.unwatch(second);
+        QTRY_VERIFY(!find(inbox[1], "op", "subscribe").isEmpty());
+        QVERIFY(find(inbox[1], "op", "subscribe")["bindings"].toArray().isEmpty());
+        desktop.unwatch(first);
+        desktop.unwatch(duplicate);
     }
 
     void installationsStreamAndRevokeIndependently() {
@@ -762,6 +893,12 @@ private slots:
         ssl.setPrivateKey(identity.key);
         NetworkService service;
         service.configure("multi-mqtt-fixture", "unused", ssl);
+        DesktopHomeAssistant desktop;
+        connect(&desktop, &DesktopHomeAssistant::request, &service, &NetworkService::sendDesktopRequest);
+        connect(&service, &NetworkService::desktopRoute, &desktop, &DesktopHomeAssistant::setRoute);
+        connect(&service, &NetworkService::desktopMessage, &desktop, &DesktopHomeAssistant::receiveMessage);
+        connect(&service, &NetworkService::installationState, &desktop, &DesktopHomeAssistant::setConnection);
+        QSignalSpy replies(&desktop, &DesktopHomeAssistant::result);
         QJsonArray definitions;
         for (int i = 0; i < 3; ++i)
             definitions.append(QJsonObject{{"id", QString(32, QChar('a' + i))}, {"name", QString::number(i)},
@@ -770,6 +907,7 @@ private slots:
                                      {"tls", false}, {"scope", "local"}}}});
         service.setInstallations(definitions);
         QVERIFY(service.listen(QHostAddress::LocalHost, 0));
+        desktop.setInstallations(definitions.toVariantList());
         auto frame = c->snapshot();
         frame["device_id"] = "multi-mqtt-fixture";
         frame["sensors"] = QJsonArray{row("fixture", 1)};
@@ -789,7 +927,24 @@ private slots:
                 if (command == "done") break;
                 if (command != previous) {
                     previous = command;
-                    if (command == "disable-first") {
+                    if (command == "desktop-camera") {
+                        const QString id(32, 'b');
+                        const QVariantMap binding{{"entity_id", "camera.fixture"}};
+                        const auto handle = desktop.watch(id, binding).value("handle").toString();
+                        QVERIFY(!handle.isEmpty());
+                        QTRY_COMPARE(desktop.state(id, binding)["state"].toString(), "streaming");
+                        const auto request = desktop.detail(id, binding, "camera", {});
+                        QTRY_COMPARE_WITH_TIMEOUT(replies.size(), 1, 10000);
+                        QCOMPARE(replies.first()[0].toString(), request);
+                        QVERIFY(replies.first()[1].toBool());
+                        const auto image = replies.first()[2].toMap()["data"].toMap()["image"].toString();
+                        const auto expected = QStringLiteral("data:image/jpeg;base64,") + QString(131072, 'a');
+                        QVERIFY2(image == expected, "The signed camera payload from the current epoch must arrive intact.");
+                        desktop.unwatch(handle);
+                        QFile verified(fixture + ".desktop-verified");
+                        QVERIFY(verified.open(QIODevice::WriteOnly));
+                        verified.write("verified");
+                    } else if (command == "disable-first") {
                         auto entry = definitions[0].toObject();
                         entry["enabled"] = false;
                         definitions[0] = entry;
@@ -5108,6 +5263,34 @@ private slots:
         window.hide();
     }
 
+    void developmentLaunchRequestsGracefulExitFromOwner() {
+        QWidget fixture;
+        const auto window = reinterpret_cast<HWND>(fixture.winId());
+        const auto pid = QCoreApplication::applicationPid();
+        const auto marker = reinterpret_cast<HANDLE>(1);
+        MSG message{};
+        const auto hasMessage = [&](UINT id) {
+            return PeekMessageW(&message, window, id, id, PM_REMOVE) != FALSE;
+        };
+
+        QVERIFY(SetPropW(window, L"WHAT.MainWindow", marker));
+        QVERIFY(!requestExistingWhatWindowQuit(pid));
+        QVERIFY(!hasMessage(whatInstallerQuitMessage()));
+        QVERIFY(RemovePropW(window, L"WHAT.MainWindow"));
+        QVERIFY(SetPropW(window, L"WHAT.InstallerQuit", marker));
+        QVERIFY(!requestExistingWhatWindowQuit(pid));
+        QVERIFY(!hasMessage(whatInstallerQuitMessage()));
+        QVERIFY(SetPropW(window, L"WHAT.MainWindow", marker));
+        QVERIFY(!requestExistingWhatWindowQuit(0));
+        QVERIFY(!hasMessage(whatInstallerQuitMessage()));
+
+        QVERIFY(requestExistingWhatWindowQuit(pid));
+        QVERIFY(hasMessage(whatInstallerQuitMessage()));
+        QVERIFY(!hasMessage(whatOpenWindowMessage()));
+        RemovePropW(window, L"WHAT.MainWindow");
+        RemovePropW(window, L"WHAT.InstallerQuit");
+    }
+
     void diagnosticsCoversModulesAndSharing() {
         QTemporaryDir dir;
         Controller local(dir.path(), true);
@@ -8272,6 +8455,55 @@ private slots:
         window->hide();
     }
 
+    void navigationSvgUsesSelectionColour_data() {
+        QTest::addColumn<QString>("asset");
+        QTest::addColumn<QPoint>("cutout");
+        QTest::newRow("Commands") << QStringLiteral("what-commands.svg") << QPoint(17, 26);
+        QTest::newRow("Web") << QStringLiteral("what-web.svg") << QPoint(20, 28);
+        QTest::newRow("Desktop") << QStringLiteral("what-desktop.svg") << QPoint(14, 24);
+    }
+
+    void navigationSvgUsesSelectionColour() {
+        QFETCH(QString, asset);
+        QFETCH(QPoint, cutout);
+        QQmlApplicationEngine engine;
+        engine.loadData(R"(
+            import QtQuick
+            import "qrc:/qml/controls"
+            Window {
+                width: 180; height: 60
+                readonly property color muted: Theme.muted
+                readonly property color accent: Theme.accent
+                NavigationButton { objectName: "nav"; anchors.fill: parent }
+            }
+        )");
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        auto *nav = visualItem(window->contentItem(), "nav");
+        QVERIFY(nav);
+        auto *icon = visualItem(nav, "navigationSvg");
+        QVERIFY(icon);
+        nav->setProperty("iconSource", QUrl("qrc:/assets/brands/" + asset));
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+
+        for (const bool selected : {false, true, false}) {
+            nav->setProperty("selected", selected);
+            const QColor expected = window->property(selected ? "accent" : "muted").value<QColor>();
+            auto grab = icon->grabToImage(QSize(80, 80));
+            QVERIFY(grab);
+            QTRY_VERIFY(!grab->image().isNull());
+            const auto image = grab->image();
+            // All three SVGs share a solid roof and have transparent marks in the tile below.
+            const auto sample = [&](int x, int y) {
+                return image.pixelColor(x * image.width() / 40, y * image.height() / 40);
+            };
+            QCOMPARE(sample(20, 8), expected);
+            QVERIFY(sample(cutout.x(), cutout.y()).alpha() < 32);
+        }
+    }
+
     void navigationSidebarAnimation() {
         QQmlApplicationEngine engine;
         QSignalSpy warnings(&engine, &QQmlEngine::warnings);
@@ -8886,6 +9118,77 @@ private slots:
                 return value.toMap()["id"] == "led";
             }));
         }
+    }
+
+    void sensorBrowserPreviewsHomeAssistantEntity() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        auto *bridge = local.desktop->homeAssistant();
+        disconnect(bridge, &DesktopHomeAssistant::request, nullptr, nullptr);
+        QSignalSpy requests(bridge, &DesktopHomeAssistant::request);
+        bridge->setInstallations({QVariantMap{{"id", "house"}, {"name", "House"}, {"enabled", true}},
+                                  QVariantMap{{"id", "flat"}, {"name", "Flat"}, {"enabled", true}}}, "flat");
+        bridge->setRoute("flat", "flat-route");
+
+        QQmlApplicationEngine engine;
+        engine.setInitialProperties({{"controller", QVariant::fromValue(&local)}});
+        engine.loadData(R"(
+            import QtQuick
+            import "qrc:/qml/pages"
+            Window {
+                id: root
+                required property var controller
+                width: 1100; height: 720
+                SensorsPage { anchors.fill: parent; controller: root.controller }
+            }
+        )");
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto find = [&](const QString &name) { return visualItem(window->contentItem(), name); };
+        auto *search = find("sensorSearch");
+        auto *origin = find("sensorBrowserOrigin");
+        QVERIFY(search && origin);
+        QCOMPARE(origin->property("currentText").toString(), "WHAT Windows");
+        search->setProperty("text", "led helper");
+        origin->setProperty("currentIndex", 1);
+        QTRY_VERIFY(!requests.isEmpty());
+        auto searchRequest = requests.takeFirst();
+        QCOMPARE(searchRequest[0].toString(), "flat");
+        const auto query = searchRequest[2].toJsonObject();
+        QCOMPARE(query["op"].toString(), "search");
+        QCOMPARE(query["query"].toString(), "led helper");
+        QJsonObject row{{"entity_id", "light.led_helper"}, {"registry_id", "lamp-flat"}, {"domain", "light"},
+                        {"name", "LED Helper"}, {"state", "off"}, {"available", true},
+                        {"attributes", QJsonObject{{"supported_color_modes", QJsonArray{"brightness"}}}}};
+        bridge->receiveMessage("flat", "flat-route", QJsonObject{{"type", "desktop_result"}, {"ok", true},
+                               {"id", query["id"]}, {"rows", QJsonArray{row}}, {"total", 1}}.toVariantMap());
+        auto *picker = find("desktopEntityPicker");
+        QVERIFY(picker);
+        QVERIFY(QMetaObject::invokeMethod(picker, "chooseCurrent"));
+        QTRY_VERIFY(find("haEntityWidgetPreview"));
+        QTRY_VERIFY(!requests.isEmpty());
+        const auto watch = requests.takeFirst()[2].toJsonObject();
+        QCOMPARE(watch["op"].toString(), "subscribe");
+        QCOMPARE(watch["bindings"].toArray().size(), 1);
+        bridge->receiveMessage("flat", "flat-route", QJsonObject{{"type", "desktop_result"}, {"ok", true},
+                               {"id", watch["id"]}, {"rows", QJsonArray{row}}}.toVariantMap());
+        auto *preview = find("haEntityWidgetPreview");
+        QTRY_COMPARE(preview->property("displayRow").toMap()["state"].toString(), "off");
+        QVERIFY(!preview->property("canAct").toBool());
+        row["state"] = "on";
+        bridge->receiveMessage("flat", "flat-route", QJsonObject{{"type", "desktop_states"},
+                               {"id", watch["id"]}, {"rows", QJsonArray{row}}}.toVariantMap());
+        QTRY_COMPARE(preview->property("displayRow").toMap()["state"].toString(), "on");
+        QVERIFY(!local.desktop->enabled());
+        QVERIFY(!find("addHaEntityToDesktop")->isEnabled());
+        origin->setProperty("currentIndex", 0);
+        QTRY_VERIFY(!find("haEntityWidgetPreview"));
+        QCOMPARE(search->property("text").toString(), "led helper");
+        QTRY_VERIFY(!requests.isEmpty());
+        QCOMPARE(requests.last()[2].toJsonObject()["bindings"].toArray().size(), 0);
     }
 
     void denseSensorBrowser() {
@@ -11310,6 +11613,12 @@ private slots:
         auto *connectionToggle = find(window->contentItem(), "Home Assistant InstallationsSectionToggle");
         QVERIFY(connectionToggle);
         QVERIFY(QMetaObject::invokeMethod(connectionToggle, "clicked"));
+        auto *defaultHome = find(window->contentItem(), "defaultHomeChoice");
+        QVERIFY(defaultHome);
+        const auto secondHome = local.installations().last().toMap()["id"].toString();
+        QVERIFY(QMetaObject::invokeMethod(defaultHome, "activated", Q_ARG(int, 1)));
+        QTRY_COMPARE(defaultHome->property("currentValue").toString(), secondHome);
+        QTRY_COMPARE(selection->property("currentValue").toString(), secondHome);
         if (!qEnvironmentVariableIsEmpty("WHAT_SETTINGS_PREVIEW")) {
             QTest::qWait(300);
             QVERIFY(window->grabWindow().save(qEnvironmentVariable("WHAT_SETTINGS_PREVIEW")));

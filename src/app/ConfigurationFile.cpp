@@ -124,6 +124,10 @@ bool number(const QJsonValue &value, double minimum, double maximum, bool intege
 }
 
 bool valid(const QString &key, const QJsonValue &value) {
+    if (key == "connections/default_installation") {
+        static const QRegularExpression installationId("^[a-f0-9]{32}$");
+        return value.isString() && installationId.match(value.toString()).hasMatch();
+    }
     if (key == "desktop/profiles") return value.isObject() && DesktopArchive::valid(value.toObject());
     if (key == "connections/installations") {
         if (!value.isArray()) return false;
@@ -270,7 +274,7 @@ QJsonObject snapshot(QSettings &settings, QString *error) {
             key != "ui/window_mode" && key != "ui/theme" && key != "ui/transition_style" && key != "ui/module_order" && key != "browser/source" &&
             key != "remote/url" && key != "selected" && key != "favourites" && key != "colours/recent" &&
             key != "colours/favourites" && key != "mqtt/options" && key != "tray/sensors" && key != "tray/main" && key != "taskbar/icons" &&
-            key != "connections/installations" && !key.startsWith("publishing/"))
+            key != "connections/installations" && key != "connections/default_installation" && !key.startsWith("publishing/"))
             continue;
         auto value = QJsonValue::fromVariant(settings.value(key));
         if (booleanKeys.contains(key))
@@ -440,6 +444,9 @@ QString applyPending(QSettings &settings) {
                 merged.setValue(it.key(), it.value().toVariant());
         }
         if (result.values.contains("connections/installations")) {
+            // Older backups use the first installation as their default.
+            if (!result.values.contains("connections/default_installation"))
+                merged.remove("connections/default_installation");
             auto entries = merged.value("connections/installations").toList();
             for (auto &entry : entries) {
                 auto row = entry.toMap();

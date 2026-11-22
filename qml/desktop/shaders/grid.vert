@@ -32,6 +32,11 @@ layout(std140, binding = 0) uniform buf {
     float u_panelRadius;
     vec4 u_windowRect;
     vec4 u_windowLight;
+    vec4 u_promptRect;
+    vec4 u_dropdownRect;
+    vec2 u_promptGlow;
+    vec2 u_dropdownGlow;
+    float u_screenGlowRadius;
     float u_edit;
 } ubuf;
 

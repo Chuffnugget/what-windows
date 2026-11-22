@@ -2,6 +2,7 @@
 #include <QObject>
 #include <QJsonObject>
 #include "DesktopIconLibrary.h"
+#include "DesktopHomeAssistant.h"
 #include <QColor>
 #include <QUrl>
 #include <QString>
@@ -14,6 +15,9 @@ class DesktopSettingsStore;
 class DesktopBackend : public QObject {
     Q_OBJECT
     Q_PROPERTY(DesktopIconLibrary* iconLibrary READ iconLibrary CONSTANT)
+    Q_PROPERTY(DesktopHomeAssistant* homeAssistant READ homeAssistant CONSTANT)
+    Q_PROPERTY(QVariantList widgetCatalogue READ widgetCatalogue CONSTANT)
+    Q_PROPERTY(QVariantList importSources READ importSources NOTIFY importSourcesChanged)
     Q_PROPERTY(QColor accentColor READ accentColor NOTIFY accentColorChanged)
     Q_PROPERTY(QUrl widgetSettingsFile READ widgetSettingsFile CONSTANT)
     Q_PROPERTY(QStringList profileNames READ listProfiles NOTIFY profilesChanged)
@@ -22,10 +26,13 @@ class DesktopBackend : public QObject {
     Q_PROPERTY(QString lastError READ lastError NOTIFY persistenceError)
 
 public:
-    explicit DesktopBackend(QObject* parent=nullptr, const QString &dataDirectory = {});
+    explicit DesktopBackend(QObject* parent=nullptr, const QString &dataDirectory = {}, DesktopHomeAssistant *homeAssistant = nullptr);
+    DesktopHomeAssistant *homeAssistant() const { return homeAssistant_; }
 
 
     DesktopIconLibrary *iconLibrary() { return &iconLibrary_; }
+    QVariantList widgetCatalogue() const;
+    QVariantList importSources() const { return importSources_; }
     QColor accentColor() const;
 
     // Existing API used by current QML
@@ -53,7 +60,10 @@ public:
     Q_INVOKABLE bool duplicateProfile(const QString &source, const QString &name, bool rename = false);
     Q_INVOKABLE void exportProfile(const QString &name, QString path = {});
     Q_INVOKABLE void importProfile(QString path = {});
+    Q_INVOKABLE void finishProfileImport(const QVariantMap &destinations);
+    Q_INVOKABLE void cancelProfileImport();
 signals:
+    void importSourcesChanged();
     void profilesChanged();
     void transferBusyChanged();
     void transferResult(const QString &message, bool success);
@@ -67,9 +77,12 @@ signals:
     void settingsChanged(const QString& key, const QVariant& value);
 
 private:
+    QJsonObject pendingImport_;
+    QVariantList importSources_;
     bool transferBusy_ = false;
     bool acceptImportedProfile(QJsonObject profile, QString &error);
     QString applyProfileCopy(QJsonObject profile, const QString &source, const QString &name, bool rename);
     DesktopIconLibrary iconLibrary_;
+    DesktopHomeAssistant *homeAssistant_;
     DesktopSettingsStore* settings_ = nullptr;
 };

@@ -231,6 +231,11 @@ The release scripts do not edit Qt Creator's saved kit selection.
 Run Build-Release once before using Qt Creator to make the separately compiled
 Windows helper available, then configure the Qt Creator build.
 
+Running Debug or RelWithDebInfo closes the WHAT session using the same profile
+and waits for it to save before starting. Use `--data-dir <directory>` to run a
+separate development profile alongside your usual session. When Qt Creator needs
+to relink WHAT.exe, it first closes any copy running from that build directory.
+
 Set `OPENSSL_ROOT_DIR` in Qt Creator's initial CMake configuration to Qt's
 `Tools/OpenSSLv3/Win_x64` directory. MSYS2 OpenSSL headers cannot be used with
 MSVC. When switching OpenSSL installations, clear cached `OPENSSL_*`,

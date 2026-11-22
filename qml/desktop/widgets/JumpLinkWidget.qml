@@ -69,6 +69,7 @@ Item {
             Behavior on opacity { NumberAnimation { duration: 120 } }
             text: root.label
             font.pixelSize: Theme.fontBody
+            font.weight: Font.DemiBold
             color: root.destinationTitle.length || root.picking ? Theme.ink : Theme.secondary
             elide: Text.ElideRight
         }

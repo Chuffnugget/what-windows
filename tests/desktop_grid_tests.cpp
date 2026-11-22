@@ -37,8 +37,18 @@ private slots:
 #endif
     }
 
+    void transparentBackgroundPreservesGridAndRetractingGlow_data()
+    {
+        QTest::addColumn<qreal>("dpr");
+        QTest::newRow("100 percent") << 1.0;
+        QTest::newRow("150 percent") << 1.5;
+    }
+
     void transparentBackgroundPreservesGridAndRetractingGlow()
     {
+        QFETCH(qreal, dpr);
+        const QSize pixelSize = QSize(192, 192) * dpr;
+        const auto point = [dpr](int x, int y) { return QPoint(qRound(x * dpr), qRound(y * dpr)); };
         // Render a synthetic grid into a private texture. No window is shown or captured.
         QQuickRenderControl renderer;
         QQuickWindow window(&renderer);
@@ -48,10 +58,10 @@ private slots:
         QVERIFY(renderer.initialize());
         auto *rhi = renderer.rhi();
         QVERIFY(rhi);
-        std::unique_ptr<QRhiTexture> texture(rhi->newTexture(QRhiTexture::RGBA8, QSize(192, 192), 1,
+        std::unique_ptr<QRhiTexture> texture(rhi->newTexture(QRhiTexture::RGBA8, pixelSize, 1,
             QRhiTexture::RenderTarget | QRhiTexture::UsedAsTransferSource));
         QVERIFY(texture->create());
-        std::unique_ptr<QRhiRenderBuffer> depth(rhi->newRenderBuffer(QRhiRenderBuffer::DepthStencil, QSize(192, 192), 1));
+        std::unique_ptr<QRhiRenderBuffer> depth(rhi->newRenderBuffer(QRhiRenderBuffer::DepthStencil, pixelSize, 1));
         QVERIFY(depth->create());
         QRhiTextureRenderTargetDescription description(QRhiColorAttachment(texture.get()));
         description.setDepthStencilBuffer(depth.get());
@@ -60,7 +70,7 @@ private slots:
         renderTarget->setRenderPassDescriptor(renderPass.get());
         QVERIFY(renderTarget->create());
         auto target = QQuickRenderTarget::fromRhiRenderTarget(renderTarget.get());
-        target.setDevicePixelRatio(1);
+        target.setDevicePixelRatio(dpr);
         window.setRenderTarget(target);
         QQmlEngine engine;
         QQmlComponent component(&engine);
@@ -87,7 +97,12 @@ private slots:
                 property vector4d u_panelLight: Qt.vector4d(0, 1, 0, 0)
                 property real u_panelRadius: 0
                 property vector4d u_windowRect: Qt.vector4d(64, 64, 64, 64)
+                property vector4d u_promptRect: u_windowRect
+                property vector4d u_dropdownRect: u_windowRect
+                property vector2d u_promptGlow: Qt.vector2d(0, 0)
+                property vector2d u_dropdownGlow: Qt.vector2d(0, 0)
                 property vector4d u_windowLight: Qt.vector4d(0, 1, 0, 0)
+                property real u_screenGlowRadius: u_gridSize * 1.5 * u_zoom
                 property real u_edit: 0
                 vertexShader: "qrc:/what/desktop/shaders/grid.vert.qsb"
                 fragmentShader: "qrc:/what/desktop/shaders/grid.frag.qsb"
@@ -97,6 +112,7 @@ private slots:
         QVERIFY2(object, qPrintable(component.errorString()));
         auto *grid = qobject_cast<QQuickItem *>(object.get());
         QVERIFY(grid);
+        grid->setProperty("u_dpr", dpr);
         grid->setParentItem(window.contentItem());
         auto render = [&]() {
             renderer.polishItems();
@@ -113,38 +129,67 @@ private slots:
             return rhi->isYUpInFramebuffer() ? pixels.flipped() : pixels.copy();
         };
         const auto transparent = render();
-        QCOMPARE(transparent.size(), QSize(192, 192));
-        QCOMPARE(transparent.pixelColor(10, 10).alpha(), 0);
-        QVERIFY(transparent.pixelColor(20, 10).alpha() > 5);
+        QCOMPARE(transparent.size(), pixelSize);
+        QCOMPARE(transparent.pixelColor(point(10, 10)).alpha(), 0);
+        QVERIFY(transparent.pixelColor(point(20, 10)).alpha() > 5);
         grid->setProperty("u_bgColor", QVariant::fromValue(QVector4D(0.1, 0.2, 0.3, 0.35)));
         const auto translucent = render();
         grid->setProperty("u_windowLight", QVariant::fromValue(QVector4D(0, 1, 0, 0.8)));
         const auto windowGlow = render();
-        QVERIFY(windowGlow.pixelColor(60, 80).green() > translucent.pixelColor(60, 80).green());
+        QVERIFY(windowGlow.pixelColor(point(60, 80)).green() > translucent.pixelColor(point(60, 80)).green());
         grid->setProperty("u_windowLight", QVariant::fromValue(QVector4D(0, 1, 0, 0)));
         QCOMPARE(render(), translucent);
-        QVERIFY(qAbs(translucent.pixelColor(10, 10).alphaF() - 0.35) < 0.01);
+        QVERIFY(qAbs(translucent.pixelColor(point(10, 10)).alphaF() - 0.35) < 0.01);
         grid->setProperty("u_bgColor", QVariant::fromValue(QVector4D(0.1, 0.2, 0.3, 1)));
-        QCOMPARE(render().pixelColor(10, 10).alpha(), 255);
+        QCOMPARE(render().pixelColor(point(10, 10)).alpha(), 255);
         grid->setProperty("u_bgColor", QVariant::fromValue(QVector4D(0.1, 0.2, 0.3, 0)));
         grid->setProperty("u_dragLight", QVariant::fromValue(QVector4D(0, 1, 0, 1)));
         grid->setProperty("u_dragRadius", 60);
         const auto expanded = render();
         grid->setProperty("u_dragRadius", 6);
         const auto contracted = render();
-        QVERIFY(expanded.pixelColor(140, 100).green() > contracted.pixelColor(140, 100).green() + 20);
-        QCOMPARE(contracted.pixelColor(140, 100), transparent.pixelColor(140, 100));
+        QVERIFY(expanded.pixelColor(point(140, 100)).green() > contracted.pixelColor(point(140, 100)).green() + 20);
+        QCOMPARE(contracted.pixelColor(point(140, 100)), transparent.pixelColor(point(140, 100)));
         grid->setProperty("u_dragRadius", 0);
         grid->setProperty("u_dragLight", QVariant::fromValue(QVector4D(0, 1, 0, 0)));
         QCOMPARE(render(), transparent);
         for (const auto &prefix : {QByteArray("u_menu"), QByteArray("u_panel")}) {
             grid->setProperty((prefix + "Light").constData(), QVariant::fromValue(QVector4D(0, 1, 0, 1)));
             grid->setProperty((prefix + "Radius").constData(), 60);
-            QVERIFY(render().pixelColor(140, 100).green() > transparent.pixelColor(140, 100).green() + 20);
+            QVERIFY(render().pixelColor(point(140, 100)).green() > transparent.pixelColor(point(140, 100)).green() + 20);
             grid->setProperty((prefix + "Radius").constData(), 6);
-            QCOMPARE(render().pixelColor(140, 100), transparent.pixelColor(140, 100));
+            QCOMPARE(render().pixelColor(point(140, 100)), transparent.pixelColor(point(140, 100)));
             grid->setProperty((prefix + "Light").constData(), QVariant::fromValue(QVector4D(0, 1, 0, 0)));
             QCOMPARE(render(), transparent);
+        }
+        // Match a widget's world-space rectangle to the window's screen-space footprint.
+        // Equal light intensity lets us compare the falloff at every edge and corner.
+        const QVector4D light(0, 1, 0, 0.8f);
+        const QVector4D dark(0, 1, 0, 0);
+        grid->setProperty("u_offsetX", 12);
+        grid->setProperty("u_offsetY", -8);
+        for (const int cellSize : {16, 32}) {
+            for (const float zoom : {0.5f, 1.0f, 2.0f}) {
+                grid->setProperty("u_gridSize", cellSize);
+                grid->setProperty("u_zoom", zoom);
+                grid->setProperty("u_dragRect", QVariant::fromValue(QVector4D(76, 56, 64, 64) / zoom));
+                grid->setProperty("u_dragRadius", cellSize * 1.5);
+                const auto unlit = render();
+                grid->setProperty("u_dragLight", QVariant::fromValue(light));
+                const auto widget = render();
+                QVERIFY(widget.pixelColor(point(62, 80)) != unlit.pixelColor(point(62, 80)));
+                grid->setProperty("u_dragLight", QVariant::fromValue(dark));
+                grid->setProperty("u_windowLight", QVariant::fromValue(light));
+                QVERIFY2(render() == widget, qPrintable(QString("Window and widget glows differ at grid size %1, zoom %2")
+                        .arg(cellSize).arg(zoom)));
+                grid->setProperty("u_windowLight", QVariant::fromValue(dark));
+                for (const char *glow : {"u_promptGlow", "u_dropdownGlow"}) {
+                    grid->setProperty(glow, QVariant::fromValue(QVector2D(light.w(), cellSize * 1.5f * zoom)));
+                    QVERIFY2(render() == widget, glow);
+                    grid->setProperty(glow, QVariant::fromValue(QVector2D()));
+                    QCOMPARE(render(), unlit);
+                }
+            }
         }
         window.setRenderTarget({});
         renderTarget.reset();
@@ -361,6 +406,13 @@ private slots:
         board->setProperty("inspectorOpen", true);
         panel->setProperty("reveal", 1.0);
         const auto settled = render();
+        const QRect panelBounds = panel->mapRectToScene(panel->boundingRect()).toAlignedRect();
+        const auto background = panel->property("color").value<QColor>().rgba();
+        const auto accent = board->property("accentColor").value<QColor>().rgba();
+        QCOMPARE(settled.pixelColor(panelBounds.left(), panelBounds.center().y()).rgba(), accent);
+        QCOMPARE(settled.pixelColor(panelBounds.right(), panelBounds.center().y()).rgba(), background);
+        QCOMPARE(settled.pixelColor(panelBounds.center().x(), panelBounds.top()).rgba(), background);
+        QCOMPARE(settled.pixelColor(panelBounds.center().x(), panelBounds.bottom()).rgba(), background);
         motion->setProperty("intensity", 0.0);
         QCOMPARE(render(), settled);
         QVERIFY(!motion->property("active").toBool());

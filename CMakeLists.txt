@@ -325,6 +325,7 @@ set(WHAT_QML_FILES
     qml/sensors/BrowserMeter.qml
     qml/sensors/BrowserWallpaper.qml
     qml/sensors/HaEntityDetails.qml
+    qml/sensors/HaEntityBrowser.qml
     qml/pages/SettingsPage.qml
     qml/pages/SpecsPage.qml
     qml/pages/TaskbarPage.qml
@@ -434,6 +435,15 @@ target_link_libraries(
 )
 target_compile_definitions(WHAT PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 target_compile_definitions(WHAT PRIVATE WHAT_VERSION="${WHAT_RELEASE_VERSION}")
+set(what_development_config "$<CONFIG:Debug,RelWithDebInfo>")
+set_property(SOURCE src/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+    "$<${what_development_config}:WHAT_DEVELOPMENT_HANDOFF>")
+# A running copy of this kit's executable prevents Windows from relinking it.
+set(what_close_before_link powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+    -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/Stop-What.ps1" -Executable "$<TARGET_FILE:WHAT>" -GracefulOnly)
+add_custom_command(TARGET WHAT PRE_LINK
+    COMMAND "$<${what_development_config}:${what_close_before_link}>"
+    COMMAND_EXPAND_LISTS VERBATIM)
 qt_add_executable(icon_builder EXCLUDE_FROM_ALL tools/make-icons.cpp)
 add_executable(icue_runtime_probe EXCLUDE_FROM_ALL tools/probe-icue-runtime.cpp)
 # The probe must not preload the machine's dynamic CRT before testing the SDK.
@@ -590,6 +600,14 @@ if(BUILD_TESTING)
         controller_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00
     )
     add_test(NAME controller_tests COMMAND controller_tests)
+    get_filename_component(what_openssl_prefix "${OPENSSL_INCLUDE_DIR}" DIRECTORY)
+    add_test(NAME development_instance_handoff
+        COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/development-instance-tests.ps1"
+                -Executable "$<TARGET_FILE:WHAT>" -QtBin "$<TARGET_FILE_DIR:Qt6::Core>"
+                -OpenSslBin "${what_openssl_prefix}/bin")
+    set_tests_properties(development_instance_handoff PROPERTIES
+        DISABLED "$<NOT:${what_development_config}>" TIMEOUT 90)
     qt_add_executable(reader_tests tests/reader_tests.cpp src/modules/hwinfo/HwinfoReader.cpp)
     target_include_directories(reader_tests PRIVATE src)
     target_link_libraries(reader_tests PRIVATE Qt6::Core)

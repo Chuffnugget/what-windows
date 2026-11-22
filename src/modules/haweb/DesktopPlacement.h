@@ -4,6 +4,7 @@
 #include <QEvent>
 #include <QHash>
 #include <QPointer>
+#include <QScopedValueRollback>
 #include <QTimer>
 #include <QWindow>
 #include <windows.h>
@@ -14,14 +15,24 @@
 // Only WHAT's window is changed; Explorer and wallpaper settings stay intact.
 class DesktopPlacement final : public QObject, public QAbstractNativeEventFilter {
 public:
-    explicit DesktopPlacement(QObject *parent, bool allowTaskbarActivation = false)
-        : QObject(parent), allowTaskbarActivation(allowTaskbarActivation) {
+    explicit DesktopPlacement(QObject *parent, bool allowForegroundActivation = false)
+        : QObject(parent), allowForegroundActivation(allowForegroundActivation) {
         pending.setSingleShot(true);
         connect(&pending, &QTimer::timeout, this, [this] { place(); });
     }
 
     ~DesktopPlacement() override {
         detach();
+    }
+
+    void bringToFront() {
+        if (!window || !allowForegroundActivation)
+            return;
+        // The initial raise arrives while WHAT's main window still owns focus.
+        // Permit that z-order change for this explicit user action.
+        const QScopedValueRollback allowRaise(placing, true);
+        window->requestActivate();
+        window->raise();
     }
 
     void attach(QWindow *target) {
@@ -72,7 +83,7 @@ private:
     HWND own = nullptr;
     bool placing = false;
     bool showingDesktop = false;
-    const bool allowTaskbarActivation;
+    const bool allowForegroundActivation;
 
     static void CALLBACK changed(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG object, LONG, DWORD,
                                  DWORD) {
@@ -101,9 +112,9 @@ private:
         if (!IsWindow(shell))
             return;
         const auto foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
-        // WHAT Desktop can be brought forward from its taskbar button for
-        // editing. Return it to the desktop when another app becomes active.
-        if (allowTaskbarActivation && foreground == own)
+        // Keep the canvas in front during interaction. The next foreground
+        // change returns it to its place above the wallpaper.
+        if (allowForegroundActivation && foreground == own)
             return;
         if (foreground == shell || foreground == GetShellWindow())
             showingDesktop = true;
@@ -152,7 +163,7 @@ private:
         if (!window || !own || message->hwnd != own)
             return false;
         if (message->message == WM_WINDOWPOSCHANGING && !placing &&
-            !(allowTaskbarActivation && GetForegroundWindow() == own))
+            !(allowForegroundActivation && GetForegroundWindow() == own))
             reinterpret_cast<WINDOWPOS *>(message->lParam)->flags |= SWP_NOZORDER;
         if (message->message == WM_SYSCOMMAND && (message->wParam & 0xfff0) == SC_MINIMIZE) {
             if (result)

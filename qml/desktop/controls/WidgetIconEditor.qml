@@ -8,7 +8,7 @@ ColumnLayout {
     readonly property string targetId: widget ? widget.idKey : ""
     readonly property string profileName: board._activeProfileName
     readonly property string customIcon: widget && widget.settings && widget.settings.icon ? String(widget.settings.icon) : ""
-    readonly property string displayIcon: customIcon || board.defaultWidgetIcon(widget ? widget.kind : "")
+    readonly property string displayIcon: customIcon || board.defaultWidgetIcon(widget ? widget.kind : "", widget ? widget.settings : null)
     readonly property color displayColor: Theme.widgetIconColor(widget ? widget.settings : null)
     property bool invalidInput: false
     property string pickerTarget: ""

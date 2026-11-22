@@ -7,7 +7,15 @@ Column {
     property var board: null
     property var profiles: backendManager.profileNames
     property string current: backendManager.loadSetting("profile.current", "default")
-    spacing: 12
+    spacing: Theme.spaceS
+    Text {
+        width: parent.width
+        text: qsTr("Active profile")
+        textFormat: Text.PlainText
+        color: Theme.secondary
+        font.family: Theme.fontFamily
+        font.pixelSize: Theme.fontCaption
+    }
     ChoiceBox {
         width: parent.width
         model: root.profiles
@@ -19,7 +27,8 @@ Column {
         }
     }
     QuietButton {
-        text: qsTr("Manage Profiles")
+        compact: true
+        text: qsTr("Manage profiles")
         onClicked: if (root.board) root.board.openInspector("profiles")
     }
     Connections {

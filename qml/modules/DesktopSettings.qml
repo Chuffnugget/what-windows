@@ -8,14 +8,19 @@ ModuleCard {
     readonly property var desktop: controller.desktop
     moduleKey: "desktop"
     heading: "WHAT Desktop"
-    summary: "A customisable canvas with widgets, profiles and animated navigation"
-    keywords: "what desktop chuffhud canvas widgets profiles home jump links grid colours icons zoom"
+    summary: "Desktop widgets for your Home Assistant installations and local profiles"
+    keywords: "what desktop chuffhud canvas widgets profiles home assistant entities actions sensors lights jump links grid colours icons zoom"
     toggleHelp: "Enable and open WHAT Desktop. Disabling closes its canvas and keeps your profiles. It has no background canvas or writer while closed."
 
     HintLabel {
         Layout.fillWidth: true
         wrapMode: Text.WordWrap
-        text: "Right-click the canvas or use + to add widgets. Use Edit / Done on the right panel to move and resize widgets. Shift-drag pans; Ctrl+wheel zooms. Each profile has one Home marker and any number of jump links."
+        text: "Right-click the canvas or use + to add widgets. Use Edit / Done to move and resize them. Shift-drag pans and Ctrl+wheel zooms. Each profile has one Home marker and can have multiple jump links."
+    }
+    HintLabel {
+        Layout.fillWidth: true
+        wrapMode: Text.WordWrap
+        text: "Choose a home and an entity to use it on your desktop. Pairing enables its supported controls by default. To limit this PC’s access, open Settings > Devices & services > WHAT in that home, then choose Configure for this PC."
     }
     CheckBox {
         text: "Open Desktop with WHAT"
@@ -27,7 +32,7 @@ ModuleCard {
         text: "Open in a Normal Window"
         checked: card.desktop.windowed
         onToggled: card.desktop.windowed = checked
-        ToolTip.text: "Otherwise the canvas stays with your desktop, below other apps, and leaves the Windows taskbar available. Its taskbar button brings it forward for editing."
+        ToolTip.text: "With this off, the canvas stays with your desktop and leaves the Windows taskbar available. Select Desktop in WHAT’s sidebar to bring it forward."
     }
     RowLayout {
         ActionButton {

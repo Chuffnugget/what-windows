@@ -21,6 +21,24 @@ ColumnLayout {
         controller: list.controller
         backdropSource: list.backdropSource
     }
+    RowLayout {
+        Layout.fillWidth: true
+        spacing: Theme.spaceM
+        HintLabel { text: "Default Home" }
+        ChoiceBox {
+            objectName: "defaultHomeChoice"
+            Layout.fillWidth: true
+            model: list.controller.installationConfiguration
+            textRole: "name"
+            valueRole: "id"
+            currentIndex: list.controller.installationConfiguration.findIndex(row => row.id === list.controller.defaultInstallationId)
+            enabled: count > 0
+            displayText: count ? currentText : "No Installations Yet"
+            Accessible.name: "Default Home"
+            ToolTip.text: "The starting installation for pairing and new Desktop widgets. Existing widgets keep their own installation."
+            onActivated: index => list.controller.setDefaultInstallation(valueAt(index))
+        }
+    }
     Repeater {
         model: list.controller.installationConfiguration
         delegate: Rectangle {

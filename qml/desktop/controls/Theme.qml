@@ -17,6 +17,7 @@ QtObject {
         }
     }
     readonly property color canvas: "#10151e"
+    readonly property color defaultBoardBackground: Qt.rgba(canvas.r, canvas.g, canvas.b, 0.6)
     readonly property color sidebar: "#131b27"
     property color sidebarBackgroundRgb: typeof backendManager === "undefined" ? sidebar : backendManager.loadSetting("ui.sidebarBgHex", sidebar)
     property real sidebarBackgroundAlpha: typeof backendManager === "undefined" ? 1 : backendManager.loadSetting("ui.sidebarBgAlpha", 1)
@@ -47,6 +48,10 @@ QtObject {
     readonly property color accentHover: Qt.tint(theme.accent, Qt.rgba(1, 1, 1, 0.24))
     readonly property color accentText: "#101820"
     readonly property color placement: "#f4f7fb"
+    readonly property color mediaInk: "#c8adf4"
+    readonly property color timeInk: "#96d5c5"
+    readonly property int fontReading: 25
+    function wash(ink: color): color { return Qt.tint(surface, Qt.rgba(ink.r, ink.g, ink.b, 0.15)); }
     readonly property color warning: "#e6b572"
     readonly property color error: "#ff8585"
     readonly property color errorSurface: "#35232c"

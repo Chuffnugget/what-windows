@@ -126,16 +126,11 @@ Check for updates automatically in the background and install them from within t
 
 **WHAT Desktop**
 
-Arrange a custom canvas with draggable widgets, profiles, Home markers and jump links. Customise its grid, colours and icons. Enable it in Modules; see [WHAT Desktop](documentation/DESKTOP.md).
+Put Home Assistant readings and controls on your Windows desktop. Pick a home and an entity to get a widget that follows its capabilities, from a dimmable light to an air conditioner with temperature, mode and fan controls. A single canvas can show a temperature from one house and operate a device in another. Each home decides what the paired PC can view and control. [Set up WHAT Desktop](documentation/DESKTOP.md#home-assistant-widgets)
 
 ## Planned features
 
-- Desktop widgets for Home Assistant entities.
-- Native controls for Home Assistant entities.
 - Linux desktop app support, with **LHAT** as a tentative name.
-
-These features are not available yet and have no release date. The Home Assistant
-Web module already provides access to your dashboard through an embedded browser.
 
 ## Multiple Home Assistant Installations
 
@@ -150,7 +145,7 @@ PC access. See [remote API setup](documentation/REMOTE.md) and
 
 | Module | Readings and controls |
 | --- | --- |
-| WHAT Desktop | Canvas widgets, profiles, Home markers, jump links and appearance controls |
+| WHAT Desktop | Home Assistant readings and controls, canvas widgets, profiles, Home markers and jump links |
 | Windows | System sensors, security status, audio, media, displays, notifications, Dynamic Lighting and optional PC actions |
 | HWiNFO | Hardware readings exposed through HWiNFO shared memory |
 | Core Temp | Per-core and highest core temperatures, per-core load, clocks and supported voltage/power readings |

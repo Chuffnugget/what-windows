@@ -55,7 +55,7 @@ function Invoke-StagedRuntimeTests {
             $env:QT_QUICK_BACKEND = if ($name -eq 'desktop_grid_tests') { $null } else { 'software' }
             Invoke-QtTests "$tests/$name.exe" "$logs/$name.txt" @('-platform', 'offscreen')
         }
-        Invoke-QtTests "$tests/desktop_module_tests.exe" "$logs/desktop-module-native.txt" @('-platform', 'windows', 'nativeDesktopRetainsTaskbarWindow')
+        Invoke-QtTests "$tests/desktop_module_tests.exe" "$logs/desktop-module-native.txt" @('-platform', 'windows', 'nativeDesktopFocusAndTaskbar')
         $env:QT_QUICK_BACKEND = $oldQuickBackend
         # The contract harness needs the configured Windows Python on PATH.
         $env:PATH = "$runtime;$oldPath"

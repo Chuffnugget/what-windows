@@ -136,7 +136,7 @@ QVariantMap DesktopSettingsStore::profileDefaults()
                        { QStringLiteral("board.zoomHideHudWhileZooming"), false },
 
                        { QStringLiteral("board.gridBgHex"), QStringLiteral("#10151e") },
-                       { QStringLiteral("board.gridBgAlpha"), 1.0 },
+                       { QStringLiteral("board.gridBgAlpha"), 0.6 },
 
                        { QStringLiteral("board.gridMinorHex"), QStringLiteral("#16212b") },
                        { QStringLiteral("board.gridMinorAlpha"), 1.0 },

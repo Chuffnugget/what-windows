@@ -24,25 +24,33 @@ Button {
         border.color: !control.enabled ? Theme.separator : (control.visualFocus || control.checked || control.hovered) ? Theme.accent : control.primary ? "transparent" : Theme.outline
     }
 
-    contentItem: RowLayout {
-        spacing: 8
-        Glyph {
-            visible: control.glyph.length > 0
-            name: control.glyph
-            ink: !control.enabled ? Theme.muted : control.primary ? Theme.accentText : Theme.ink
-            Layout.preferredWidth: 18
-            Layout.preferredHeight: 18
-        }
-        Text {
-            font.family: Theme.fontFamily
-            Layout.fillWidth: true
-            textFormat: Text.PlainText
-            text: control.text
-            color: !control.enabled ? Theme.muted : control.primary ? Theme.accentText : Theme.ink
-            font.pixelSize: control.compact ? Theme.fontCaption : Theme.fontBody
-            font.weight: Font.DemiBold
-            horizontalAlignment: Text.AlignHCenter
-            verticalAlignment: Text.AlignVCenter
+    contentItem: Item {
+        implicitWidth: group.implicitWidth
+        implicitHeight: group.implicitHeight
+        RowLayout {
+            id: group
+            anchors.centerIn: parent
+            width: Math.min(parent.width, implicitWidth)
+            spacing: Theme.spaceS
+            Glyph {
+                visible: !!control.glyph
+                name: control.glyph
+                ink: !control.enabled ? Theme.muted : control.primary ? Theme.accentText : Theme.ink
+                Layout.preferredWidth: 17
+                Layout.preferredHeight: 17
+            }
+            Text {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                visible: !!text
+                textFormat: Text.PlainText
+                text: control.text
+                color: !control.enabled ? Theme.muted : control.primary ? Theme.accentText : Theme.ink
+                font.family: Theme.fontFamily
+                font.pixelSize: control.compact ? Theme.fontCaption : Theme.fontBody
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+            }
         }
     }
 }

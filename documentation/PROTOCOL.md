@@ -1,5 +1,30 @@
 # WHAT Protocol v2
 
+## WHAT Desktop reverse channel
+
+Both peers advertise `desktop_v1` during authentication. The integration sends
+`desktop_ready` after selecting the active route for this PC. WHAT then sends
+`desktop_request` messages for catalogue searches, subscriptions, details and actions.
+Each request has an ID. A `desktop_result` completes that request and subsequent
+`desktop_states` messages carry the active subscription ID. Each installation has
+its own subscriptions, in-flight requests and route lifetime. Route changes discard
+old results and refresh state. An action with a lost acknowledgement is never retried
+automatically.
+
+Home Assistant checks the grants belonging to the paired PC for every operation.
+Entity bindings use the Home Assistant registry ID when available. A saved action
+references an administrator-defined preset with fixed targets and arguments. Both
+peers continue ordinary telemetry if either side lacks this optional capability.
+
+A Desktop catalogue search accepts an optional `area` registry ID and `domain`
+entity type. Its result includes `total` matching entries, `shared_total` entries
+available to that PC before filtering, and the areas and domains it can browse.
+`view_mode` indicates whether the PC can view all entities or a selected list.
+The integration applies the PC’s pairing access mode before exposing or executing
+actions. By default a PC can operate shared entities. A view-only or restricted
+pairing receives only its permitted actions. Clients can use ordinary text search
+when an older integration omits the filter choices.
+
 ## Transports and timing
 
 The v2 entity protocol below remains shared by direct and MQTT transports. MQTT adds an authenticated outer envelope and per-session topics; it does not create MQTT Discovery entities. The internal `_publishing`, `_normal_ms`, `_fast_ms` and `_event_ids` fields exist only between the GUI and the network worker and are removed before serialization. Scope filtering and rounding happen before per-peer delta comparison. See [MQTT protocol and setup](MQTT.md).

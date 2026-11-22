@@ -83,7 +83,7 @@ void NetworkWorker::sendPendingProbes() {
         if (!probe.nonce.isEmpty()) {
             if (probe.sent.elapsed() < 12000)
                 continue;
-            emit entityLookupResult(probe.reading, {}, "Home Assistant did not reply. Retrying…");
+            emit entityLookupResult(probe.reading, {}, "Home Assistant did not reply. Retryingâ€¦");
             if (diagnosticsEnabled)
                 emit diagnostic(QString("%1 debug: application reply timeout; elapsed_ms=%2")
                                     .arg(peer->mqtt ? "MQTT" : "WebSocket").arg(probe.sent.elapsed()));
@@ -136,6 +136,7 @@ bool NetworkWorker::listen(QHostAddress address, quint16 port) {
 
 void NetworkWorker::stop() {
     stopped = true;
+    changeDesktopPeer(nullptr);
     for (auto *installation : installations)
         installation->stop();
     const auto pending = pendingPairings;
@@ -446,6 +447,9 @@ void NetworkWorker::attachPeer(WirePeer *s) {
         authenticated.remove(s);
         feedbackPeers.remove(s);
         transportPeers.remove(s);
+        desktopPeers.remove(s);
+        if (desktopPeer == s)
+            changeDesktopPeer(nullptr);
         emit feedbackSupport(!feedbackPeers.isEmpty());
         clients.remove(s);
         blockedSince.remove(s);
@@ -469,7 +473,13 @@ void NetworkWorker::attachPeer(WirePeer *s) {
             s->abort();
             return;
         }
-        auto object = QJsonDocument::fromJson(message.toUtf8()).object();
+        const auto bytes = message.toUtf8();
+        auto object = QJsonDocument::fromJson(bytes).object();
+        if (bytes.size() > 32768 && !(desktopPeers.contains(s) && desktopPeer == s &&
+                (object["type"] == "desktop_states" || object["type"] == "desktop_result"))) {
+            s->close(QWebSocketProtocol::CloseCodeTooMuchData, "Message too large");
+            return;
+        }
         if (authenticated.contains(s)) {
             if (control->generation.load() != appliedGeneration ||
                 control->identityGeneration.load() != appliedIdentity)
@@ -482,6 +492,8 @@ void NetworkWorker::attachPeer(WirePeer *s) {
                 s->close(QWebSocketProtocol::CloseCodePolicyViolated, "Connection is not active");
                 return;
             }
+            if (receiveDesktopMessage(s, object))
+                return;
             if (object["type"] == "ui_feedback" && feedbackPeers.contains(s)) {
                 auto &probe = feedbackPeers[s];
                 if (probe.nonce.isEmpty() || object["id"].toString() != probe.nonce)
@@ -616,6 +628,8 @@ void NetworkWorker::attachPeer(WirePeer *s) {
         if (!s->cloud && !s->mqtt && outbound && isActiveInstallationPeer(s))
             outbound->abort();
         authenticated.insert(s);
+        if (object["desktop_v1"].toBool() && !installationId.isEmpty())
+            desktopPeers.insert(s);
         if (object["ui_feedback_v1"].toBool())
             feedbackPeers.insert(s, {});
         emit feedbackSupport(!feedbackPeers.isEmpty());
@@ -661,6 +675,7 @@ void NetworkWorker::attachPeer(WirePeer *s) {
                                 {"commands_v1", commandClients.contains(s)},
                                 {"command_deadline_v1", commandClients.contains(s) && commandClients[s].relativeDeadlines},
                                 {"ui_feedback_v1", feedbackPeers.contains(s)},
+                                {"desktop_v1", desktopPeers.contains(s)},
                                 {"transport_switch_v1", transportPeers.contains(s)}};
         s->sendTextMessage(QString::fromUtf8(QJsonDocument(hello).toJson(QJsonDocument::Compact)));
         // Send the initial snapshot once hello has drained, without building
@@ -703,11 +718,112 @@ NetworkService::NetworkService(QObject *parent) : QObject(parent), worker(new Ne
     connect(worker, &NetworkWorker::connectionProgress, this, &NetworkService::connectionProgress);
     connect(worker, &NetworkWorker::transportState, this, &NetworkService::transportState);
     connect(worker, &NetworkWorker::diagnostic, this, &NetworkService::diagnostic);
+    connect(worker, &NetworkWorker::desktopRoute, this, &NetworkService::desktopRoute);
+    connect(worker, &NetworkWorker::desktopMessage, this, &NetworkService::desktopMessage);
     connect(worker, &NetworkWorker::commandRequested, this, &NetworkService::commandRequested);
     connect(worker, &NetworkWorker::installationState, this, &NetworkService::installationState);
     connect(worker, &NetworkWorker::installationEntityLookup, this, &NetworkService::installationEntityLookup);
     thread->start();
     QMetaObject::invokeMethod(worker, &NetworkWorker::initialize, Qt::QueuedConnection);
+}
+
+void NetworkWorker::changeDesktopPeer(WirePeer *peer) {
+    if (desktopPeer == peer)
+        return;
+    if (desktopPeer && !desktopPeer->closed) {
+        desktopPeer->setMaxAllowedIncomingFrameSize(32768);
+        desktopPeer->setMaxAllowedIncomingMessageSize(32768);
+    }
+    desktopPeer = peer;
+    desktopPending.clear();
+    desktopSubscription.clear();
+    desktopRouteId = peer ? QUuid::createUuid().toString(QUuid::Id128) : QString{};
+    if (mqtt)
+        mqtt->setDesktopFrames(peer && peer->mqtt);
+    if (peer) {
+        // Large replies (history and camera thumbnails) are allowed only on the
+        // negotiated authenticated channel. Existing command limits still apply.
+        peer->setMaxAllowedIncomingFrameSize(512 * 1024);
+        peer->setMaxAllowedIncomingMessageSize(512 * 1024);
+    }
+    emit desktopRoute(installationId, desktopRouteId);
+}
+
+bool NetworkWorker::receiveDesktopMessage(WirePeer *peer, const QJsonObject &message) {
+    const auto type = message["type"].toString();
+    if (!type.startsWith("desktop_"))
+        return false;
+    if (!desktopPeers.contains(peer) || stopped)
+        return true;
+    if (type == "desktop_ready") {
+        changeDesktopPeer(peer);
+        emit desktopMessage(installationId, desktopRouteId, {{"type", "desktop_ready"},
+                            {"web_url", message["web_url"].toString().left(2048)}});
+        return true;
+    }
+    if (peer != desktopPeer || desktopRouteId.isEmpty())
+        return true;
+    const auto id = message["id"].toString();
+    if (type == "desktop_states") {
+        if (id.isEmpty() || id != desktopSubscription || message["rows"].toArray().size() > 128)
+            return true;
+    } else if (type == "desktop_result") {
+        const auto it = desktopPending.find(id);
+        if (it == desktopPending.end())
+            return true;
+        const bool expired = it.value().hasExpired();
+        desktopPending.erase(it);
+        if (expired || !message["ok"].isBool())
+            return true;
+    } else {
+        return true;
+    }
+    // Convert large catalogue pages and camera replies on the communications thread.
+    emit desktopMessage(installationId, desktopRouteId, message.toVariantMap());
+    return true;
+}
+
+void NetworkWorker::sendDesktopRequest(QString id, QString route, QJsonObject request) {
+    // Never look up a route by entity ID or use another installation on failure.
+    if (managedInstallations) {
+        if (auto *child = installations.value(id))
+            child->sendDesktopRequest(id, route, request);
+        return;
+    }
+    if (id.isEmpty() || id != installationId || route.isEmpty() || route != desktopRouteId)
+        return;
+    const auto requestId = request["id"].toString();
+    auto fail = [&](const QString &message) {
+        emit desktopMessage(id, route, {{"type", "desktop_result"}, {"id", requestId},
+                                        {"ok", false}, {"message", message}});
+    };
+    if (stopped || control->identityGeneration.load() != appliedIdentity ||
+        !installationAlive || !installationAlive->load() || !desktopPeer ||
+        desktopPeer->closed || !authenticated.contains(desktopPeer) || !isActiveInstallationPeer(desktopPeer)) {
+        fail("Home Assistant disconnected before the request was sent.");
+        return;
+    }
+    for (auto it = desktopPending.begin(); it != desktopPending.end();) {
+        if (it.value().hasExpired()) it = desktopPending.erase(it);
+        else ++it;
+    }
+    const auto bytes = QJsonDocument(request).toJson(QJsonDocument::Compact);
+    if (request["op"] == "cancel") desktopPending.remove(request["target"].toString());
+    if (desktopPending.size() >= 64 || bytes.size() > 64 * 1024) {
+        fail("Home Assistant Desktop request limit reached.");
+        return;
+    }
+    desktopPending.insert(requestId, QDeadlineTimer(20000));
+    if (request["op"] == "subscribe")
+        desktopSubscription = requestId;
+    if (desktopPeer->sendTextMessage(QString::fromUtf8(bytes)) < 0 && desktopPending.remove(requestId))
+        fail("Could not send the request to Home Assistant.");
+}
+
+void NetworkService::sendDesktopRequest(QString installation, QString route, QJsonObject request) {
+    QMetaObject::invokeMethod(worker, [target = worker, installation, route, request] {
+        target->sendDesktopRequest(installation, route, request);
+    });
 }
 
 void NetworkService::setEntityLookup(QString reading, QStringList keys) {

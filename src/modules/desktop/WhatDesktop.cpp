@@ -17,14 +17,15 @@
 #endif
 
 WhatDesktop::WhatDesktop(QSettings &settings, const QString &directory, bool testing, QObject *parent)
-    : QObject(parent), settings_(settings), directory_(QDir(directory).filePath("desktop")), testing_(testing) {
+    : QObject(parent), settings_(settings), homeAssistant_(new DesktopHomeAssistant(this)),
+      directory_(QDir(directory).filePath("desktop")), testing_(testing) {
     qApp->installEventFilter(this);
     qApp->installNativeEventFilter(this);
     connect(qApp, &QCoreApplication::aboutToQuit, this, &WhatDesktop::shutdown);
     if (!testing_)
         QTimer::singleShot(0, this, [this] {
             if (enabled() && openOnStart() && !shuttingDown_)
-                open();
+                showCanvas(windowed(), false);
         });
 }
 
@@ -35,6 +36,27 @@ bool WhatDesktop::windowed() const { return settings_.value("modules/desktop/win
 bool WhatDesktop::running() const { return !window_.isNull(); }
 QQuickWindow *WhatDesktop::window() const { return window_.data(); }
 
+DesktopIconLibrary *WhatDesktop::iconLibrary() {
+    if (!iconLibrary_) iconLibrary_ = new DesktopIconLibrary(this);
+    return iconLibrary_;
+}
+
+bool WhatDesktop::addEntityWidget(const QString &installationId, const QVariantMap &entity) {
+    if (!enabled() || entity.value("entity_id").toString().isEmpty()) return false;
+    for (const auto &entry : homeAssistant_->installations()) {
+        const auto installation = entry.toMap();
+        if (installation.value("id") != installationId) continue;
+        if (!installation.value("enabled").toBool() || !installation.value("supported").toBool()) return false;
+        if (!showCanvas(window_ ? windowed_ : windowed(), false)) return false;
+        auto *board = window_->property("workspaceBoard").value<QObject *>();
+        QVariant widgetId;
+        return board && QMetaObject::invokeMethod(board, "addEntityWidget", Q_RETURN_ARG(QVariant, widgetId),
+            Q_ARG(QVariant, entry), Q_ARG(QVariant, QVariant(entity)), Q_ARG(QVariant, QVariant()),
+            Q_ARG(QVariant, QVariant(false))) && !widgetId.toString().isEmpty();
+    }
+    return false;
+}
+
 void WhatDesktop::setEnabled(bool value) {
     if (value == enabled()) return;
     if (!value) {
@@ -43,7 +65,7 @@ void WhatDesktop::setEnabled(bool value) {
     }
     settings_.setValue("modules/desktop/enabled", value);
     emit configurationChanged();
-    if (value) open();
+    if (value) showCanvas(windowed(), false);
 }
 void WhatDesktop::setOpenOnStart(bool value) {
     if (value == openOnStart()) return;
@@ -63,14 +85,29 @@ void WhatDesktop::reportError(const QString &message) {
 }
 
 bool WhatDesktop::open() { return open(windowed()); }
-bool WhatDesktop::open(bool asWindow) {
+bool WhatDesktop::open(bool asWindow) { return showCanvas(asWindow, true); }
+
+bool WhatDesktop::bringToFront() {
+    // The canvas may have been opened windowed from the tray even when the
+    // default is pinned. Navigation restores the existing view in either mode.
+    return open(window_ ? windowed_ : windowed());
+}
+
+bool WhatDesktop::showCanvas(bool asWindow, bool activate) {
     if (!enabled()) return false;
+    if (window_) {
+        if (window_->property("quitting").toBool()) return false;
+        if (asWindow == windowed_) {
+            if (activate) placement_->bringToFront();
+            return true;
+        }
+    }
     if (!engine_) {
         if (!QDir().mkpath(directory_)) {
             reportError("Cannot create profile directory: " + directory_);
             return false;
         }
-        backend_ = std::make_unique<DesktopBackend>(nullptr, directory_);
+        backend_ = std::make_unique<DesktopBackend>(nullptr, directory_, homeAssistant_);
         connect(backend_.get(), &DesktopBackend::persistenceError, this, &WhatDesktop::reportError);
         engine_ = std::make_unique<QQmlApplicationEngine>();
         engine_->rootContext()->setContextProperty("backendManager", backend_.get());
@@ -100,11 +137,9 @@ bool WhatDesktop::open(bool asWindow) {
         connect(window_, SIGNAL(closeRequested()), this, SLOT(finishClose()), Qt::QueuedConnection);
         reportError(backend_->lastError());
     }
-    // A repeated open during the closing sequence must wait for its completion.
-    if (window_->property("quitting").toBool()) return false;
     windowed_ = asWindow;
     if (testing_) {
-        window_->setFlags(Qt::Window);
+        window_->setFlags(Qt::Tool);
         window_->resize(1280, 800);
         window_->show();
     } else if (asWindow) {
@@ -121,6 +156,7 @@ bool WhatDesktop::open(bool asWindow) {
     } else {
         placement_->stickyFullscreen();
     }
+    if (activate) placement_->bringToFront();
     emit stateChanged();
     return true;
 }
@@ -134,16 +170,7 @@ void WhatDesktop::performIconAction(const QString &action) {
         return;
     }
     if (action != "front" && action != "toggle" && action != "edit") return;
-    if (!window_) {
-        if (!open()) return;
-    } else {
-        if (window_->property("quitting").toBool()) return;
-        // Restore the existing canvas without resetting its placement/geometry.
-        window_->showNormal();
-    }
-    window_->raise();
-    window_->requestActivate();
-    if (action == "edit") QMetaObject::invokeMethod(window_, "editLayout");
+    if (bringToFront() && action == "edit") QMetaObject::invokeMethod(window_, "editLayout");
 }
 
 void WhatDesktop::minimise() {
@@ -192,6 +219,7 @@ void WhatDesktop::setMainWindow(QQuickWindow *window) {
         connect(window, &QWindow::yChanged, this, &WhatDesktop::updateMainWindowGlow);
         connect(window, &QWindow::widthChanged, this, &WhatDesktop::updateMainWindowGlow);
         connect(window, &QWindow::heightChanged, this, &WhatDesktop::updateMainWindowGlow);
+        connect(window, &QWindow::screenChanged, this, &WhatDesktop::updateMainWindowGlow);
         connect(window, &QWindow::visibleChanged, this, &WhatDesktop::updateMainWindowGlow);
         connect(window, &QWindow::visibilityChanged, this, &WhatDesktop::updateMainWindowGlow);
         connect(window, &QWindow::activeChanged, this, &WhatDesktop::updateMainWindowGlow);
@@ -207,14 +235,24 @@ void WhatDesktop::updateMainWindowGlow() {
     if (above && QGuiApplication::platformName() == "windows") {
         if (!mainWindow_->handle() || !window_->handle()) return;
         const auto main = reinterpret_cast<HWND>(mainWindow_->winId());
-        auto sibling = GetWindow(reinterpret_cast<HWND>(window_->winId()), GW_HWNDPREV);
+        const auto canvas = reinterpret_cast<HWND>(window_->winId());
+        auto sibling = GetWindow(canvas, GW_HWNDPREV);
         // Both are top-level windows. Walk only the native z-order, not processes
         // or window contents; inactive WHAT windows still illuminate the grid.
         while (sibling && sibling != main) sibling = GetWindow(sibling, GW_HWNDPREV);
-        above = sibling == main;
-    }
+        RECT client{};
+        POINT origin{};
+        if (sibling == main && GetClientRect(main, &client)
+            && ClientToScreen(main, &origin) && ScreenToClient(canvas, &origin)) {
+            // Both client rectangles are in native pixels, even on differently scaled monitors.
+            const auto dpr = window_->devicePixelRatio();
+            rect = QRectF(origin.x / dpr, origin.y / dpr, client.right / dpr, client.bottom / dpr);
+        }
+    } else
 #endif
-    if (above) rect = QRectF(window_->mapFromGlobal(mainWindow_->position()), mainWindow_->size());
+    if (above) {
+        rect = QRectF(window_->mapFromGlobal(mainWindow_->position()), mainWindow_->size());
+    }
     window_->setProperty("mainWindowGlow", rect);
 }
 bool WhatDesktop::eventFilter(QObject *watched, QEvent *event) {
@@ -238,7 +276,7 @@ bool WhatDesktop::nativeEventFilter(const QByteArray &, void *message, qintptr *
 #ifdef Q_OS_WIN
     if (!window_ || !mainWindow_ || glowUpdateQueued_) return false;
     const auto *event = static_cast<MSG *>(message);
-    if (event->message != WM_WINDOWPOSCHANGED && event->message != WM_SHOWWINDOW) return false;
+    if (event->message != WM_WINDOWPOSCHANGED && event->message != WM_SHOWWINDOW && event->message != WM_DPICHANGED) return false;
     // Never ask for winId() from inside window creation messages: Qt may not
     // have installed its platform window yet, and winId() would create it again.
     // These messages already belong to this process; coalesce them below.

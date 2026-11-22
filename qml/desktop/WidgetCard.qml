@@ -61,20 +61,23 @@ Item {
         startPointer = handler.centroid.scenePressPosition;
         startOffset = viewport ? Qt.point(viewport.offsetX, viewport.offsetY) : Qt.point(0, 0);
         startBounds = Qt.rect(x, y, width, height);
+        // The derived interacting binding can still be false during activeChanged.
+        // Use the handler that woke us before the board starts its first pan frame.
+        updateInteraction(handler);
         interactionStarted();
-        updateInteraction();
     }
 
     // Both pointer movement and camera movement use the same scene coordinates.
     // A stationary pointer can therefore keep dragging while the canvas pans.
-    function updateInteraction() {
-        if (!interacting)
+    function updateInteraction(handler) {
+        const source = handler || (resizeHandler.active ? resizeHandler : dragHandler);
+        if (interactionCancelled || !source.active || source.centroid.id < 0)
             return;
-        const pointer = resizing ? resizeHandler.centroid.scenePosition : dragHandler.centroid.scenePosition;
+        const pointer = source.centroid.scenePosition;
         interactionPointer = viewport ? viewport.mapFromItem(null, pointer.x, pointer.y) : pointer;
         const dx = (pointer.x - startPointer.x + (viewport ? viewport.offsetX : 0) - startOffset.x) / viewZoom;
         const dy = (pointer.y - startPointer.y + (viewport ? viewport.offsetY : 0) - startOffset.y) / viewZoom;
-        if (resizing) {
+        if (source === resizeHandler) {
             width = Math.max(240, Math.min(1200, startBounds.width + dx));
             height = Math.max(minExpandedHeight, Math.min(1600, startBounds.height + dy));
         } else {
@@ -139,7 +142,7 @@ Item {
     readonly property real outlineWidth: px1 / Math.max(0.001, viewZoom * scale)
 
     property real cornerRadius: Theme.cornerRadius
-    property int headerHeight: compactNavigation ? 0 : Theme.controlHeight
+    property int headerHeight: compactNavigation ? 0 : 38
     readonly property real minExpandedHeight: compactNavigation ? 44 : headerHeight + 140
 
     // ---- WHAT surfaces ----
@@ -237,7 +240,7 @@ Item {
 
     Rectangle {
         anchors.fill: parent
-        color: card.bodyColor
+        color: card.compactNavigation && (card.hovered || card.activeChrome) ? Theme.wash(card.iconColor) : card.bodyColor
         radius: card.cornerRadius
     }
     Rectangle {
@@ -305,6 +308,15 @@ Item {
             }
         }
 
+        Rectangle {
+            anchors.centerIn: headerIcon
+            width: 26
+            height: width
+            radius: 7
+            visible: headerIcon.visible
+            color: Theme.wash(card.iconColor)
+            z: 11
+        }
         Glyph {
             id: headerIcon
             objectName: "widgetHeaderIcon"
@@ -314,7 +326,7 @@ Item {
             width: 18
             height: 18
             anchors.left: parent.left
-            anchors.leftMargin: 10
+            anchors.leftMargin: 14
             anchors.verticalCenter: header.verticalCenter
             z: 12
         }
@@ -328,7 +340,7 @@ Item {
             font.weight: Font.DemiBold
             elide: Text.ElideRight
             anchors.left: parent.left
-            anchors.leftMargin: headerIcon.visible ? 36 : 10
+            anchors.leftMargin: headerIcon.visible ? 42 : 12
             anchors.right: parent.right
             anchors.rightMargin: (parent.width - menuBtn.x) + 10
             anchors.verticalCenter: header.verticalCenter
@@ -341,11 +353,11 @@ Item {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            anchors.topMargin: card.compactNavigation ? 0 : card.headerHeight + 12
+            anchors.topMargin: card.compactNavigation ? 0 : card.headerHeight + Theme.spaceS
             anchors.bottom: parent.bottom
             anchors.leftMargin: 12
             anchors.rightMargin: card.compactNavigation && !card.iconOnly ? 42 : 12
-            anchors.bottomMargin: card.compactNavigation ? 0 : 28
+            anchors.bottomMargin: card.compactNavigation ? 0 : card.editable ? grip.height + 2 : Theme.spaceM
             clip: true
             z: 5
             visible: card.compactNavigation || !card.collapsed
@@ -414,7 +426,7 @@ Item {
                     card.interactionEnded();
                 }
             }
-            onCentroidChanged: card.updateInteraction()
+            onCentroidChanged: card.updateInteraction(dragHandler)
         }
 
         MouseArea {
@@ -480,7 +492,7 @@ Item {
                     card.interactionEnded();
                 }
             }
-            onCentroidChanged: card.updateInteraction()
+            onCentroidChanged: card.updateInteraction(resizeHandler)
         }
     }
 

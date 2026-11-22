@@ -32,7 +32,7 @@ Item {
             link: "M10 13a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-2 2M14 11a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l2-2"
         })
     readonly property bool mdiIcon: name.startsWith("mdi:")
-    readonly property var iconLibrary: typeof backendManager !== "undefined" ? backendManager.iconLibrary : null
+    property var iconLibrary: typeof backendManager !== "undefined" ? backendManager.iconLibrary : null
     readonly property string svgPath: mdiIcon ? (iconLibrary && iconLibrary.ready ? iconLibrary.pathFor(name) : "") : paths[name] || paths.add
     Shape {
         width: 24

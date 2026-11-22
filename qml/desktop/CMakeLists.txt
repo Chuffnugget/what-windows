@@ -11,6 +11,7 @@ qt_add_qml_module(what_desktop
         BoardLayout.js
         AppSidebar.qml
         BoardInspector.qml
+        ProfileImportReview.qml
         WidgetInspector.qml
         controls/IconPicker.qml
         controls/WidgetIconEditor.qml
@@ -21,6 +22,7 @@ qt_add_qml_module(what_desktop
         controls/Theme.qml
         controls/Glyph.qml
         controls/GridGlow.qml
+        controls/GridPopup.qml
         controls/WhatDesktopLogo.qml
         controls/BackgroundColorEditor.qml
         controls/RailButton.qml
@@ -36,18 +38,60 @@ qt_add_qml_module(what_desktop
         Main.qml
         WidgetBoard.qml
         WidgetCard.qml
+        widgets/MissingWidget.qml
+        widgets/homeassistant/ActionFields.qml
+        widgets/homeassistant/ActionFeedback.qml
+        widgets/homeassistant/controls/ButtonTile.qml
+        widgets/homeassistant/controls/DeviceTile.qml
+        widgets/homeassistant/controls/EntityActionControl.qml
+        widgets/homeassistant/controls/EntityControls.qml
+        widgets/homeassistant/controls/EntityPresentation.js
+        widgets/homeassistant/controls/EntityRangeControl.qml
+        widgets/homeassistant/controls/EntityValueEditor.qml
+        widgets/homeassistant/controls/InputTile.qml
+        widgets/homeassistant/controls/LightLevelSlider.qml
+        widgets/homeassistant/controls/LightOptions.qml
+        widgets/homeassistant/controls/LightTile.qml
+        widgets/homeassistant/controls/SelectTile.qml
+        widgets/homeassistant/controls/SliderTile.qml
+        widgets/homeassistant/controls/ToggleTile.qml
+        widgets/homeassistant/details/CalendarTile.qml
+        widgets/homeassistant/details/CameraTile.qml
+        widgets/homeassistant/details/DetailView.qml
+        widgets/homeassistant/details/ForecastTile.qml
+        widgets/homeassistant/details/GroupTile.qml
+        widgets/homeassistant/details/HistoryTile.qml
+        widgets/homeassistant/details/TodoTile.qml
+        widgets/homeassistant/EntityBrowserDialog.qml
+        widgets/homeassistant/EntityInspector.qml
+        widgets/homeassistant/EntityPicker.qml
+        widgets/homeassistant/EntitySubscription.qml
+        widgets/homeassistant/EntityWidget.qml
+        widgets/homeassistant/DeviceFace.qml
+        widgets/homeassistant/SingleEntityInspector.qml
+        widgets/homeassistant/PageInspector.qml
+        widgets/homeassistant/PageWidget.qml
+        widgets/homeassistant/PanelLabel.qml
+        widgets/homeassistant/ReadingLabel.qml
+        widgets/homeassistant/readings/GaugeTile.qml
+        widgets/homeassistant/readings/EntityStateTile.qml
+        widgets/homeassistant/readings/ValueTile.qml
+        widgets/homeassistant/Bindings.js
         widgets/SettingsWidget.qml
         widgets/ProfilesWidget.qml
         widgets/ProfileSwitcher.qml
         GraphHUD.qml
         widgets/HUDPerformanceWidget.qml
         contexts/ContextMenu1.qml
+        contexts/WidgetCategoryList.qml
         contexts/WidgetContext.qml
         widgets/HomeMarkerWidget.qml
         widgets/JumpLinkWidget.qml
         widgets/GridSettingsWidget.qml
 )
 target_sources(what_desktop PRIVATE
+    ../../src/modules/desktop/DesktopHomeAssistant.h
+    ../../src/modules/desktop/DesktopHomeAssistant.cpp
     ../../src/modules/desktop/WhatDesktop.h
     ../../src/modules/desktop/WhatDesktop.cpp
     ../../src/modules/desktop/DesktopArchive.h
@@ -74,3 +118,7 @@ qt_add_resources(what_desktop desktop_mdi
     PREFIX /what/desktop/mdi BASE mdi
     FILES mdi/catalog.json mdi/provenance.json mdi/licenses/Apache-2.0.txt
           mdi/licenses/MIT.txt mdi/licenses/Pictogrammers-LICENSE.txt mdi/licenses/NOTICE.txt)
+
+qt_add_resources(what_desktop desktop_widget_catalogue
+    PREFIX /what/desktop/widgets BASE widgets
+    FILES widgets/catalog.json)

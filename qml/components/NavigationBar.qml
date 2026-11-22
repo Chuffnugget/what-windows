@@ -251,7 +251,7 @@ Rectangle {
 
                 {
                     title: "Sensors",
-                    help: "Browse readings, use local controls and choose local or cloud sharing permissions.",
+                    help: "Browse PC readings and Home Assistant entities, use their controls and add entities to WHAT Desktop.",
                     glyph: "≡",
                     page: 1
                 },

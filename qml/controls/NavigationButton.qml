@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Controls.impl as ControlsImpl
 import QtQuick.Layouts
 
 Button {
@@ -72,12 +73,14 @@ Button {
             verticalAlignment: Text.AlignTop
         }
 
-        Image {
+        ControlsImpl.ColorImage {
+            objectName: "navigationSvg"
             x: navigationGlyph.x
             anchors.verticalCenter: parent.verticalCenter
             width: 22
             height: 22
             source: button.iconSource
+            color: navigationGlyph.color
             sourceSize: Qt.size(66, 66)
             fillMode: Image.PreserveAspectFit
         }

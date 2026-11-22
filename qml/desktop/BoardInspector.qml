@@ -69,20 +69,6 @@ Rectangle {
         width: 1
         color: Theme.accent
     }
-    Rectangle {
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.top: parent.top
-        height: 1
-        color: Theme.accent
-    }
-    Rectangle {
-        anchors.left: parent.left
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        height: 1
-        color: Theme.accent
-    }
     MouseArea {
         anchors.fill: parent
         acceptedButtons: Qt.AllButtons

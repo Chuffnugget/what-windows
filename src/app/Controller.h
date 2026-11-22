@@ -73,6 +73,7 @@ class Controller : public QObject, public QAbstractNativeEventFilter {
     Q_PROPERTY(QVariantMap entityCleanup READ entityCleanup NOTIFY uiChanged)
     Q_PROPERTY(QVariantList installations READ installations NOTIFY installationsChanged)
     Q_PROPERTY(QVariantList installationConfiguration READ installationConfiguration NOTIFY installationConfigurationChanged)
+    Q_PROPERTY(QString defaultInstallationId READ defaultInstallationId NOTIFY installationConfigurationChanged)
     Q_PROPERTY(QVariantMap installationStatus READ installationStatus NOTIFY installationsChanged)
     Q_PROPERTY(QString installationError READ installationError NOTIFY installationsChanged)
     Q_PROPERTY(QString diagnosticReport READ diagnosticReport NOTIFY diagnosticReportChanged)
@@ -375,6 +376,8 @@ public:
     Q_INVOKABLE void copyPairing();
     QVariantList installations() const;
     QVariantList installationConfiguration() const;
+    QString defaultInstallationId() const;
+    Q_INVOKABLE bool setDefaultInstallation(const QString &id);
     QVariantMap installationStatus() const;
     QString installationError() const { return installationFailure; }
     Q_INVOKABLE bool saveInstallation(const QVariantMap &definition, const QString &password = {},

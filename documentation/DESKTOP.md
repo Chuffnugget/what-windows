@@ -10,7 +10,9 @@ Disabling the module closes the canvas and retains its saved profiles.
 
 ## Canvas and widgets
 
-- Right-click the canvas or use **+** to add a widget.
+- Right-click the canvas or use **+** to add a widget. Expand a category to
+  browse its widgets, or type a widget or category name to reveal matches
+  across the list. Clearing the search restores the categories you had open.
 - Use **Edit / Done** in the right panel to unlock or lock the layout. Profiles
   always open in Use mode. Hold Control for temporary editing; typing in a text
   field does not unlock the layout. Collapse widgets from their title bars.
@@ -29,17 +31,14 @@ Disabling the module closes the canvas and retains its saved profiles.
   Create, duplicate, rename, delete or select a default in Manage Profiles.
   Each profile retains board, appearance, navigation and widget settings.
 - A WHAT window above Desktop lights the grid around its footprint, even without
-  keyboard focus. The glow follows
-  window movement without a background polling timer.
-- Configure grid spacing, colours, opacity, glow and zoom behaviour in the board
-  inspector. The settings inspector controls accent, sidebar transparency, menu
-  animations and navigation speed.
+  keyboard focus. Its glow follows the window and uses the same radius as a
+  widget. Both scale with grid spacing and board zoom.
+- Configure grid spacing, colours, opacity and zoom behaviour in the board
+  inspector. The canvas background defaults to 60% opacity. Choose **Set to default**
+  under **Background** to apply it to an existing profile. The settings inspector
+  controls accent, sidebar transparency, menu animations and navigation speed.
 - The Performance widget measures the canvas's frame rate. It deliberately asks
   for continuous frames while visible; pause it when not measuring performance.
-
-The original animated widget placement, profile transitions, Home navigation,
-menus, inspectors and grid feedback are retained. The standalone ChuffHUD Home
-Assistant widget had already been removed and is not part of this module.
 
 | Shortcut | Action |
 | --- | --- |
@@ -52,14 +51,71 @@ Assistant widget had already been removed and is not part of this module.
 | Ctrl+I | Toggle the widget inspector |
 | Escape | Cancel link selection |
 
+## Home Assistant widgets
+
+You can also open **Sensors > Home Assistant**, choose a home and select an
+entity to try its controls. **Add to WHAT Desktop** adds that entity to the
+current Desktop profile with its installation already selected.
+
+1. Pair the PC with each Home Assistant installation you want to use. **Control shared entities** is the default. It lets the PC use supported controls for that home’s current and future entities, including locks and scripts. Choose **View only** for a monitoring screen or choose individual controls for a restricted PC.
+2. In WHAT Desktop, choose **Edit > + > Home Assistant entity**. Select a home, then search by name, entity ID, device or area. Choose an entity once and select **Done**. Its tile follows that entity’s live state, capabilities and permissions.
+3. For example, selecting `climate.air_con` gives you its available HVAC modes, temperature limits, fan speeds and presets. A thermostat with separate heating and cooling targets gets two setpoints. Selecting a light gives you brightness, colour, colour temperature and effects when supported. Any shared entity can be selected, including a custom integration’s sensor.
+4. To design your own control, choose a widget such as Button or Slider. You can bind its display and action separately. For example, a button can run a heating script and show a room temperature.
+
+To change which entities a PC can see or operate, open **Settings > Devices & services > WHAT > Configure > Shared entities** for that PC in the relevant home. Existing pairings with saved restrictions keep them when you update. Pairings that have never had Desktop sharing configured use the default.
+
+Leave the search empty to browse entities. Choose an area or entity type to narrow
+the list, or type parts of the entity name, ID, device, area or integration in any
+order. For example, `kitchen ceiling` finds a light named Ceiling in the Kitchen.
+Press **Down** from the search box to move through results and **Enter** to select.
+
+Two installations can both have a `light.kitchen`. Each binding keeps its installation.
+New widget pickers start on your default home, even when it is offline. WHAT uses the
+first installation you added until you choose another under **Settings > Home Assistant Installations > Default Home**.
+You can choose a different home for an individual widget. Changing
+the default leaves saved widgets on the homes you selected for them.
+If one home goes offline, widgets for the other continue to work. If connectivity is lost
+after you press a button, check the target state before trying again.
+
+Readings include values, indicators, gauges, recorded history, weather forecasts,
+calendar events, to-do lists, images and camera snapshots. Legacy group widgets list members that the selected home lets that PC view. A history graph needs Home Assistant's recorder
+to have history for that entity. Device controls depend on the features the entity exposes.
+
+For a device or area action, an integration-specific action or an administrative operation,
+save the exact action in the integration's options and enable it for that PC. To use a
+blueprint, create its script or automation in Home Assistant first. For configuration screens,
+the Home Assistant page widget opens the selected installation in the browser, where you
+sign in as usual. [Home Assistant permission and action setup](https://github.com/Chuffnugget/what-integration/blob/main/documentation/DESKTOP.md)
+
+When importing a shared desktop profile, choose which local installation corresponds
+to each home, or leave it unassigned. Select each action again in the widget editor
+before using it. For an automatic entity widget or a Light widget, selecting the entity again confirms the control target.
+Shared profiles omit saved action arguments and installation-specific
+registry IDs. A full WHAT configuration backup keeps the original bindings.
+
+### Adding a widget type
+
+Register its stable kind, picker label, icon, compatibility filter and view in
+`qml/desktop/widgets/catalog.json`. The board, Add menu and property editor read
+the same catalogue. Keep the kind when renaming a label so existing profiles
+continue to load. Older builds that support the catalogue preserve unfamiliar
+widget kinds and show a placeholder.
+
+Home Assistant tile bodies live in `widgets/homeassistant/readings`,
+`controls` and `details` under `qml/desktop`. Use the shared entity editor and
+subscription component where possible. Add new QML files to the desktop QML
+module's CMake file. For new data or operations, extend the integration's
+capabilities and the C++ `DesktopHomeAssistant` interface as needed. Each widget
+receives its data through the selected installation's existing connection.
+
 ## Window and storage
 
-The default view fills the screen's work area, stays with the desktop behind
-other applications and has its own taskbar entry. Its taskbar button brings it
-forward for editing; switching to another app returns it to the desktop. Show
-Desktop keeps the canvas available. It does not replace or reparent Explorer.
-Choose **Open in a Normal Window** for a resizable window. The tray menu
-also provides direct windowed, minimise and close actions.
+The default view fills the screen's work area behind other applications. Click
+**Desktop** in WHAT's sidebar to bring the canvas forward. Switching to another
+app returns the canvas to the desktop. Choose **Open in a Normal Window** for a
+resizable window. Both views share WHAT's taskbar presence. You can add a
+dedicated Desktop shortcut on WHAT's **Taskbar** page. The tray menu also
+provides windowed, minimise and close actions.
 
 The module settings display the absolute profile folder. It is `desktop/` inside
 the current WHAT data folder, containing `global.yaml`, `profiles/` and

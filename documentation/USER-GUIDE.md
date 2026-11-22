@@ -266,6 +266,16 @@ not count as a Home Assistant response.
 **Pair This PC** starts with the address and port hidden. **Hide Address** only
 changes their visibility for the current session and is not saved in settings.
 
+## Sensor Browser
+
+In **Sensors**, choose **WHAT Windows** for readings collected on this PC or
+**Home Assistant** for entities from a paired home. The search text follows you
+between sources. In the Home Assistant view, choose the installation, search by
+name or entity ID (for example, `light.led_helper`), then select a result to
+see its live state. The preview controls operate the real entity with this PC’s
+permissions for that home. **Add to WHAT Desktop** saves the widget to the
+active Desktop profile when the module is enabled.
+
 ## Windows categories
 
 Sensor categories and subcategories start collapsed each time WHAT launches.

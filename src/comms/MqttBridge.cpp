@@ -293,7 +293,7 @@ void MqttBridge::disconnected(void *context, char *) {
 
 int MqttBridge::message(void *context, char *topic, int length, MQTTAsync_message *message) {
     auto *self = static_cast<MqttBridge *>(context);
-    if (message->payloadlen >= 0 && message->payloadlen <= 65536 && self->queued.load() < 32) {
+    if (message->payloadlen >= 0 && message->payloadlen <= (self->desktopFrames.load() ? 704 * 1024 : 65536) && self->queued.load() < 32) {
         ++self->queued;
         const auto gen = self->generation.load();
         const auto name = QString::fromUtf8(topic, length ? length : int(strlen(topic)));
@@ -443,11 +443,16 @@ void MqttBridge::receive(QString topic, QByteArray payload, bool retained) {
         return;
     }
     const auto decoded = QByteArray::fromBase64(body.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
-    if (decoded.isEmpty() || decoded.size() > 32768) {
+    const bool largeDesktop = desktopFrames.load() && peer && sid == session;
+    if (decoded.isEmpty() || decoded.size() > (largeDesktop ? 512 * 1024 : 32768)) {
         reject("invalid or oversized body");
         return;
     }
     auto inner = QJsonDocument::fromJson(decoded).object();
+    if (decoded.size() > 32768 && inner["type"] != "desktop_result" && inner["type"] != "desktop_states") {
+        reject("oversized control frame");
+        return;
+    }
     if (inner["type"] == "discovery_probe") {
         // The random reply topic is the challenge nonce. This cannot create or
         // replace a telemetry session, and old replies cannot answer a new probe.

@@ -7,7 +7,7 @@ ColumnLayout {
     objectName: "backgroundColorEditor"
     required property var settings
     property string settingPrefix: "board.gridBg"
-    property color defaultColor: Theme.canvas
+    property color defaultColor: Theme.defaultBoardBackground
     property string label: qsTr("Background")
     readonly property string hexKey: settingPrefix + "Hex"
     readonly property string alphaKey: settingPrefix + "Alpha"

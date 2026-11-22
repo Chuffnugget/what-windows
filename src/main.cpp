@@ -17,6 +17,7 @@
 #include <QCommandLineParser>
 #include <QDir>
 #include <QDebug>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QLockFile>
 #include <QMenu>
@@ -26,9 +27,33 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QStandardPaths>
+#include <QSysInfo>
 #include <QSystemTrayIcon>
 #include <QTimer>
 #include <openssl/crypto.h>
+
+static bool acquireDevelopmentProfile(QLockFile &lock, qint64 owner, const QString &host) {
+    constexpr int timeoutMs = 30000;
+    QElapsedTimer timer;
+    timer.start();
+    bool quitRequested = false;
+    while (timer.elapsed() < timeoutMs) {
+        // The old instance may still be loading its window, or already shutting down.
+        if (lock.tryLock(100))
+            return true;
+        if (lock.error() != QLockFile::LockFailedError)
+            return false;
+        qint64 currentOwner = 0;
+        QString currentHost;
+        if (!lock.getLockInfo(&currentOwner, &currentHost, nullptr))
+            continue;
+        if (currentOwner != owner || currentHost != host)
+            return false;
+        if (!quitRequested)
+            quitRequested = requestExistingWhatWindowQuit(owner);
+    }
+    return false;
+}
 
 int main(int argc, char **argv) {
     const auto stderrHandle = GetStdHandle(STD_ERROR_HANDLE);
@@ -76,19 +101,34 @@ int main(int argc, char **argv) {
     if (!lock.tryLock(0)) {
         qint64 owner = 0;
         QString host, name;
-        if (lock.getLockInfo(&owner, &host, &name) && owner > 0) {
-            // Give an instance still loading QML a bounded chance to expose its window.
-            int attempts = 0;
-            QTimer retry;
-            QObject::connect(&retry, &QTimer::timeout, &app, [&] {
-                if (notifyExistingWhatWindow(owner) || ++attempts >= 20)
-                    app.quit();
-            });
-            retry.start(100);
-            return app.exec();
+        if (lock.error() == QLockFile::LockFailedError && lock.getLockInfo(&owner, &host, &name)
+            && owner > 0 && host.compare(QSysInfo::machineHostName(), Qt::CaseInsensitive) == 0) {
+#ifdef WHAT_DEVELOPMENT_HANDOFF
+            const bool replace = packageFamily().isEmpty() && !args.isSet("toast-activated")
+                                 && !args.isSet("restart-after")
+                                 && (!args.isSet("test-mode") || args.isSet("data-dir"));
+#else
+            constexpr bool replace = false;
+#endif
+            if (!replace) {
+                // Give an instance still loading QML a bounded chance to expose its window.
+                int attempts = 0;
+                QTimer retry;
+                QObject::connect(&retry, &QTimer::timeout, &app, [&] {
+                    if (notifyExistingWhatWindow(owner) || ++attempts >= 20)
+                        app.quit();
+                });
+                retry.start(100);
+                return app.exec();
+            }
+            if (!acquireDevelopmentProfile(lock, owner, host))
+                return startupFailure("The existing WHAT session has not released this profile:\n"
+                                      + QDir::toNativeSeparators(directory)
+                                      + "\nQuit WHAT from its tray menu, then run the development build again.");
+        } else if (!lock.tryLock(0)) {
+            return startupFailure("Cannot lock the WHAT profile:\n" + QDir::toNativeSeparators(directory)
+                                  + "\nCheck folder permissions and whether another WHAT process is still running.");
         }
-        return startupFailure("Cannot lock the WHAT profile:\n" + QDir::toNativeSeparators(directory)
-                              + "\nCheck folder permissions and whether another WHAT process is still running.");
     }
     try {
         const auto diagnosticPath = QDir::toNativeSeparators(directory + "/diagnostics");
@@ -215,7 +255,7 @@ int main(int argc, char **argv) {
         QObject::connect(controller.trayManager(), &SensorTrayManager::openRequested, &app, openTrayManager);
         auto *desktop = controller.desktop;
         auto *desktopMenu = menu.addMenu("WHAT Desktop");
-        QObject::connect(desktopMenu->addAction("Open Desktop"), &QAction::triggered, desktop, [desktop] { desktop->open(); });
+        QObject::connect(desktopMenu->addAction("Open Desktop"), &QAction::triggered, desktop, &WhatDesktop::bringToFront);
         QObject::connect(desktopMenu->addAction("Open Windowed"), &QAction::triggered, desktop, [desktop] { desktop->open(true); });
         QObject::connect(desktopMenu->addAction("Minimise"), &QAction::triggered, desktop, &WhatDesktop::minimise);
         QObject::connect(desktopMenu->addAction("Close Desktop"), &QAction::triggered, desktop, &WhatDesktop::close);

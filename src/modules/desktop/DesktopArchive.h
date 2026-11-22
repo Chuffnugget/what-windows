@@ -1,5 +1,6 @@
 #pragma once
 #include <QJsonObject>
+#include <QVariantList>
 #include <QString>
 
 // Portable layout data only; no arbitrary archive paths or WHAT credentials.
@@ -9,6 +10,10 @@ constexpr qint64 maximumBytes = 16 * 1024 * 1024;
 constexpr int maximumProfileNameLength = 250;
 bool validProfileName(const QString &name);
 bool supportedProfileVersion(const QJsonObject &document);
+QVariantList widgetCatalogue();
+QVariantList importSources(const QJsonObject &profile);
+QJsonObject remapImportedProfile(QJsonObject profile, const QVariantMap &destinations,
+                                 const QVariantList &installations, QString &error);
 bool valid(const QJsonObject &bundle);
 QJsonObject captureProfile(const QString &directory, const QString &name, QString &error);
 QJsonObject capture(const QString &directory, QString &error);

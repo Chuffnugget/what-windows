@@ -30,6 +30,11 @@ layout(std140, binding = 0) uniform buf {
     float u_panelRadius;
     vec4 u_windowRect;
     vec4 u_windowLight;
+    vec4 u_promptRect;
+    vec4 u_dropdownRect;
+    vec2 u_promptGlow;
+    vec2 u_dropdownGlow;
+    float u_screenGlowRadius;
     float u_edit;
 } ubuf;
 
@@ -102,20 +107,17 @@ void main()
 
     // A soft light around the moving card, evaluated in board units.
     // It shares the grid pass and is covered naturally by the widget layer.
+    float litLines = max(minorOpacity * minorLine, majorOpacity * majorLine);
     if (ubuf.u_dragLight.a > 0.001) {
         vec2 world = (fragPx + vec2(ubuf.u_offsetX, ubuf.u_offsetY)) / max(ubuf.u_zoom, 0.0001);
-        vec2 halfSize = ubuf.u_dragRect.zw * 0.5;
-        vec2 outside = max(abs(world - ubuf.u_dragRect.xy - halfSize) - halfSize, vec2(0.0));
-        float reach = max(ubuf.u_dragRadius, 0.001);
-        float light = (1.0 - smoothstep(0.0, reach, length(outside))) * ubuf.u_dragLight.a;
-        float litLines = max(minorOpacity * minorLine, majorOpacity * majorLine);
-        col = over(col, ubuf.u_dragLight.rgb, light * (0.04 + 0.66 * litLines));
+        col = illuminate(col, world, ubuf.u_dragRect, ubuf.u_dragLight, ubuf.u_dragRadius, litLines);
     }
 
-    float litLines = max(minorOpacity * minorLine, majorOpacity * majorLine);
     col = illuminate(col, fragPx, ubuf.u_menuRect, ubuf.u_menuLight, ubuf.u_menuRadius, litLines);
     col = illuminate(col, fragPx, ubuf.u_panelRect, ubuf.u_panelLight, ubuf.u_panelRadius, litLines);
-    col = illuminate(col, fragPx, ubuf.u_windowRect, ubuf.u_windowLight, 120.0, litLines);
+    col = illuminate(col, fragPx, ubuf.u_promptRect, vec4(ubuf.u_windowLight.rgb, ubuf.u_promptGlow.x), ubuf.u_promptGlow.y, litLines);
+    col = illuminate(col, fragPx, ubuf.u_dropdownRect, vec4(ubuf.u_windowLight.rgb, ubuf.u_dropdownGlow.x), ubuf.u_dropdownGlow.y, litLines);
+    col = illuminate(col, fragPx, ubuf.u_windowRect, ubuf.u_windowLight, ubuf.u_screenGlowRadius, litLines);
     col = over(col, ubuf.u_windowLight.rgb, ubuf.u_edit * 0.22 * litLines);
     fragColor = col * ubuf.qt_Opacity;
 }

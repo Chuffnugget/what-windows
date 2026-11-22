@@ -51,9 +51,9 @@ ComboBox {
             color: row.highlighted ? Theme.hover : Theme.surface
         }
     }
-    popup: Popup {
+    popup: GridPopup {
         id: dropdown
-        popupType: Popup.Item
+        isDropdown: true
         property real reveal: 0
         opacity: reveal
         enter: Transition { NumberAnimation { target: dropdown; property: "reveal"; to: 1; duration: Theme.menuAnimations ? 220 : 0; easing.type: Easing.OutCubic } }

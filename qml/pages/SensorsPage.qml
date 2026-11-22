@@ -10,6 +10,18 @@ ColumnLayout {
 
     objectName: "sensorsPage"
     required property var controller
+    property bool active: visible
+    readonly property bool browsingHomeAssistant: origin.currentIndex === 1
+    onBrowsingHomeAssistantChanged: {
+        if (!ready) return;
+        if (browsingHomeAssistant) {
+            filterDelay.stop();
+            expandedId = "";
+            stopScrolling();
+        } else {
+            applyFilters();
+        }
+    }
     readonly property var status: controller.info
     readonly property string publishingHelp: "Normal: " + (status.publishingNormalMs || 1000)
         + " ms (" + (status.publishingNormalMs || 1000) / 1000 + " s). Fast: "
@@ -105,7 +117,7 @@ ColumnLayout {
 
     // C++ filters the catalogue on its worker; QML only submits the current controls.
     function applyFilters() {
-        if (!ready)
+        if (!ready || browsingHomeAssistant)
             return;
         var sources = [];
         if (wallpaperFilter.checked)
@@ -251,6 +263,15 @@ ColumnLayout {
         Layout.rightMargin: Theme.scrollGutter
         spacing: 6
 
+        BrowserChoice {
+            id: origin
+            objectName: "sensorBrowserOrigin"
+            implicitWidth: 136
+            model: ["WHAT Windows", "Home Assistant"]
+            Accessible.name: "Reading source"
+            ToolTip.text: "Choose the PC or a Home Assistant installation."
+        }
+
         InputField {
             id: search
 
@@ -262,10 +283,10 @@ ColumnLayout {
             color: Theme.ink
             placeholderTextColor: Theme.muted
             font.pixelSize: Theme.fontCaption
-            placeholderText: "Search readings, devices or controls…"
+            placeholderText: sensorsPage.browsingHomeAssistant ? "Search entities by name or ID…" : "Search PC readings and controls…"
             selectByMouse: true
 
-            onTextChanged: filterDelay.restart()
+            onTextChanged: if (!sensorsPage.browsingHomeAssistant) filterDelay.restart()
 
             onAccepted: {
                 filterDelay.stop();
@@ -297,6 +318,7 @@ ColumnLayout {
 
         BrowserChoice {
             id: sharingFilter
+            visible: !sensorsPage.browsingHomeAssistant
 
             objectName: "sharingFilter"
             implicitWidth: 117
@@ -307,6 +329,7 @@ ColumnLayout {
 
         BrowserButton {
             id: favouriteFilter
+            visible: !sensorsPage.browsingHomeAssistant
 
             text: "Favourites"
             checkable: true
@@ -317,21 +340,10 @@ ColumnLayout {
 
         BrowserButton {
             text: "Share…"
+            visible: !sensorsPage.browsingHomeAssistant
             selected: sensorsPage.bulkOpen
             help: "Sharing actions for all, filtered or recommended sensors."
             onClicked: sensorsPage.bulkOpen = !sensorsPage.bulkOpen
-        }
-        BrowserButton {
-            objectName: "addCustomSensor"
-            text: "Add Custom Sensor"
-            help: "Choose what to monitor, test its reading and save it. Home Assistant sharing is selected separately."
-            onClicked: sensorsPage.customSensorRequested()
-        }
-        BrowserButton {
-            text: "Manage Custom Sensors"
-            subtle: true
-            help: "Edit or remove existing custom definitions, including disabled sensors."
-            onClicked: sensorsPage.customLibraryRequested()
         }
     }
 
@@ -345,6 +357,7 @@ ColumnLayout {
 
     Flow {
         objectName: "sensorFilterFlow"
+        visible: !sensorsPage.browsingHomeAssistant
         Layout.rightMargin: Theme.scrollGutter
         Layout.fillWidth: true
         Layout.minimumWidth: 0
@@ -473,7 +486,7 @@ ColumnLayout {
 
     Flow {
         Layout.fillWidth: true
-        visible: sensorsPage.bulkOpen
+        visible: !sensorsPage.browsingHomeAssistant && sensorsPage.bulkOpen
         spacing: 5
 
         Repeater {
@@ -499,7 +512,7 @@ ColumnLayout {
     }
 
     DisplayControls {
-        visible: sensorsPage.displaysOpen && controller.displays.enabled && windowsFilter.checked
+        visible: !sensorsPage.browsingHomeAssistant && sensorsPage.displaysOpen && controller.displays.enabled && windowsFilter.checked
         controller: sensorsPage.controller
         backdropSource: sensorsPage.backdropSource
         animationsEnabled: Theme.animationsEnabled
@@ -507,6 +520,7 @@ ColumnLayout {
     }
 
     Rectangle {
+        visible: !sensorsPage.browsingHomeAssistant
         Layout.fillWidth: true
         Layout.fillHeight: true
         color: Theme.surface
@@ -542,7 +556,7 @@ ColumnLayout {
                         anchors.right: parent.right
                         anchors.rightMargin: columns.accessWidth + 20
                         anchors.verticalCenter: parent.verticalCenter
-                        text: "READING / CONTROL"
+                        text: "WHAT WINDOWS READING / CONTROL"
                         elide: Text.ElideRight
                     }
 
@@ -1307,14 +1321,27 @@ ColumnLayout {
                 }
             }
 
-            Text {
-                textFormat: Text.PlainText
-                objectName: "sensorEmptyMessage"
+            ColumnLayout {
                 anchors.centerIn: parent
+                width: Math.max(0, parent.width - 24)
                 visible: sensorList.count === 0 && !sensorsPage.listLoading
-                text: "No readings match these filters. Check your filters and enabled modules."
-                color: Theme.muted
-                font.pixelSize: Theme.fontCaption
+                Text {
+                    textFormat: Text.PlainText
+                    objectName: "sensorEmptyMessage"
+                    Layout.fillWidth: true
+                    horizontalAlignment: Text.AlignHCenter
+                    wrapMode: Text.Wrap
+                    text: "No WHAT Windows readings match these filters."
+                    color: Theme.muted
+                    font.pixelSize: Theme.fontCaption
+                }
+                BrowserButton {
+                    objectName: "searchHomeAssistantInstead"
+                    Layout.alignment: Qt.AlignHCenter
+                    visible: search.text.trim().length > 0
+                    text: "Search Home Assistant"
+                    onClicked: origin.currentIndex = 1
+                }
             }
         }
 
@@ -1341,6 +1368,7 @@ ColumnLayout {
     }
 
     RowLayout {
+        visible: !sensorsPage.browsingHomeAssistant
         Layout.fillWidth: true
 
         Text {
@@ -1352,11 +1380,23 @@ ColumnLayout {
 
         Text {
             textFormat: Text.PlainText
-            text: "Click a row to reveal its controls"
+            text: sensorsPage.width >= 700 ? "Click a row to reveal its controls" : ""
             color: Theme.muted
             font.pixelSize: Theme.fontSmall
             Layout.fillWidth: true
             horizontalAlignment: Text.AlignRight
+        }
+        BrowserButton {
+            objectName: "addCustomSensor"
+            text: "Add Custom Sensor"
+            help: "Choose what to monitor, test its reading and save it."
+            onClicked: sensorsPage.customSensorRequested()
+        }
+        BrowserButton {
+            text: "Manage Custom Sensors"
+            subtle: true
+            help: "Edit or remove custom definitions, including disabled sensors."
+            onClicked: sensorsPage.customLibraryRequested()
         }
     }
 
@@ -1364,11 +1404,23 @@ ColumnLayout {
         textFormat: Text.PlainText
         objectName: "beacnCommandResult"
         text: controller.beacn.last_command || ""
-        visible: controller.beacn.enabled === true && text.length > 0
+        visible: !sensorsPage.browsingHomeAssistant && controller.beacn.enabled === true && text.length > 0
         color: Theme.muted
         Layout.fillWidth: true
         wrapMode: Text.Wrap
         font.pixelSize: Theme.fontSmall
+    }
+
+    Loader {
+        objectName: "haSensorBrowserLoader"
+        Layout.fillWidth: true
+        Layout.fillHeight: true
+        active: sensorsPage.active && sensorsPage.visible && sensorsPage.browsingHomeAssistant
+        visible: active
+        sourceComponent: HaEntityBrowser {
+            desktop: sensorsPage.controller.desktop
+            searchText: search.text
+        }
     }
 
     component Caption: Text {

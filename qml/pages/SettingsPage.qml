@@ -287,7 +287,7 @@ DragScrollView {
 
             query: settingsSearch.text
             title: "Home Assistant Installations"
-            keywords: "api mqtt broker host port username password tls ssl certificate remote cloud nabu casa fallback heartbeat sensor updates publish interval fast rate local sharing start stop restart"
+            keywords: "default home desktop widgets api mqtt broker host port username password tls ssl certificate remote cloud nabu casa fallback heartbeat sensor updates publish interval fast rate local sharing start stop restart"
             detail: "Named API and MQTT connections, pairing and sensor delivery"
             expanded: true
 

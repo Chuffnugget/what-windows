@@ -11,7 +11,7 @@ ApplicationWindow {
     minimumWidth: 780
     minimumHeight: 520
     title: qsTr("WHAT Desktop")
-    flags: Qt.FramelessWindowHint | Qt.Window
+    flags: Qt.FramelessWindowHint | Qt.Tool
     color: "transparent"
     background: null
     font.family: Theme.fontFamily
@@ -19,6 +19,7 @@ ApplicationWindow {
     onActiveChanged: if (!active) board.stopInteraction()
 
     signal closeRequested()
+    ProfileImportReview {}
     function flushForClose() {
         return board.flushAutoSave() && backendManager.flushPendingWrites();
     }
