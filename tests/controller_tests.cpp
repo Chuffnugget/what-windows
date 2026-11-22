@@ -4507,6 +4507,13 @@ private slots:
             bridge.reportTraffic();
             QVERIFY(logs.last().contains("write_completions="));
             QVERIFY(bridge.traffic.submitted > 0);
+            QTRY_COMPARE(bridge.outgoing.load(), 0);
+            bridge.outgoing = 8;
+            QVERIFY(bridge.publishSession("test-session", "{}") < 0);
+            QCOMPARE(bridge.sent, 0);
+            bridge.outgoing = 0;
+            QVERIFY(bridge.publishSession("test-session", "{}") > 0);
+            QCOMPARE(bridge.sent, 1);
         }
         bridge.stop();
         for (const auto &line : logs) {

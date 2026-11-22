@@ -41,6 +41,7 @@ signals:
     void installationsChanged();
     void defaultInstallationIdChanged();
     void stateChanged(QString installation, QString bindingKey);
+    void watchCapacityAvailable(QString installation);
     void result(QString requestId, bool ok, QVariantMap payload);
     void request(QString installation, QString route, QJsonObject message);
 private:

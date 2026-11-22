@@ -51,11 +51,73 @@ Disabling the module closes the canvas and retains its saved profiles.
 | Ctrl+I | Toggle the widget inspector |
 | Escape | Cancel link selection |
 
+## Editing widget YAML
+
+Select a widget in **Edit** mode and open **Selected widget → YAML**. Choose
+**Apply YAML** to update the canvas or **Visual editor** to apply and return
+to the form. Invalid edits stay in the editor with an error. **Discard edits**
+reloads the current widget. Unapplied drafts last for the current session.
+
+Each grid lives in `profiles/<profile name>.yaml`. Its `widgets` list contains
+the same mappings shown in the inspector. For example, this entry puts a
+performance widget 120 board pixels from the origin on the X axis.
+
+```yaml
+layout_version: 1
+profile: {name: Work, version: 1}
+settings: {}
+widgets:
+  - id: desk-performance
+    name: Desk performance
+    type: desktop
+    subtype: Performance
+    location: {x: 120, y: 40}
+    size: {width: 320, height: 240}
+    state: {collapsed: false, expanded_height: 240}
+    settings:
+      icon: mdi:chart-line
+      iconColor: ""
+      measuring: true
+```
+
+The inspector edits one mapping, starting at `id`. Keep the ID when renaming
+or moving a widget so shortcuts still find it. The type groups widgets into
+`desktop`, `navigation` and `home_assistant`. The subtype selects the specific
+widget, such as `HaLight` or `HaClimate`. Its options and installation-specific
+entity bindings live under `settings`. Navigation shortcuts size themselves
+from their labels. Each subtype lists its editable defaults. An empty icon uses
+the widget’s icon, and an empty icon colour follows the app accent. For gauges,
+leave either limit at `null` to use the entity’s range. Pausing the Performance
+widget sets `measuring: false` and persists across restarts.
+
+`state.collapsed` controls whether a card opens folded. Its `expanded_height`
+is the height it returns to when expanded. Resizing a card updates both heights.
+For a bound Home Assistant widget, **Show live entity data** shows the current
+state, attributes and controls shared with this PC by the selected installation.
+These values are read-only and stay out of profile exports.
+
+Use the inspector while WHAT is running, or close WHAT
+before editing profile files directly. Saving regenerates the YAML formatting
+and removes comments.
+
+Existing layouts convert on their next save. WHAT also reads older shared
+profile exports. New `.whatdesktop` exports contain YAML and require a WHAT
+version with support for the widget `state` field.
+
 ## Home Assistant widgets
 
 You can also open **Sensors > Home Assistant**, choose a home and select an
 entity to try its controls. **Add to WHAT Desktop** adds that entity to the
-current Desktop profile with its installation already selected.
+current Desktop profile with its installation already selected. New cards take
+their starting height from the entity. The title follows Home Assistant renames
+until you enter a custom title. Set `settings.followEntityName` to `true` in
+the widget YAML to follow the entity name again.
+
+Each home can supply live updates for up to 128 distinct entities at once.
+At that limit, the Sensor Browser labels additional readings **Snapshot** and
+resumes live updates when a slot opens. If a widget displays one entity and
+operates another, **Controls** identifies the action entity and its home.
+Each Desktop profile holds up to 512 widgets.
 
 1. Pair the PC with each Home Assistant installation you want to use. **Control shared entities** is the default. It lets the PC use supported controls for that home’s current and future entities, including locks and scripts. Choose **View only** for a monitoring screen or choose individual controls for a restricted PC.
 2. In WHAT Desktop, choose **Edit > + > Home Assistant entity**. Select a home, then search by name, entity ID, device or area. Choose an entity once and select **Done**. Its tile follows that entity’s live state, capabilities and permissions.
@@ -119,7 +181,8 @@ provides windowed, minimise and close actions.
 
 The module settings display the absolute profile folder. It is `desktop/` inside
 the current WHAT data folder, containing `global.yaml`, `profiles/` and
-`widgets.ini`. WHAT's full configuration export includes **all Desktop profiles**,
+legacy `widgets.ini` if present. WHAT reads older collapse settings from that file
+and stores them in the grid YAML on save. WHAT's full configuration export includes **all Desktop profiles**,
 current/default selection and collapsed/expanded widget state in its single YAML
 file. Import validates and stages the layouts before replacing the existing data;
 a local `desktop.before-import-*` folder retains the previous profiles.

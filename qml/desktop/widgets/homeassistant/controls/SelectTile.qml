@@ -8,10 +8,15 @@ ColumnLayout {
     id: root
     property var tile: null
     readonly property var spec: tile ? tile.primaryField : ({})
-    ReadingLabel { Layout.fillWidth: true; text: root.tile?.hasReading ? root.tile.valueText : "—" }
+    ReadingLabel {
+        Layout.fillWidth: true
+        visible: !root.tile?.editsDisplayedState || !root.spec.options?.includes(root.tile.actionRow.state)
+        text: root.tile?.hasReading ? root.tile.valueText : "—"
+    }
     ChoiceBox {
         Layout.fillWidth: true
         objectName: "desktopEntityChoice"
+        visible: !!root.spec.name
         readonly property string optionList: JSON.stringify(Array.from(root.spec.options || []))
         model: JSON.parse(optionList)
         currentIndex: root.tile ? model.indexOf(Bindings.controlValue(root.tile.actionRow, root.spec.name)) : -1

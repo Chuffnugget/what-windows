@@ -141,7 +141,7 @@ void MqttBridge::configure(QJsonObject options, QString id, QString token) {
 void MqttBridge::stop() {
     if (client) {
         reportTraffic();
-        debug("stopping broker client; pending writes discarded; direct transport remains available");
+        debug("stopping broker client; pending writes discarded");
     }
     ++generation;
     retry.stop();
@@ -358,7 +358,7 @@ void MqttBridge::subscribeFailed(void *context, MQTTAsync_failureData *data) {
 void MqttBridge::lost() {
     stop();
     retry.start();
-    emit status("MQTT disconnected; direct transport remains available");
+    emit status("MQTT disconnected; retrying the broker connection");
     emit progress("retrying", retry.interval());
 }
 
@@ -387,6 +387,14 @@ qint64 MqttBridge::publish(QString topic, QByteArray payload) {
         traffic.bytes += payload.size();
     }
     return result == MQTTASYNC_SUCCESS ? payload.size() : -1;
+}
+
+qint64 MqttBridge::publishSession(const QString &sid, const QString &text) {
+    const auto next = sent + 1;
+    const auto result = publish(base + "/out/" + sid, envelope(text, sid, next, "pc"));
+    if (result >= 0)
+        sent = next;
+    return result;
 }
 
 QByteArray MqttBridge::envelope(QString text, QString sid, qint64 seq, QString direction) const {
@@ -480,7 +488,7 @@ void MqttBridge::receive(QString topic, QByteArray payload, bool retained) {
         created->encrypted = config["tls"].toBool(true);
         created->pendingWrites = [this] { return outgoing.load(); };
         created->send = [this, sid](QString text) {
-            return publish(base + "/out/" + sid, envelope(text, sid, ++sent, "pc"));
+            return publishSession(sid, text);
         };
         connect(created, &WirePeer::disconnected, this, [this, sid] {
             debug("Home Assistant MQTT session closed; awaiting handover or reconnect");
@@ -492,7 +500,7 @@ void MqttBridge::receive(QString topic, QByteArray payload, bool retained) {
                 start();
                 return;
             } // Discard unsent data from the old sharing policy.
-            publish(base + "/out/" + sid, envelope("{\"type\":\"transport_close\"}", sid, ++sent, "pc"));
+            publishSession(sid, "{\"type\":\"transport_close\"}");
             emit status("MQTT broker connected; waiting for authenticated Home Assistant handover");
             emit progress("waiting");
         });

@@ -30,8 +30,7 @@ ColumnLayout {
         if (!board || !widgetId || board.exiting || board.selectedWidgetId !== widgetId) return;
         if (row && (!installation?.id || !row.entity_id || (lightsOnly && row.domain !== "light"))) return;
         const defaultTitle = board.definition(widget.kind).title;
-        const rename = widget.title === (display.entityName || "").slice(0, 100)
-            || widget.title.replace(/ \d+$/, "") === defaultTitle;
+        const rename = board.followsEntityName(widget.kind, widget.title, settings);
         const change = { display: row ? (lightsOnly ? Bindings.saved(installation, row)
                                                   : Bindings.automaticDisplay(installation, row)) : {} };
         if (Object.keys(oldAction).length) change.action = {};
@@ -39,8 +38,12 @@ ColumnLayout {
             const glyph = board.desktopIconForEntity(row);
             if (glyph) change.icon = glyph;
         }
+        const initial = board.definition(widget.kind);
+        if (row && widget.kind === "HaEntity" && !display.entityId && !oldAction.entityId
+                && widget.width === initial.initialWidth && widget.height === initial.initialHeight)
+            board.sizeSelected(widget.width, board.initialEntityHeight(row));
         board.patchWidgetSettings(widgetId, change);
-        if (rename) board.updateWidgetTitle(widgetId, row ? row.name || row.entity_id : defaultTitle);
+        if (rename) board.updateWidgetTitle(widgetId, row ? row.name || row.entity_id : defaultTitle, true);
         picking = false;
         editingLegacy = false;
     }

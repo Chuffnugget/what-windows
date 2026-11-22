@@ -12,6 +12,7 @@ ColumnLayout {
     property var detailData: ({})
     property string pending: ""
     property string message: ""
+    property bool showStatus: true
     readonly property string identity: tile ? Bindings.key(tile.sourceBinding) : ""
     readonly property bool ready: !!tile && tile.activeOnBoard && !!tile.sourceBinding.entityId
         && (tile.hasReading || (kind === "image" && tile.displayRow.available === true && !tile.statusText))
@@ -46,7 +47,7 @@ ColumnLayout {
     }
     PanelLabel {
         Layout.fillWidth: true
-        visible: !!text
+        visible: view.showStatus && !!text
         text: view.message || (view.pending && !Object.keys(view.detailData).length ? qsTr("Loading…") : "")
         color: Theme.muted
     }

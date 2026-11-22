@@ -1,0 +1,287 @@
+#include "DesktopLayoutYaml.h"
+#include "DesktopArchive.h"
+#include "app/SettingsStore.h"
+#include <QFile>
+#include <QHash>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QSet>
+#include <QUuid>
+#include <yaml-cpp/yaml.h>
+#include <cmath>
+
+namespace {
+QString widgetType(const QString &kind) {
+    if (kind.startsWith("Ha")) return "home_assistant";
+    if (kind == "HomeMarker" || kind == "JumpLink") return "navigation";
+    return "desktop";
+}
+
+void emitValue(YAML::Emitter &out, const QJsonValue &value) {
+    if (value.isObject()) {
+        const auto object = value.toObject();
+        out << YAML::BeginMap;
+        QStringList keys = object.keys();
+        if (object.contains("subtype") && object.contains("location")) {
+            const QStringList header{"id", "name", "type", "subtype", "location", "size", "state", "settings"};
+            QStringList ordered;
+            for (const auto &key : header)
+                if (keys.removeOne(key)) ordered.append(key);
+            keys = ordered + keys;
+        }
+        for (const auto &key : keys) {
+            out << YAML::Key << key.toStdString() << YAML::Value;
+            emitValue(out, object[key]);
+        }
+        out << YAML::EndMap;
+    } else if (value.isArray()) {
+        out << YAML::BeginSeq;
+        for (const auto &entry : value.toArray()) emitValue(out, entry);
+        out << YAML::EndSeq;
+    } else if (value.isString()) {
+        out << YAML::DoubleQuoted << value.toString().toStdString();
+    } else if (value.isDouble()) {
+        const auto number = value.toVariant();
+        if (number.typeId() == QMetaType::LongLong) out << number.toLongLong();
+        else out << value.toDouble();
+    } else if (value.isBool()) {
+        out << value.toBool();
+    } else {
+        out << YAML::Null;
+    }
+}
+
+bool validDimension(const QJsonValue &value, bool positive) {
+    return value.isDouble() && std::isfinite(value.toDouble()) &&
+        std::abs(value.toDouble()) <= 10000000 && (!positive || value.toDouble() > 0);
+}
+
+// Null binding fields are placeholders for a choice the user hasn't made yet.
+// The runtime receives the original sparse binding, including any export/review metadata.
+QJsonObject bindingFields(std::initializer_list<const char *> keys) {
+    QJsonObject fields;
+    for (const auto *key : keys) fields[key] = QJsonValue::Null;
+    return fields;
+}
+
+QJsonObject settingDefaults(const QString &kind) {
+    static const auto byKind = [] {
+        QHash<QString, QJsonObject> result;
+        for (const auto &item : DesktopArchive::widgetCatalogue()) {
+            const auto entry = item.toMap();
+            if (entry.contains("page")) continue;
+            const auto kind = entry.value("kind").toString();
+            QJsonObject options{{"icon", ""}, {"iconColor", ""}};
+            if (entry.value("navigation").toBool()) {
+                options["iconOnly"] = false;
+                options["panAnimated"] = true;
+                options["panDurationMs"] = 550;
+                if (kind == "JumpLink") options["targetIdKey"] = "";
+                else options["label"] = QJsonValue::Null; // Localized Home label.
+            }
+            if (kind == "Performance") options["measuring"] = true;
+            if (kind == "HaGauge") {
+                options["gaugeMin"] = QJsonValue::Null;
+                options["gaugeMax"] = QJsonValue::Null;
+            }
+            if (entry.contains("filter")) {
+                options["followEntityName"] = QJsonValue::Null;
+                auto display = bindingFields({"installationId", "installationName", "entityId", "entityName", "registryId"});
+                if (kind == "HaEntity") display["icon"] = QJsonValue::Null;
+                if (kind != "HaEntity" && kind != "HaLight" && kind != "HaGraph" && kind != "HaCamera"
+                        && kind != "HaCalendar" && kind != "HaWeather") display["attribute"] = QJsonValue::Null;
+                options["display"] = display;
+                if (entry.value("control").toBool() && kind != "HaEntity" && kind != "HaLight")
+                    options["action"] = bindingFields({"installationId", "installationName", "entityId", "entityName",
+                                                       "registryId", "service", "variant", "field", "data"});
+            } else if (kind == "HaPage") {
+                options["action"] = bindingFields({"installationId", "installationName", "service"});
+            }
+            result.insert(kind, options);
+        }
+        return result;
+    }();
+    return byKind.value(kind);
+}
+
+QJsonObject projectSettings(QJsonObject values, const QJsonObject &defaults, bool expand) {
+    for (auto it = defaults.begin(); it != defaults.end(); ++it) {
+        const auto value = values.value(it.key());
+        if (expand && value.isUndefined()) values[it.key()] = it.value();
+        else if (it.value().isObject() && value.isObject()) {
+            const auto binding = projectSettings(value.toObject(), it.value().toObject(), expand);
+            if (!expand && binding.isEmpty()) values.remove(it.key());
+            else values[it.key()] = binding;
+        } else if (!expand && value == it.value()) values.remove(it.key());
+    }
+    return values;
+}
+}
+
+QJsonObject DesktopLayoutYaml::widgetDocument(const QJsonObject &widget) {
+    const auto kind = widget["kind"].toString("Performance");
+    QJsonObject doc{{"id", widget["idKey"].toVariant().toString()}, {"name", widget["title"]},
+            {"type", widgetType(kind)}, {"subtype", kind},
+            {"location", QJsonObject{{"x", widget["posX"]}, {"y", widget["posY"]}}},
+            {"size", QJsonObject{{"width", widget["w"]}, {"height", widget["h"]}}},
+            {"settings", projectSettings(widget["settings"].toObject(), settingDefaults(kind), true)}};
+    const auto state = widget["state"].toObject();
+    const auto defaultHeight = widgetType(kind) == "navigation" ? 44.0 : widget["h"].toDouble(260);
+    doc["state"] = QJsonObject{{"collapsed", state["collapsed"].toBool()},
+                               {"expanded_height", state["expandedHeight"].toDouble(qBound(0.0, defaultHeight, 1600.0))}};
+    return doc;
+}
+
+QJsonObject DesktopLayoutYaml::decodeWidget(const QJsonObject &doc, QString &error, bool allowOmittedGeometry) {
+    const auto fail = [&](const QString &message) { error = message; return QJsonObject{}; };
+    const QStringList fields{"id", "name", "type", "subtype", "location", "size", "settings"};
+    for (const auto &key : doc.keys())
+        if (key != "state" && !fields.contains(key)) return fail(QString("Unknown widget field '%1'.").arg(key));
+    for (const auto &key : fields)
+        if (!doc.contains(key) && !(allowOmittedGeometry && key == "name"))
+            return fail(QString("Missing widget field '%1'.").arg(key));
+    static const QRegularExpression kindPattern(QStringLiteral("\\A[A-Za-z][A-Za-z0-9_.-]{0,79}\\z"));
+    const auto kind = doc["subtype"].toString();
+    if (!kindPattern.match(kind).hasMatch()) return fail("Enter a valid widget subtype.");
+    if (doc["type"] != widgetType(kind))
+        return fail(QString("The type for %1 is %2.").arg(kind, widgetType(kind)));
+    if (!DesktopArchive::validWidgetId(doc["id"].toString()))
+        return fail("The widget needs a valid id.");
+    if (doc.contains("name") && !doc["name"].isString()) return fail("The widget name must be text.");
+    const auto location = doc["location"].toObject(), size = doc["size"].toObject();
+    const auto validPair = [&](const QString &key, const QString &first, const QString &second, bool positive) {
+        if (!doc[key].isObject()) return false;
+        const auto pair = doc[key].toObject();
+        for (auto it = pair.begin(); it != pair.end(); ++it) {
+            if ((it.key() != first && it.key() != second) || !validDimension(it.value(), positive)) return false;
+        }
+        return allowOmittedGeometry || pair.size() == 2;
+    };
+    if (!validPair("location", "x", "y", false))
+        return fail("Location needs numeric x and y coordinates between -10000000 and 10000000.");
+    if (!validPair("size", "width", "height", true))
+        return fail("Size needs positive numeric width and height.");
+    if (!doc["settings"].isObject()) return fail("Widget settings must be a mapping.");
+    const auto defaults = settingDefaults(kind);
+    const auto settings = projectSettings(doc["settings"].toObject(), defaults, false);
+    if (!allowOmittedGeometry) {
+        for (auto it = defaults.begin(); it != defaults.end(); ++it) {
+            const auto value = settings.value(it.key());
+            if (value.isUndefined()) continue;
+            if (it.key() == "followEntityName" && !value.isBool())
+                return fail("Use true, false or null for settings.followEntityName.");
+            if ((it.value().isBool() && !value.isBool()) || (it.value().isString() && !value.isString()))
+                return fail(QString("Enter %1 for settings.%2.").arg(it.value().isBool() ? "true or false" : "text", it.key()));
+            if ((it.key() == "gaugeMin" || it.key() == "gaugeMax") && !value.isDouble())
+                return fail(QString("Enter a number or null for settings.%1.").arg(it.key()));
+            if (it.key() == "panDurationMs" && (!value.isDouble() || value != QJsonValue(value.toInt())
+                    || value.toInt() < 100 || value.toInt() > 3000))
+                return fail("Enter a panDurationMs between 100 and 3000 milliseconds.");
+        }
+    }
+    if (!DesktopArchive::validWidgetBindings(kind, settings))
+        return fail("Check the Home Assistant display and action bindings in settings.");
+    QJsonObject widget{{"kind", kind}, {"title", doc["name"]}, {"idKey", doc["id"]},
+            {"posX", location["x"]}, {"posY", location["y"]}, {"w", size["width"]},
+            {"h", size["height"]}, {"settings", settings}};
+    if (doc.contains("state")) {
+        const auto state = doc["state"].toObject();
+        const auto height = state["expanded_height"];
+        if (state.size() != 2 || !state["collapsed"].isBool() || !height.isDouble()
+                || height.toDouble() < 0 || height.toDouble() > 1600)
+            return fail("State needs a boolean collapsed and an expanded_height between 0 and 1600.");
+        widget["state"] = QJsonObject{{"collapsed", state["collapsed"]}, {"expandedHeight", height}};
+    }
+    return widget;
+}
+
+QJsonObject DesktopLayoutYaml::profileDocument(QJsonObject profile) {
+    QJsonArray widgets;
+    const auto states = profile.take("widgetState").toObject();
+    for (const auto &entry : profile["widgets"].toArray()) {
+        auto widget = entry.toObject();
+        // Older grids could omit the ID and let the board assign one on load.
+        if (widget["idKey"].toVariant().toString().isEmpty())
+            widget["idKey"] = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const auto id = widget["idKey"].toVariant().toString();
+        if (!widget.contains("state") && states.contains(id)) widget["state"] = states[id];
+        widgets.append(widgetDocument(widget));
+    }
+    profile["layout_version"] = 1;
+    profile["widgets"] = widgets;
+    return profile;
+}
+
+QJsonObject DesktopLayoutYaml::decodeProfile(QJsonObject document, QString &error) {
+    if (!document.contains("layout_version")) {
+        // Legacy profile files and version-one backups used the board's model roles.
+        for (const auto &entry : document["widgets"].toArray()) {
+            if (entry.toObject().contains("subtype") || entry.toObject().contains("location")) {
+                error = "Missing layout_version for this widget layout.";
+                return {};
+            }
+        }
+        return document;
+    }
+    if (document.take("layout_version") != QJsonValue(1) || !document["widgets"].isArray()) {
+        error = "Unsupported Desktop layout version or invalid widgets list.";
+        return {};
+    }
+    QJsonArray widgets;
+    QSet<QString> ids;
+    auto states = document["widgetState"].toObject();
+    for (const auto &entry : document["widgets"].toArray()) {
+        auto widget = decodeWidget(entry.toObject(), error, true);
+        const auto id = widget["idKey"].toString();
+        if (error.isEmpty() && ids.contains(id)) error = "Duplicate widget id.";
+        if (!error.isEmpty()) {
+            error = QString("Widget %1: %2").arg(widgets.size() + 1).arg(error);
+            return {};
+        }
+        ids.insert(id);
+        if (widget.contains("state")) states[id] = widget.take("state");
+        widgets.append(widget);
+    }
+    document["widgets"] = widgets;
+    if (!states.isEmpty()) document["widgetState"] = states;
+    return document;
+}
+
+QByteArray DesktopLayoutYaml::encode(const QJsonObject &doc) {
+    YAML::Emitter out;
+    emitValue(out, doc);
+    return QByteArray(out.c_str(), out.size()) + '\n';
+}
+
+QJsonObject DesktopLayoutYaml::parse(const QByteArray &bytes, QString &error) {
+    if (bytes.size() > DesktopArchive::maximumBytes) {
+        error = "Desktop YAML exceeds the 16 MiB limit.";
+        return {};
+    }
+    return QJsonObject::fromVariantMap(SettingsStore::parseYamlMapping(bytes, error));
+}
+
+QJsonObject DesktopLayoutYaml::read(const QString &path, QString &error) {
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) { error = file.errorString(); return {}; }
+    const auto bytes = file.read(DesktopArchive::maximumBytes + 1);
+    // Existing files were written by Qt's JSON encoder. Keep its exact string
+    // and number handling for legacy documents, including escaped Unicode.
+    if (bytes.size() <= DesktopArchive::maximumBytes && bytes.trimmed().startsWith('{')) {
+        const auto json = QJsonDocument::fromJson(bytes);
+        if (json.isObject() && !json.object().contains("layout_version")
+            && (json.object().contains("widgets") || json.object()["version"] == QJsonValue(1)))
+            return json.object();
+    }
+    return parse(bytes, error);
+}
+
+QString DesktopLayoutYaml::write(const QString &path, const QJsonObject &document) {
+    const auto bytes = encode(document);
+    if (bytes.size() > DesktopArchive::maximumBytes) return "Desktop YAML exceeds the 16 MiB limit.";
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) return file.errorString();
+    return {};
+}

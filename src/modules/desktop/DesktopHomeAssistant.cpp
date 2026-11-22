@@ -6,6 +6,7 @@
 #include <QUuid>
 
 namespace {
+constexpr int maximumWatches = 128;
 QString newId() { return QUuid::createUuid().toString(QUuid::Id128); }
 
 struct Page { const char *key; const char *name; const char *path; };
@@ -174,7 +175,7 @@ QVariantMap DesktopHomeAssistant::watch(const QString &installation, const QVari
     const auto key = bindingKey(binding);
     auto house = houses_.find(installation);
     if (house == houses_.end() || key.isEmpty()) return {};
-    if (!house->readings.contains(key) && house->readings.size() >= 128)
+    if (!house->readings.contains(key) && house->readings.size() >= maximumWatches)
         return {{"atCapacity", true}};
     auto &reading = house->readings[key];
     if (!reading.references++) {
@@ -192,8 +193,10 @@ void DesktopHomeAssistant::unwatch(const QString &handle) {
     if (house == houses_.end()) return;
     auto it = house->readings.find(where.second);
     if (it != house->readings.end() && --it->references == 0) {
+        const bool wasFull = house->readings.size() == maximumWatches;
         house->readings.erase(it);
         scheduleSubscription(where.first);
+        if (wasFull) emit watchCapacityAvailable(where.first);
     }
 }
 

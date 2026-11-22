@@ -92,6 +92,7 @@ ApplicationWindow {
             anchors.bottom: parent.bottom
             WidgetBoard {
                 id: board
+                onWidgetLimitReached: (message) => root.saveError = message
                 anchors.fill: parent
                 deferInitialLoad: true
                 inspectorGlowActive: inspector.glowActive

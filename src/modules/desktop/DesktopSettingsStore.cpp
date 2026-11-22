@@ -1,5 +1,6 @@
 #include "DesktopSettingsStore.h"
 #include "DesktopArchive.h"
+#include "DesktopLayoutYaml.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -8,6 +9,7 @@
 #include <QJsonParseError>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QSettings>
 #include <QStandardPaths>
 
 namespace {
@@ -52,6 +54,13 @@ bool validProfile(const QVariantMap &document)
     return json.value(QStringLiteral("settings")).isObject()
         && json.value(QStringLiteral("widgets")).isArray()
         && DesktopArchive::supportedProfileVersion(json);
+}
+
+QString writeLayout(const QString &path, const QVariantMap &document)
+{
+    if (!QDir().mkpath(QFileInfo(path).absolutePath()))
+        return QStringLiteral("Cannot create directory for %1").arg(path);
+    return DesktopLayoutYaml::write(path, DesktopLayoutYaml::profileDocument(QJsonObject::fromVariantMap(document)));
 }
 }
 
@@ -182,16 +191,20 @@ QVariantMap DesktopSettingsStore::loadProfile(const QString &name)
 {
     const auto safe = canonicalProfileName(name);
     if (documents_.contains(safe)) return documents_.value(safe);
-    QVariantMap document;
     QString error;
-    if (!readDocument(profileFilePathForName(safe), document, error)) {
-        reportError(error);
+    const auto path = profileFilePathForName(safe);
+    auto document = DesktopLayoutYaml::decodeProfile(DesktopLayoutYaml::read(path, error), error).toVariantMap();
+    if (!error.isEmpty()) {
+        reportError(QStringLiteral("Cannot read %1: %2").arg(path, error));
         return {};
     }
     if (!validProfile(document)) {
         reportError(QStringLiteral("Unsupported or invalid profile %1. The file has been preserved.").arg(safe));
         return {};
     }
+    QSettings legacy(QDir(profilesDirPath()).absoluteFilePath("../widgets.ini"), QSettings::IniFormat);
+    const auto states = DesktopArchive::widgetStates(QJsonObject::fromVariantMap(document), safe, legacy, false);
+    if (!states.isEmpty()) document["widgetState"] = states.toVariantMap();
     auto settings = profileDefaults();
     auto saved = document.value(QStringLiteral("settings")).toMap();
     // Carry the old factory grid palette forward to WHAT; preserve custom colours.
@@ -226,7 +239,7 @@ bool DesktopSettingsStore::ensureProfile(const QString &name)
         {QStringLiteral("settings"), profileDefaults()},
         {QStringLiteral("widgets"), QVariantList{}}
     };
-    const auto error = writeDocument(profileFilePathForName(safe), document);
+    const auto error = writeLayout(profileFilePathForName(safe), document);
     if (!error.isEmpty()) { reportError(error); return false; }
     documents_.insert(safe, document);
     return true;
@@ -239,6 +252,13 @@ bool DesktopSettingsStore::storeDocument(const QString &name, const QVariantMap 
         return false;
     }
     if (QFile::exists(profileFilePathForName(name)) && loadProfile(name).isEmpty()) return false;
+    const auto widgetCount = document.value(QStringLiteral("widgets")).toList().size();
+    // Existing oversized profiles must remain editable while the user reduces their size.
+    if (widgetCount > DesktopArchive::maximumWidgets
+        && widgetCount > documents_.value(name).value(QStringLiteral("widgets")).toList().size()) {
+        reportError(tr("A Desktop profile can contain up to %1 widgets.").arg(DesktopArchive::maximumWidgets));
+        return false;
+    }
     auto next = document;
     auto metadata = next.value(QStringLiteral("profile")).toMap();
     metadata.insert(QStringLiteral("name"), name);
@@ -268,7 +288,7 @@ void DesktopSettingsStore::dispatchPendingWrites()
         const auto document = documents_.value(name);
         const auto errors = writeErrors_;
         QMetaObject::invokeMethod(writer_, [this, path, document, errors] {
-            const auto error = writeDocument(path, document);
+            const auto error = writeLayout(path, document);
             if (error.isEmpty()) errors->remove(path);
             else {
                 errors->insert(path, error);

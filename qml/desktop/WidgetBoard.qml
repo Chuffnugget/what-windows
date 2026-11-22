@@ -10,6 +10,7 @@ import "widgets/homeassistant/Bindings.js" as EntityBindings
 Item {
     id: board
     objectName: "widgetBoard"
+    signal widgetLimitReached(string message)
     anchors.fill: parent
     focus: true
     clip: true
@@ -91,6 +92,8 @@ Item {
     readonly property bool widgetPickerOpen: ctx.visible
     property string inspectorPage: "widget"
     property string selectedWidgetId: ""
+    // Keep unapplied edits across inspector and profile changes for this session.
+    readonly property var widgetYamlDrafts: new Map()
     property int layoutRevision: 0
     property var tidyUndo: []
     property var alignment: ({
@@ -222,6 +225,10 @@ Item {
         return definition(kind).icon || "mdi:help-circle-outline";
     }
 
+    function minimumCardHeight(kind) {
+        return definition(kind).minimumHeight || 180;
+    }
+
     function isNavigationKind(kind) {
         return definition(kind).navigation === true;
     }
@@ -295,17 +302,105 @@ Item {
             inspectorPage = "widget";
     }
 
-    function updateWidgetTitle(id, title) {
+    function followsEntityName(kind, title, settings) {
+        if (typeof settings?.followEntityName === "boolean") return settings.followEntityName;
+        const source = settings?.display?.entityId ? settings.display : settings?.action;
+        const base = _defaultTitleForKind(kind);
+        return title === base || (title.startsWith(base + " ") && /^#?\d+$/.test(title.slice(base.length + 1)))
+            || (!!source?.entityName && title === source.entityName.slice(0, 100));
+    }
+
+    function updateWidgetTitle(id, title, followEntity) {
         if (exiting)
             return;
         const idx = indexForWidgetId(id);
         const value = String(title).trim().slice(0, 100);
-        if (idx < 0 || !value.length || cardsModel.get(idx).cardTitle === value)
+        if (idx < 0 || !value.length)
             return;
+        const widget = cardsModel.get(idx);
+        if (definition(widget.kind).filter && widget.settings?.followEntityName !== (followEntity === true))
+            patchWidgetSettings(id, {followEntityName: followEntity === true});
+        if (widget.cardTitle === value) return;
         cardsModel.setProperty(idx, "cardTitle", value);
         refreshJumpWidths();
         layoutRevision++;
         scheduleAutoSave("renameWidget");
+    }
+
+    function selectedWidgetYaml() {
+        const widget = selectedWidget;
+        if (!widget) return "";
+        return backendManager.widgetYaml({
+            idKey: widget.idKey, kind: widget.kind, title: widget.title,
+            posX: widget.x, posY: widget.y, w: widget.width, h: widget.height, settings: widget.settings,
+            state: cardState(indexForWidgetId(widget.idKey))
+        });
+    }
+
+    function cardState(index) {
+        const card = cardRepeater.itemAt(index);
+        const m = cardsModel.get(index);
+        return card?.stateReady ? {collapsed: card.collapsed, expandedHeight: card.expandedHeight}
+                                : {collapsed: m.startCollapsed, expandedHeight: m.startHeight};
+    }
+
+    function applyWidgetYaml(profile, id, original, text) {
+        const index = indexForWidgetId(id);
+        if (exiting || _applyingProfile || index < 0 || selectedWidgetId !== id ||
+            profile !== _activeProfileName || profile !== currentProfileName() || cardsModel.get(index).removing)
+            return qsTr("Select the original widget and profile to apply these edits.");
+        if (selectedWidgetYaml() !== original)
+            return qsTr("The widget changed while you were editing. Reload its YAML before applying changes.");
+        const result = backendManager.parseWidgetYaml(text);
+        if (result.error) return result.error;
+        const w = result.widget;
+        if (w.idKey !== id) return qsTr("Keep the widget ID so links to it continue to work.");
+        if (!w.title.trim() || w.title.length > 100) return qsTr("Enter a name between 1 and 100 characters.");
+        const current = selectedWidget;
+        if (w.kind !== current.kind && (!definition(w.kind).view || configurationPage(w.kind)))
+            return qsTr("Choose a subtype from the widget catalogue.");
+        if (w.kind === "HomeMarker" && current.kind !== "HomeMarker" && homeMarkerIdKey())
+            return qsTr("This grid already has a Home marker.");
+        if (isNavigationKind(w.kind)) {
+            if (w.h !== 44) return qsTr("Navigation shortcuts are 44 pixels high.");
+            if (current.kind === w.kind && w.w !== current.width)
+                return qsTr("Shortcut width follows its label and icon.");
+        } else if (((w.w !== current.width || isNavigationKind(current.kind)) && (w.w < 240 || w.w > 1200)) ||
+                   ((w.h !== current.height || w.kind !== current.kind) && (w.h < minimumCardHeight(w.kind) || w.h > 1600))) {
+            return qsTr("Use a width of 240–1200 and a height of %1–1600 board pixels.").arg(minimumCardHeight(w.kind));
+        }
+        for (const role of ["action", "display"]) {
+            if (current.settings?.[role]?.reviewRequired && w.settings[role] && Object.keys(w.settings[role]).length)
+                w.settings[role].reviewRequired = true;
+        }
+        const previousState = cardState(index);
+        const nextState = w.state || previousState;
+        const shortcut = isNavigationKind(w.kind);
+        if (shortcut && (w.state?.collapsed || (current.kind === w.kind && w.state && w.state.expandedHeight !== 44)))
+            return qsTr("Navigation shortcuts stay expanded at 44 pixels high.");
+        let openHeight = nextState.expandedHeight;
+        if (shortcut) openHeight = 44;
+        else if (w.h !== current.height && openHeight === previousState.expandedHeight) openHeight = w.h;
+        const minOpenHeight = Math.min(178, minimumCardHeight(w.kind));
+        if (!shortcut && (openHeight < minOpenHeight || openHeight > 1600))
+            return qsTr("Use an expanded height between %1 and 1600 board pixels.").arg(minOpenHeight);
+        if (w.kind === current.kind && definition(w.kind).filter && w.title !== current.title
+                && w.settings.followEntityName === current.settings?.followEntityName)
+            w.settings.followEntityName = false;
+        cardsModel.set(index, {kind: w.kind, cardTitle: w.title, posX: w.posX, posY: w.posY, w: w.w, h: w.h});
+        cardsModel.setProperty(index, "settings", w.settings);
+        cardsModel.setProperty(index, "startCollapsed", !shortcut && nextState.collapsed);
+        cardsModel.setProperty(index, "startHeight", openHeight);
+        const card = cardRepeater.itemAt(index);
+        if (card) {
+            card.collapsed = !shortcut && nextState.collapsed;
+            card.applyExpandedHeight(openHeight);
+        }
+        tidyUndo = [];
+        refreshJumpWidths();
+        layoutRevision++;
+        scheduleAutoSave("widgetYaml");
+        return "";
     }
 
     function moveSelected(x, y) {
@@ -317,7 +412,7 @@ Item {
     function sizeSelected(width, height) {
         if (exiting || !selectedWidget || !isFinite(width) || !isFinite(height))
             return;
-        _persistCardResized(selectedWidgetId, clamp(width, 240, 1200), clamp(height, 180, 1600));
+        _persistCardResized(selectedWidgetId, width, height);
     }
 
     function viewportForLayout() {
@@ -807,7 +902,7 @@ Item {
         if (isNavigationKind(cardsModel.get(idx).kind))
             return;
         const w2 = clamp(Number(nw), 240, 1200);
-        const h2 = clamp(Number(nh), 180, 1600);
+        const h2 = clamp(Number(nh), minimumCardHeight(cardsModel.get(idx).kind), 1600);
 
         cardsModel.setProperty(idx, "w", w2);
         cardsModel.setProperty(idx, "h", h2);
@@ -1212,9 +1307,6 @@ Item {
     }
 
     function flushAutoSave() {
-        for (const child of world.children)
-            if (typeof child.flushWidgetState === "function") child.flushWidgetState();
-
         if (!_autoSaveProfileName.length)
             return true;
         autoSaveTimer.stop();
@@ -1248,6 +1340,7 @@ Item {
                 posY: m.posY,
                 w: m.w,
                 h: m.h,
+                state: cardState(i),
                 settings: (m.settings !== undefined ? m.settings : {})
             });
         }
@@ -1326,7 +1419,7 @@ Item {
         return String(Date.now()) + "_" + String(Math.floor(Math.random() * 1000000));
     }
 
-    function applyWidgetsSnapshot(list, animate) {
+    function applyWidgetsSnapshot(list, animate, states) {
         if (!list)
             list = [];
         if (animate === undefined)
@@ -1387,6 +1480,8 @@ Item {
                 fixedAny = true;
 
             const idKeyStr = (it.idKey !== undefined) ? _sid(it.idKey) : _newIdKey();
+            const state = it.state || states?.[idKeyStr];
+            const cardHeight = isNavigationKind(k) ? 44 : Math.max(minimumCardHeight(k), it.h ?? definition(k).initialHeight ?? 200);
 
             cardsModel.append({
                 idKey: idKeyStr,
@@ -1395,7 +1490,9 @@ Item {
                 posX: (it.posX !== undefined ? it.posX : applySnapX(40 + i * 20)),
                 posY: (it.posY !== undefined ? it.posY : applySnapY(40 + i * 20)),
                 w: isNavigationKind(k) ? Math.max(44, safeNumber(it.w, 220)) : Math.max(240, it.w !== undefined ? it.w : 320),
-                h: isNavigationKind(k) ? 44 : Math.max(180, it.h !== undefined ? it.h : 200),
+                h: cardHeight,
+                startCollapsed: !isNavigationKind(k) && state?.collapsed === true,
+                startHeight: isNavigationKind(k) ? 44 : state?.expandedHeight || cardHeight,
                 settings: (it.settings || {}),
                 spawnDelayRoleMs: (animate ? (Math.min(120, i * spawnStaggerMs)) : 0),
                 removing: false
@@ -1442,7 +1539,7 @@ Item {
 
         const w = (p.widgets !== undefined ? p.widgets : null);
         if (w && _listLen(w) > 0)
-            applyWidgetsSnapshot(w, true);
+            applyWidgetsSnapshot(w, true, p.widgetState);
         else
             cardsModel.clear();
 
@@ -1590,15 +1687,29 @@ Item {
         loadAfterSplash();
         if (!_activeProfileName.length || _activeProfileName !== currentProfileName())
             return "";
-        const id = addWidget("HaEntity", undefined, undefined, worldPosition, inspect);
+        const id = addWidget("HaEntity", undefined, undefined, worldPosition, inspect, entity);
         if (id) {
             patchWidgetSettings(id, {display: EntityBindings.automaticDisplay(installation, entity)});
-            updateWidgetTitle(id, entity.name || entity.entity_id);
+            updateWidgetTitle(id, entity.name || entity.entity_id, true);
         }
         return id;
     }
 
-    function addWidget(kind, screenX, screenY, worldPosition, inspect) {
+    function initialEntityHeight(entity) {
+        const domain = entity.domain || entity.entity_id.split(".")[0];
+        if (["sensor", "binary_sensor", "person", "device_tracker", "event"].includes(domain)
+                && !entity.capabilities?.length && !entity.actions?.length) {
+            const hasDetails = domain === "sensor" && String(entity.state ?? "").trim() !== "" && Number.isFinite(Number(entity.state))
+                || Object.keys(entity.attributes || {}).some(key => key !== "unit_of_measurement");
+            return hasDetails ? 180 : definition("HaValue").initialHeight;
+        }
+        if (["switch", "input_boolean", "button", "input_button", "scene"].includes(domain)
+                && !(entity.capabilities || []).concat(entity.actions || []).some(action => action.fields?.length))
+            return definition("HaSlider").initialHeight;
+        return definition("HaEntity").initialHeight;
+    }
+
+    function addWidget(kind, screenX, screenY, worldPosition, inspect, entity) {
         if (exiting || !definition(kind).view && !definition(kind).page)
             return "";
         if (kind === "HomeMarker" && homeMarkerIdKey().length) {
@@ -1610,8 +1721,13 @@ Item {
             openInspector(page);
             return "";
         }
+        if (cardsModel.count >= backendManager.maximumWidgets) {
+            widgetLimitReached(qsTr("This grid has reached its limit of %1 widgets. Remove a widget or choose another profile.").arg(backendManager.maximumWidgets));
+            return "";
+        }
         const baseW = kind === "JumpLink" ? measuredJumpWidth(qsTr("Choose destination")) : kind === "HomeMarker" ? measuredJumpWidth(qsTr("Home")) : definition(kind).initialWidth || 320;
-        const baseH = isNavigationKind(kind) ? 44 : kind === "Performance" ? 240 : definition(kind).initialHeight || 200;
+        const baseH = kind === "HaEntity" && entity ? initialEntityHeight(entity)
+            : isNavigationKind(kind) ? 44 : kind === "Performance" ? 240 : definition(kind).initialHeight || 200;
         const viewport = viewportForLayout();
         if (worldPosition) {
             viewport.x = safeNumber(worldPosition.x, viewport.x);
@@ -1631,6 +1747,8 @@ Item {
             posY: spawn.y,
             w: baseW,
             h: baseH,
+            startCollapsed: false,
+            startHeight: baseH,
             settings: {},
             spawnDelayRoleMs: 0,
             removing: false
@@ -1708,6 +1826,7 @@ Item {
 
 
         Repeater {
+            id: cardRepeater
             model: cardsModel
             delegate: WidgetCard {
                 id: widgetCard
@@ -1718,6 +1837,10 @@ Item {
                 required property real posY
                 required property real w
                 required property real h
+                required property bool startCollapsed
+                required property real startHeight
+                initiallyCollapsed: startCollapsed
+                initialExpandedHeight: startHeight
                 required property var settings
                 required property int spawnDelayRoleMs
                 required property bool removing
@@ -1747,6 +1870,7 @@ Item {
                 onDragEnded: board.finishWidgetDrag(idKey, x, y, width, height)
                 placementConfirmed: board.placementHolding && board.placedWidgetId === idKey
                 compactNavigation: board.isNavigationKind(kind)
+                minimumCardHeight: board.minimumCardHeight(kind)
                 autoWidth: board.isNavigationKind(kind)
                 iconOnly: compactNavigation && !!settings && settings.iconOnly === true
                 shortcutLabel: {
@@ -1765,7 +1889,11 @@ Item {
                     }
                 }
                 modelId: idKey
-                title: cardTitle
+                readonly property var entityTile: contentLoader.item && "homeName" in contentLoader.item ? contentLoader.item : null
+                readonly property var savedSource: settings?.display?.entityId ? settings.display : settings?.action
+                title: board.followsEntityName(kind, cardTitle, settings)
+                    ? entityTile?.entityName || savedSource?.entityName || cardTitle : cardTitle
+                homeLabel: entityTile?.homeName || (savedSource?.entityId ? savedSource.installationName || "" : "")
                 iconName: settings && settings.icon ? String(settings.icon) : board.defaultWidgetIcon(kind, settings)
                 iconColor: Theme.widgetIconColor(settings)
                 x: posX
@@ -1775,8 +1903,10 @@ Item {
                 onHChanged: if (h > 0)
                     applyExpandedHeight(h)
 
-                // per-profile per-widget card state
-                profileKey: world.boardRef._activeProfileName.length ? world.boardRef._activeProfileName : world.boardRef.currentProfileName()
+                onCollapsedChanged: if (stateReady && !board._applyingProfile) {
+                    board.layoutRevision++;
+                    board.scheduleAutoSave("collapseWidget");
+                }
 
                 pickMode: world.boardRef.linkPicking
                 pickBoard: world.boardRef
@@ -1846,11 +1976,13 @@ Item {
                         if (status !== Loader.Ready || !item)
                             return;
                         if ("definition" in item)
-                            item.definition = board.definition(widgetCard.kind);
+                            item.definition = Qt.binding(() => board.definition(widgetCard.kind));
                         if ("activeOnBoard" in item)
                             item.activeOnBoard = Qt.binding(() => widgetCard.inViewport && !widgetCard.collapsed
                                 && board.visible && !board.exiting && !widgetCard.removing && board.window
                                 && board.window.visible && board.window.visibility !== Window.Minimized);
+                        if ("inCard" in item)
+                            item.inCard = true;
                         if ("board" in item)
                             item.board = world.boardRef;
                         if ("widgetIdKey" in item)

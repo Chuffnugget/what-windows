@@ -156,7 +156,7 @@ Popup {
                 }
             }
             board.patchWidgetSettings(id, patch);
-            board.updateWidgetTitle(id, entity.name || entity.entity_id);
+            board.updateWidgetTitle(id, entity.name || entity.entity_id, true);
         }
         close();
     }

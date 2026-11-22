@@ -339,6 +339,7 @@ ColumnLayout {
             ListView.onPooled: pooled = true
             ListView.onReused: pooled = false
             readonly property var liveRow: feed.item?.row ?? ({})
+            readonly property bool snapshotOnly: feed.item?.limitReached === true
             readonly property var reading: liveRow.entity_id || liveRow.available === false ? liveRow : modelData
             Loader {
                 id: feed
@@ -394,7 +395,7 @@ ColumnLayout {
                     PanelLabel {
                         Layout.fillWidth: true
                         color: Theme.muted
-                        text: result.modelData.entity_id
+                        text: result.snapshotOnly ? qsTr("Snapshot · %1").arg(result.modelData.entity_id) : result.modelData.entity_id
                         wrapMode: Text.NoWrap
                         elide: Text.ElideMiddle
                         maximumLineCount: 1
@@ -426,7 +427,7 @@ ColumnLayout {
                     Layout.preferredWidth: Math.min(105, results.width * 0.16)
                     Layout.minimumWidth: 0
                     horizontalAlignment: Text.AlignRight
-                    color: result.reading.available === false ? Theme.muted : Theme.secondary
+                    color: result.snapshotOnly || result.reading.available === false ? Theme.muted : Theme.secondary
                     text: result.reading.available === false ? qsTr("Unavailable")
                           : [result.reading.state, result.reading.unit].filter(value => value != null && value !== "").join(" ")
                     wrapMode: Text.NoWrap

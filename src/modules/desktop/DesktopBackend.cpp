@@ -2,10 +2,10 @@
 
 #include "DesktopSettingsStore.h"
 #include "DesktopArchive.h"
+#include "DesktopLayoutYaml.h"
 #include <QFileDialog>
 #include <QFutureWatcher>
 #include <QJsonArray>
-#include <QSettings>
 #include <QtConcurrent>
 #include <QDebug>
 #include <QDateTime>
@@ -44,6 +44,23 @@ QColor DesktopBackend::accentColor() const
 }
 
 QVariantList DesktopBackend::widgetCatalogue() const { return DesktopArchive::widgetCatalogue(); }
+int DesktopBackend::maximumWidgets() const { return DesktopArchive::maximumWidgets; }
+
+QString DesktopBackend::widgetYaml(const QVariantMap &widget) const {
+    return QString::fromUtf8(DesktopLayoutYaml::encode(DesktopLayoutYaml::widgetDocument(QJsonObject::fromVariantMap(widget))));
+}
+
+QVariantMap DesktopBackend::parseWidgetYaml(const QString &text) const {
+    QString error;
+    const auto document = DesktopLayoutYaml::parse(text.toUtf8(), error);
+    QJsonObject widget;
+    if (error.isEmpty()) widget = DesktopLayoutYaml::decodeWidget(document, error);
+    return {{"error", error}, {"widget", widget.toVariantMap()}};
+}
+
+QString DesktopBackend::entityDataYaml(const QVariantMap &data) const {
+    return QString::fromUtf8(DesktopLayoutYaml::encode(QJsonObject::fromVariantMap(data)));
+}
 
 bool DesktopBackend::saveSetting(const QString& key, const QVariant& value)
 {
@@ -124,21 +141,7 @@ bool DesktopBackend::acceptImportedProfile(QJsonObject profile, QString &error) 
         error = "Invalid Desktop profile name or layout.";
         return false;
     }
-    const auto states = profile.take("widgetState").toObject();
     if (!saveProfile(name, profile.toVariantMap())) { error = lastError(); return false; }
-    QSettings widgetState(widgetSettingsFile().toLocalFile(), QSettings::IniFormat);
-    for (auto it = states.begin(); it != states.end(); ++it) {
-        widgetState.beginGroup("WHAT Desktop/" + name + "/WidgetCard/" + it.key());
-        widgetState.setValue("collapsed", it.value().toObject()["collapsed"].toBool());
-        widgetState.setValue("expandedHeight", it.value().toObject()["expandedHeight"].toDouble());
-        widgetState.endGroup();
-    }
-    widgetState.sync();
-    if (widgetState.status() != QSettings::NoError) {
-        deleteProfile(name);
-        error = "Could not import widget collapse states.";
-        return false;
-    }
     emit profilesChanged();
     return true;
 }

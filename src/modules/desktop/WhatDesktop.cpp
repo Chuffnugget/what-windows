@@ -135,6 +135,8 @@ bool WhatDesktop::showCanvas(bool asWindow, bool activate) {
         // Queued: never destroy the QML engine inside its close animation callback.
         // The root signals closeRequested instead of Qt.quit(), which would quit WHAT.
         connect(window_, SIGNAL(closeRequested()), this, SLOT(finishClose()), Qt::QueuedConnection);
+        if (auto *board = window_->property("workspaceBoard").value<QObject *>())
+            connect(board, SIGNAL(widgetLimitReached(QString)), this, SLOT(reportError(QString)));
         reportError(backend_->lastError());
     }
     windowed_ = asWindow;

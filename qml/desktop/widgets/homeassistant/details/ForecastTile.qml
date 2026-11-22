@@ -10,6 +10,11 @@ DetailView {
     intervalMs: 900000
     readonly property var attrs: tile?.displayRow?.attributes || ({})
     readonly property string unit: attrs.temperature_unit || ""
+    readonly property bool daily: {
+        const rows = detailData.forecast || [];
+        if (attrs.supported_features !== undefined) return (Number(attrs.supported_features) & 1) !== 0;
+        return rows.length >= 2 && Date.parse(rows[1].datetime) - Date.parse(rows[0].datetime) >= 23 * 3600000;
+    }
     function conditionName(value) {
         const names = {partlycloudy: qsTr("Partly cloudy"), "clear-night": qsTr("Clear night"),
             "lightning-rainy": qsTr("Thunderstorms"), "snowy-rainy": qsTr("Sleet"), "windy-variant": qsTr("Windy")};
@@ -55,7 +60,11 @@ DetailView {
             width: Math.max(0, list.width - (bar.visible ? bar.width : 0))
             height: 29
             spacing: Theme.spaceS
-            PanelLabel { text: Qt.formatDateTime(new Date(day.modelData.datetime), "ddd hh:mm"); color: Theme.ink }
+            PanelLabel {
+                Layout.preferredWidth: weather.daily ? 68 : 75
+                text: Qt.formatDateTime(new Date(day.modelData.datetime), weather.daily ? "ddd d MMM" : "ddd hh:mm")
+                color: Theme.ink
+            }
             Glyph {
                 implicitWidth: 16; implicitHeight: 16
                 name: weather.conditionIcon(day.modelData.condition)

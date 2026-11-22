@@ -8,6 +8,38 @@ Item {
     required property var board
     readonly property var widget: board.selectedWidget
     readonly property var settings: widget && widget.settings ? widget.settings : ({})
+    property bool yamlMode: false
+    RowLayout {
+        id: modeBar
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        visible: !!panel.widget
+        ActionButton {
+            objectName: "widgetGuiMode"
+            text: qsTr("Visual editor")
+            checked: !panel.yamlMode
+            Layout.fillWidth: true
+            onClicked: if (!yaml.item || yaml.item.applyDraft()) panel.yamlMode = false
+        }
+        ActionButton {
+            objectName: "widgetYamlMode"
+            text: qsTr("YAML")
+            checked: panel.yamlMode
+            Layout.fillWidth: true
+            onClicked: panel.yamlMode = true
+        }
+    }
+    Loader {
+        id: yaml
+        anchors.top: modeBar.bottom
+        anchors.topMargin: Theme.spaceM
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        active: panel.yamlMode && !!panel.widget
+        sourceComponent: WidgetYamlEditor { board: panel.board }
+    }
     Text {
         font.family: Theme.fontFamily
         anchors.left: parent.left
@@ -20,8 +52,12 @@ Item {
     }
     WidgetScroll {
         id: scroll
-        anchors.fill: parent
-        visible: !!panel.widget
+        anchors.top: modeBar.bottom
+        anchors.topMargin: Theme.spaceM
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: parent.bottom
+        visible: !!panel.widget && !panel.yamlMode
         ColumnLayout {
             width: scroll.availableWidth - 12
             spacing: 16
@@ -44,7 +80,7 @@ Item {
                 Layout.fillWidth: true
                 text: panel.widget ? panel.widget.title : ""
                 maximumLength: 100
-                onEditingFinished: if (canCommit(panel.board))
+                onEditingFinished: if (canCommit(panel.board) && text.trim() !== panel.widget.title)
                     panel.board.updateWidgetTitle(editingTarget, text)
             }
             Loader {
@@ -86,7 +122,7 @@ Item {
                     Layout.preferredWidth: 76
                     text: panel.widget ? Math.round(panel.widget.height) : ""
                     validator: IntValidator {
-                        bottom: 180
+                        bottom: panel.widget ? panel.board.minimumCardHeight(panel.widget.kind) : 180
                         top: 1600
                     }
                     Accessible.name: qsTr("Card height")

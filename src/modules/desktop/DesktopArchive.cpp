@@ -1,4 +1,5 @@
 #include "DesktopArchive.h"
+#include "DesktopLayoutYaml.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -57,11 +58,12 @@ bool validProfile(const QJsonObject &p) {
     if (p.value("profile").toObject().value("version").toInt() != 1 ||
         !DesktopArchive::validProfileName(p.value("profile").toObject().value("name").toString()) ||
         !p.value("settings").isObject() || !p.value("widgets").isArray() ||
-        p.value("widgets").toArray().size() > 512) return false;
+        p.value("widgets").toArray().size() > DesktopArchive::maximumWidgets) return false;
     const auto settings = p["settings"].toObject();
     for (const auto &key : settings.keys())
         if (!key.startsWith("ui.") && !key.startsWith("board.")) return false;
     QSet<QString> ids;
+    auto state = p["widgetState"].toObject();
     static const QRegularExpression kindIdentifier("\\A[A-Za-z][A-Za-z0-9_.-]{0,79}\\z");
     for (const auto &value : p["widgets"].toArray()) {
         const auto widget = value.toObject();
@@ -69,17 +71,16 @@ bool validProfile(const QJsonObject &p) {
         const auto kind = widget["kind"].toString();
         // Unrecognised kinds are retained as inert placeholders. Only shipped registry entries
         // can supply executable widget views or editors.
-        if (!safeName(id, 100) || ids.contains(id) || !kindIdentifier.match(kind).hasMatch()) return false;
-        if (catalogue().kinds.contains(kind) && kind.startsWith("Ha") &&
-            !validBindings(widget["settings"].toObject())) return false;
+        if (!DesktopArchive::validWidgetId(id) || ids.contains(id) || !kindIdentifier.match(kind).hasMatch()) return false;
+        if (!DesktopArchive::validWidgetBindings(kind, widget["settings"].toObject())) return false;
+        if (widget.contains("state")) state[id] = widget["state"];
         ids.insert(id);
         for (const auto *key : {"posX", "posY", "w", "h"}) {
             const auto v = widget.value(key);
             if (!v.isUndefined() && (!v.isDouble() || !std::isfinite(v.toDouble()) || std::abs(v.toDouble()) > 10000000)) return false;
         }
     }
-    const auto state = p["widgetState"].toObject();
-    if (state.size() > 512) return false;
+    if (state.size() > DesktopArchive::maximumWidgets) return false;
     for (auto it = state.begin(); it != state.end(); ++it) {
         const auto value = it.value().toObject();
         if (!ids.contains(it.key()) || !value["collapsed"].isBool() || !value["expandedHeight"].isDouble() ||
@@ -164,7 +165,7 @@ QJsonObject loadLayout(const QDir &profiles, const QString &name, QSettings &sta
         error = QString("Invalid Desktop profile name: %1").arg(name);
         return {};
     }
-    auto profile = readObject(profiles.filePath(name + ".yaml"), error);
+    auto profile = DesktopLayoutYaml::decodeProfile(DesktopLayoutYaml::read(profiles.filePath(name + ".yaml"), error), error);
     if (!error.isEmpty()) return {};
     if (!DesktopArchive::supportedProfileVersion(profile)) {
         error = QString("Desktop profile '%1' has an unsupported version.").arg(name);
@@ -175,19 +176,7 @@ QJsonObject loadLayout(const QDir &profiles, const QString &name, QSettings &sta
     metadata["name"] = name;
     metadata["version"] = 1;
     profile["profile"] = metadata;
-    QJsonObject states;
-    state.beginGroup("WHAT Desktop/" + name + "/WidgetCard");
-    for (const auto &widget : profile["widgets"].toArray()) {
-        const auto id = widget.toObject()["idKey"].toVariant().toString();
-        if (!safeName(id, 100)) {
-            error = QString("Desktop profile '%1' contains an invalid widget ID.").arg(name);
-            break;
-        }
-        states[id] = QJsonObject{{"collapsed", state.value(id + "/collapsed", false).toBool()},
-                                 {"expandedHeight", state.value(id + "/expandedHeight", 260).toDouble()}};
-    }
-    state.endGroup();
-    profile["widgetState"] = states;
+    profile["widgetState"] = DesktopArchive::widgetStates(profile, name, state, true);
     if (error.isEmpty() && !validProfile(profile))
         error = QString("Desktop profile '%1' has an invalid or oversized layout.").arg(name);
     return error.isEmpty() ? profile : QJsonObject{};
@@ -197,6 +186,26 @@ QJsonObject loadLayout(const QDir &profiles, const QString &name, QSettings &sta
 bool DesktopArchive::validProfileName(const QString &name) {
     return safeName(name, maximumProfileNameLength);
 }
+bool DesktopArchive::validWidgetBindings(const QString &kind, const QJsonObject &settings) {
+    return !kind.startsWith("Ha") || !catalogue().kinds.contains(kind) || validBindings(settings);
+}
+
+QJsonObject DesktopArchive::widgetStates(const QJsonObject &profile, const QString &name,
+                                         QSettings &legacy, bool includeDefaults) {
+    auto states = profile["widgetState"].toObject();
+    legacy.beginGroup("WHAT Desktop/" + name + "/WidgetCard");
+    for (const auto &entry : profile["widgets"].toArray()) {
+        const auto widget = entry.toObject();
+        const auto id = widget["idKey"].toVariant().toString();
+        if (!validWidgetId(id) || states.contains(id)) continue;
+        if (includeDefaults || legacy.contains(id + "/collapsed") || legacy.contains(id + "/expandedHeight"))
+            states[id] = QJsonObject{{"collapsed", legacy.value(id + "/collapsed", false).toBool()},
+                {"expandedHeight", legacy.value(id + "/expandedHeight", widget["h"].toDouble(260)).toDouble()}};
+    }
+    legacy.endGroup();
+    return states;
+}
+bool DesktopArchive::validWidgetId(const QString &id) { return safeName(id, 100); }
 QVariantList DesktopArchive::widgetCatalogue() { return catalogue().entries; }
 
 QVariantList DesktopArchive::importSources(const QJsonObject &profile) {
@@ -320,33 +329,25 @@ QString DesktopArchive::prepare(const QString &directory, const QJsonObject &bun
     // Only called for a fresh staging directory, never an untrusted path from a file.
     if (QFileInfo::exists(directory)) return "Desktop staging directory already exists.";
     if (!QDir().mkpath(QDir(directory).filePath("profiles"))) return "Cannot stage Desktop profiles.";
-    QSettings state(QDir(directory).filePath("widgets.ini"), QSettings::IniFormat);
     for (const auto &value : bundle["profiles"].toArray()) {
         auto p = value.toObject();
         const auto name = p["profile"].toObject()["name"].toString();
-        const auto states = p.take("widgetState").toObject();
-        const auto error = writeObject(QDir(directory).filePath("profiles/" + name + ".yaml"), p);
+        const auto error = DesktopLayoutYaml::write(QDir(directory).filePath("profiles/" + name + ".yaml"), DesktopLayoutYaml::profileDocument(p));
         if (!error.isEmpty()) return error;
-        for (auto it = states.begin(); it != states.end(); ++it) {
-            state.beginGroup("WHAT Desktop/" + name + "/WidgetCard/" + it.key());
-            state.setValue("collapsed", it.value().toObject()["collapsed"].toBool());
-            state.setValue("expandedHeight", it.value().toObject()["expandedHeight"].toDouble());
-            state.endGroup();
-        }
     }
-    state.sync();
-    if (state.status() != QSettings::NoError) return "Cannot stage Desktop widget state.";
     return writeObject(QDir(directory).filePath("global.yaml"), {{"settings", QJsonObject{
         {"profile.current", bundle["current"]}, {"profile.default", bundle["default"]}}}});
 }
 QJsonObject DesktopArchive::readProfile(const QString &path, QString &error) {
-    const auto wrapper = readObject(path, error);
-    const auto p = wrapper["profile"].toObject();
-    if (error.isEmpty() && (wrapper["format"] != "WHAT Desktop profile" || wrapper["version"].toInt() != 1 || !validProfile(p)))
+    const auto wrapper = DesktopLayoutYaml::read(path, error);
+    const auto p = DesktopLayoutYaml::decodeProfile(wrapper["profile"].toObject(), error);
+    if (error.isEmpty() && (wrapper["format"] != "WHAT Desktop profile" ||
+        (wrapper["version"] != QJsonValue(1) && wrapper["version"] != QJsonValue(2)) || !validProfile(p)))
         error = "This is not a supported WHAT Desktop profile.";
     return error.isEmpty() ? portableBindings(p) : QJsonObject{};
 }
 QString DesktopArchive::writeProfile(const QString &path, const QJsonObject &p) {
     if (!validProfile(p)) return "Invalid Desktop profile.";
-    return writeObject(path, {{"format", "WHAT Desktop profile"}, {"version", 1}, {"profile", portableBindings(p)}});
+    return DesktopLayoutYaml::write(path, {{"format", "WHAT Desktop profile"}, {"version", 2},
+        {"profile", DesktopLayoutYaml::profileDocument(portableBindings(p))}});
 }

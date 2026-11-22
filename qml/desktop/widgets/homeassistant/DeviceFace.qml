@@ -8,6 +8,7 @@ RowLayout {
     property var tile: null
     property string stateObjectName: ""
     property bool showThermostatTarget: true
+    property bool showDeviceLevel: true
     readonly property var row: tile?.displayRow || ({})
     readonly property var attrs: row.attributes || ({})
     readonly property string domain: tile?.sourceBinding?.attribute ? "" : row.domain || ""
@@ -21,8 +22,8 @@ RowLayout {
             return Presentation.displayNumber(row, "temperature", attrs.current_temperature);
         if (domain === "media_player" && attrs.media_title && !["idle","off","standby"].includes(state)) return attrs.media_title;
         if (domain === "timer" && attrs.remaining && ["active","paused"].includes(state)) return attrs.remaining;
-        if (domain === "fan" && state !== "off" && Presentation.validNumber(attrs.percentage)) return qsTr("%1%").arg(attrs.percentage);
-        if (domain === "cover" && Presentation.validNumber(attrs.current_position)) return qsTr("%1% open").arg(attrs.current_position);
+        if (showDeviceLevel && domain === "fan" && state !== "off" && Presentation.validNumber(attrs.percentage)) return qsTr("%1%").arg(attrs.percentage);
+        if (showDeviceLevel && domain === "cover" && Presentation.validNumber(attrs.current_position)) return qsTr("%1% open").arg(attrs.current_position);
         return reported;
     }
     readonly property string caption: {
@@ -34,7 +35,7 @@ RowLayout {
             return [attrs.hvac_action ? Presentation.humanState(attrs.hvac_action) : headline !== reported ? reported : "", showThermostatTarget ? target : ""].filter(Boolean).join("  ·  ");
         }
         if (domain === "media_player") return [headline !== reported ? reported : "", headline !== reported ? attrs.media_artist : attrs.source].filter(Boolean).join("  ·  ");
-        if (domain === "fan") return [headline !== reported ? reported : "", attrs.preset_mode].filter(Boolean).join("  ·  ");
+        if (domain === "fan") return [headline !== reported ? reported : "", Presentation.humanState(attrs.preset_mode)].filter(Boolean).join("  ·  ");
         if (domain === "timer" && state === "active" && attrs.finishes_at) {
             const end = new Date(attrs.finishes_at);
             if (!isNaN(end.getTime())) return qsTr("Ends at %1").arg(Qt.formatTime(end, Qt.locale().timeFormat(Locale.ShortFormat)));
@@ -60,7 +61,7 @@ RowLayout {
     readonly property string glyph: {
         switch (domain) {
         case "climate": case "water_heater": return "mdi:thermometer";
-        case "media_player": return "mdi:music-note";
+        case "media_player": return attrs.device_class === "tv" ? "mdi:television" : "mdi:music-note";
         case "cover": return Number(attrs.current_position) > 0 ? "mdi:blinds-open" : "mdi:blinds";
         case "fan": return state === "off" ? "mdi:fan-off" : "mdi:fan";
         case "vacuum": return "mdi:robot-vacuum";
@@ -73,7 +74,7 @@ RowLayout {
     visible: available
     spacing: Theme.spaceM
     Rectangle {
-        visible: !!face.glyph
+        visible: !!face.glyph && !face.tile?.inCard
         implicitWidth: 44
         implicitHeight: 44
         radius: 12
@@ -116,7 +117,7 @@ RowLayout {
             objectName: face.stateObjectName
             Layout.fillWidth: true
             text: face.headline
-            color: Theme.ink
+            color: face.tile?.inCard && ["lock", "alarm_control_panel", "timer"].includes(face.domain) ? face.tint : Theme.ink
             font.pixelSize: face.domain === "media_player" ? Theme.fontSection : Theme.fontReading
             font.weight: Font.DemiBold
             maximumLineCount: 1
@@ -132,7 +133,7 @@ RowLayout {
         Rectangle {
             Layout.fillWidth: true
             Layout.topMargin: 3
-            visible: face.level >= 0 && ["fan","cover"].includes(face.domain)
+            visible: face.showDeviceLevel && face.level >= 0 && ["fan","cover"].includes(face.domain)
             implicitHeight: 4
             radius: 2
             color: Theme.outline

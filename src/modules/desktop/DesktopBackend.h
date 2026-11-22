@@ -17,6 +17,7 @@ class DesktopBackend : public QObject {
     Q_PROPERTY(DesktopIconLibrary* iconLibrary READ iconLibrary CONSTANT)
     Q_PROPERTY(DesktopHomeAssistant* homeAssistant READ homeAssistant CONSTANT)
     Q_PROPERTY(QVariantList widgetCatalogue READ widgetCatalogue CONSTANT)
+    Q_PROPERTY(int maximumWidgets READ maximumWidgets CONSTANT)
     Q_PROPERTY(QVariantList importSources READ importSources NOTIFY importSourcesChanged)
     Q_PROPERTY(QColor accentColor READ accentColor NOTIFY accentColorChanged)
     Q_PROPERTY(QUrl widgetSettingsFile READ widgetSettingsFile CONSTANT)
@@ -32,6 +33,10 @@ public:
 
     DesktopIconLibrary *iconLibrary() { return &iconLibrary_; }
     QVariantList widgetCatalogue() const;
+    int maximumWidgets() const;
+    Q_INVOKABLE QString widgetYaml(const QVariantMap &widget) const;
+    Q_INVOKABLE QString entityDataYaml(const QVariantMap &data) const;
+    Q_INVOKABLE QVariantMap parseWidgetYaml(const QString &text) const;
     QVariantList importSources() const { return importSources_; }
     QColor accentColor() const;
 

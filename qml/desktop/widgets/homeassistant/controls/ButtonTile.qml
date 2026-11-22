@@ -12,7 +12,10 @@ ColumnLayout {
     PanelLabel {
         Layout.fillWidth: true
         visible: !!root.tile?.displayBinding.entityId && !!root.tile?.hasReading
-        text: root.timestamp ? qsTr("Last used %1").arg(Qt.formatDateTime(new Date(root.tile.value), Qt.locale().dateTimeFormat(Locale.ShortFormat))) : root.tile?.valueText || ""
+        text: root.timestamp ? qsTr("Last used %1").arg(Qt.formatDateTime(new Date(root.tile.value), Qt.locale().dateTimeFormat(Locale.ShortFormat)))
+            : root.tile?.displayRow?.domain === "script" && !root.tile?.sourceBinding?.attribute
+                && ["on", "off"].includes(root.tile.value) ? (root.tile.value === "on" ? qsTr("Running") : qsTr("Idle"))
+            : root.tile?.valueText || ""
         font.pixelSize: Theme.fontBody
     }
     ActionButton {

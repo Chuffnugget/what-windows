@@ -55,13 +55,13 @@ signals:
     void diagnostic(const QString &message);
 private slots:
     void finishClose() { shutdown(); }
+    void reportError(const QString &message);
 private:
     bool eventFilter(QObject *watched, QEvent *event) override;
     bool nativeEventFilter(const QByteArray &type, void *message, qintptr *result) override;
     bool glowUpdateQueued_ = false;
     void updateMainWindowGlow();
     bool showCanvas(bool asWindow, bool activate);
-    void reportError(const QString &message);
     QPointer<QQuickWindow> mainWindow_;
     QSettings &settings_;
     DesktopHomeAssistant *homeAssistant_;

@@ -58,11 +58,12 @@ QString devicePath(QIODevice &device) {
     return file ? QFileInfo(file->fileName()).absoluteFilePath() : QString();
 }
 
-QVariant valueFromYaml(const YAML::Node &node, int depth, int &remaining) {
+QVariant valueFromYaml(const YAML::Node &node, int depth, int &remaining, bool allowBinary = true) {
     if (depth > 32 || --remaining < 0)
         throw std::runtime_error("Settings contain too many values or too much nesting");
     const auto tag = node.Tag();
     if (tag == "tag:yaml.org,2002:binary") {
+        if (!allowBinary) throw std::runtime_error("Binary values are not supported in layouts");
         const auto text = QByteArray::fromStdString(node.as<std::string>());
         const auto decoded = QByteArray::fromBase64Encoding(text, QByteArray::AbortOnBase64DecodingErrors);
         if (!decoded)
@@ -76,7 +77,7 @@ QVariant valueFromYaml(const YAML::Node &node, int depth, int &remaining) {
     if (node.IsSequence()) {
         QVariantList values;
         for (const auto &child : node)
-            values.append(valueFromYaml(child, depth + 1, remaining));
+            values.append(valueFromYaml(child, depth + 1, remaining, allowBinary));
         return values;
     }
     if (node.IsMap()) {
@@ -84,8 +85,8 @@ QVariant valueFromYaml(const YAML::Node &node, int depth, int &remaining) {
         for (const auto &entry : node) {
             const auto key = QString::fromStdString(entry.first.as<std::string>());
             if (values.contains(key))
-                throw std::runtime_error("Duplicate YAML setting");
-            values.insert(key, valueFromYaml(entry.second, depth + 1, remaining));
+                throw std::runtime_error(QString("Duplicate YAML key '%1' on line %2").arg(key).arg(entry.first.Mark().line + 1).toStdString());
+            values.insert(key, valueFromYaml(entry.second, depth + 1, remaining, allowBinary));
         }
         return values;
     }
@@ -270,6 +271,22 @@ void fail(const QString &message, const QString &path) {
     throw std::runtime_error((message + "\n" + QDir::toNativeSeparators(path)).toStdString());
 }
 } // namespace
+
+QVariantMap SettingsStore::parseYamlMapping(const QByteArray &bytes, QString &error) {
+    try {
+        QStringDecoder utf8(QStringDecoder::Utf8, QStringConverter::Flag::Stateless);
+        const QString text = utf8(bytes);
+        if (utf8.hasError()) throw std::runtime_error("Expected UTF-8 text");
+        const auto documents = YAML::LoadAll(text.toStdString());
+        if (documents.size() != 1 || !documents.front().IsMap())
+            throw std::runtime_error("Expected one YAML mapping");
+        int remaining = 200000;
+        return valueFromYaml(documents.front(), 0, remaining, false).toMap();
+    } catch (const std::exception &exception) {
+        error = QString::fromUtf8(exception.what());
+        return {};
+    }
+}
 
 QSettings::Format SettingsStore::format() {
     static const auto yaml =

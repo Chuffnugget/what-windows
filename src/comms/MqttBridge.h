@@ -73,6 +73,7 @@ private:
     void receive(QString topic, QByteArray payload, bool retained);
     void advertise();
     qint64 publish(QString topic, QByteArray payload);
+    qint64 publishSession(const QString &sid, const QString &text);
     QByteArray envelope(QString body, QString session, qint64 sequence, QString direction) const;
     static int message(void *, char *, int, MQTTAsync_message *);
     static void success(void *, MQTTAsync_successData *);

@@ -10,9 +10,7 @@ WidgetScroll {
     id: device
     property var tile: null
     readonly property var commands: tile?.actionRow?.actions || []
-    readonly property string target: tile?.actionContext || ""
-    property string selectedKey: ""
-    onTargetChanged: selectedKey = ""
+
 
     // Keep the configured action and grant variants intact even when the PC displays a different entity.
     readonly property var quickIds: {
@@ -26,8 +24,7 @@ WidgetScroll {
     }
     readonly property var quick: quickIds.map(id => commands.find(action => action.id.split(".")[1] === id && !action.fields?.length)).filter(Boolean)
     readonly property var other: Array.from(commands).filter(action => !quick.some(item => Presentation.key(item) === Presentation.key(action)))
-    readonly property var chosen: other.find(action => Presentation.key(action) === selectedKey)
-        || other.find(action => tile?.descriptor && Bindings.matchesAction(action,tile.actionBinding)) || other[0] || ({})
+    readonly property var chosen: other.find(action => tile?.descriptor && Bindings.matchesAction(action, tile.actionBinding)) || other[0] || ({})
     readonly property var temperatureField: chosen.id === "climate.set_temperature" && chosen.fields?.length === 1
         && chosen.fields[0].name === "temperature" && chosen.fields[0].type === "number" ? chosen.fields[0] : null
     readonly property var targetTemperature: {
@@ -37,6 +34,10 @@ WidgetScroll {
     readonly property bool stepper: !!temperatureField && Presentation.validNumber(targetTemperature)
         && Presentation.validNumber(temperatureField.min) && Presentation.validNumber(temperatureField.max)
         && temperatureField.max > temperatureField.min && Number(temperatureField.step ?? 1) > 0
+    readonly property bool inlineSlider: !!chosen.id && Presentation.typeFor(chosen, tile?.actionRow || {}) === "slider" && !stepper
+    readonly property var alternatives: other.filter(action => Presentation.key(action) !== Presentation.key(chosen))
+    // Keep the open menu stable when a state update only replaces the action objects.
+    readonly property string alternativesModel: JSON.stringify(alternatives.map(action => ({key: Presentation.key(action), label: action.label})))
     readonly property string quickKeys: JSON.stringify(quick.map(Presentation.key))
     function adjustTemperature(direction) {
         if (!stepper || !tile?.canAct) return;
@@ -49,11 +50,36 @@ WidgetScroll {
         id: form
         width: Math.max(0,device.availableWidth - (device.contentHeight > device.availableHeight ? 10 : 0))
         spacing: Theme.spaceS
-        DeviceFace {
+        RowLayout {
             Layout.fillWidth: true
-            tile: device.tile
-            stateObjectName: "desktopDeviceState"
-            showThermostatTarget: !device.stepper || device.tile?.sourceBinding?.entityId !== device.tile?.actionBinding?.entityId || device.tile?.sourceBinding?.installationId !== device.tile?.actionBinding?.installationId
+            DeviceFace {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                tile: device.tile
+                stateObjectName: "desktopDeviceState"
+                showThermostatTarget: !device.stepper || !device.tile?.editsDisplayedState
+                showDeviceLevel: !device.inlineSlider || !device.tile?.editsDisplayedState
+            }
+            ChoiceBox {
+                id: moreControls
+                objectName: "desktopAdditionalControls"
+                Layout.preferredWidth: Math.min(84, form.width * 0.42)
+                implicitHeight: Theme.compactHeight
+                visible: device.alternatives.length > 0
+                model: JSON.parse(device.alternativesModel)
+                currentIndex: -1
+                textRole: "label"
+                displayText: qsTr("More")
+                Accessible.name: qsTr("More controls")
+                enabled: !!device.tile?.canAct
+                popup.width: Math.min(230, form.width)
+                popup.x: moreControls.width - moreControls.popup.width
+                onActivated: index => {
+                    const key = model[index]?.key;
+                    const action = device.alternatives.find(candidate => Presentation.key(candidate) === key);
+                    if (enabled && action) device.tile.run(action, {}, true);
+                }
+            }
         }
         RowLayout {
             Layout.fillWidth: true
@@ -76,15 +102,12 @@ WidgetScroll {
                 }
             }
         }
-        ChoiceBox {
+        EntityActionControl {
             Layout.fillWidth: true
-            visible: device.other.length > 1
-            model: device.other
-            textRole: "label"
-            currentIndex: device.other.findIndex(action => Presentation.key(action) === Presentation.key(device.chosen))
-            enabled: !!device.tile?.canAct
-            Accessible.name: qsTr("Device control")
-            onActivated: index => device.selectedKey = Presentation.key(device.other[index])
+            useActionTarget: true
+            visible: device.inlineSlider
+            tile: device.tile
+            action: device.inlineSlider ? device.chosen : ({})
         }
         RowLayout {
             Layout.fillWidth: true
@@ -112,7 +135,7 @@ WidgetScroll {
         }
         ActionButton {
             Layout.fillWidth: true
-            visible: !!device.chosen.id && !device.stepper
+            visible: !!device.chosen.id && !device.stepper && !device.inlineSlider
             compact: true
             glyph: Presentation.actionIcon(device.chosen.id)
             text: device.chosen.label || ""

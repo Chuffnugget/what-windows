@@ -62,8 +62,17 @@ Item {
     onIdentityChanged: restart()
     onWatchingChanged: restart()
     onBridgeChanged: restart()
+    function retryIfWaiting() {
+        if (ready && limitReached && !handle) restart();
+    }
     Component.onCompleted: { ready = true; restart(); }
     Component.onDestruction: { ready = false; stop(); }
+    Connections {
+        target: subscription.limitReached ? subscription.bridge : null
+        function onWatchCapacityAvailable(installation) {
+            if (installation === subscription.activeInstallation) Qt.callLater(subscription.retryIfWaiting);
+        }
+    }
     Connections {
         target: subscription.bridge
         function onStateChanged(installation, bindingKey) {

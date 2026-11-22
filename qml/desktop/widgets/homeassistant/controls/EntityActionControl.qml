@@ -9,10 +9,11 @@ Loader {
     required property var tile
     required property var action
     readonly property var spec: action.fields?.[0] || ({})
-    readonly property var row: tile?.displayRow || ({})
-    readonly property var current: tile?.previewValue(action, spec.name, Presentation.fieldValue(row, spec.name))
+    property bool useActionTarget: false
+    readonly property var row: (useActionTarget ? tile?.actionRow : tile?.displayRow) || ({})
+    readonly property var current: active && tile ? tile.previewValue(action, spec.name, Presentation.fieldValue(row, spec.name)) : undefined
     readonly property bool mayWrite: !!tile && tile.canAct && !!action.id && !!tile.grantedEntityAction(action)
-    readonly property string targetKey: tile?.actionContext || ""
+    readonly property string targetKey: JSON.stringify([tile?.actionContext || "", Presentation.key(action)])
     readonly property string kind: Presentation.typeFor(action, row)
     active: !!action.id
     sourceComponent: kind === "slider" ? sliderField : kind === "select" ? optionsField : kind === "range" ? rangeField
@@ -22,7 +23,8 @@ Loader {
         if (!mayWrite) return
         const data = {}
         data[spec.name] = value
-        tile.runEntityAction(action, data)
+        if (useActionTarget) tile.run(action, data, false)
+        else tile.runEntityAction(action, data)
     }
     Component {
         id: sliderField
@@ -43,8 +45,8 @@ Loader {
                 Layout.minimumWidth: 0
                 enabled: control.mayWrite
                 Accessible.name: control.action.label || ""
-                from: control.spec.min
-                to: control.spec.max
+                from: control.spec.min ?? 0
+                to: control.spec.max ?? 1
                 stepSize: control.spec.step ?? 0
                 targetKey: control.targetKey
                 reading: Presentation.validNumber(control.current) ? Number(control.current) : from

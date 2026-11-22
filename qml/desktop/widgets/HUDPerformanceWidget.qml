@@ -15,7 +15,7 @@ Item {
     property var widgetSettings: ({})
 
     // ---- Counters ----
-    property bool measuring: true
+    readonly property bool measuring: widgetSettings.measuring !== false
     readonly property bool sampling: measuring && visible
     property int displayedPresentedFrames: 0
     property int displayedRenderedFrames: 0
@@ -123,7 +123,12 @@ Item {
                 Metric { label: qsTr("Presented"); value: qsTr("%1 FPS").arg(root.fpsPresented.toFixed(1)) }
             }
             RowLayout {
-                ActionButton { compact: true; text: root.measuring ? qsTr("Pause") : qsTr("Resume"); onClicked: root.measuring = !root.measuring }
+                ActionButton {
+                    objectName: "togglePerformanceMeasurement"
+                    compact: true
+                    text: root.measuring ? qsTr("Pause") : qsTr("Resume")
+                    onClicked: if (root.board) root.board.patchWidgetSettings(root.widgetIdKey, {measuring: !root.measuring})
+                }
                 QuietButton { compact: true; text: qsTr("Reset"); onClicked: root.resetCounters() }
             }
         }

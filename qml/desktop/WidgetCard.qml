@@ -2,7 +2,6 @@
 import QtQuick
 import QtQuick.Controls.Basic
 import "contexts"
-import QtCore
 import "controls"
 
 Item {
@@ -92,6 +91,7 @@ Item {
     property string modelId: ""
 
     property string title: "Widget"
+    property string homeLabel: ""
     property string iconName: ""
     property color iconColor: accent
 
@@ -101,9 +101,6 @@ Item {
     property string pickIdKey: ""
     property bool _pickHover: false
 
-    // Profile key for persistence (set from WidgetBoard delegate)
-    property string profileKey: "default"
-    readonly property string settingsCategory: "WHAT Desktop/" + card.profileKey + "/WidgetCard/" + card.modelId
 
     // Spawn animation (staggered startup)
     property bool animateIn: false
@@ -122,18 +119,11 @@ Item {
 
     default property alias content: contentHost.data
 
-    // ---- Settings (persist per widget per profile) ----
-    Settings {
-        id: widgetSettings
-        category: card.settingsCategory
-        location: typeof backendManager !== "undefined" && typeof backendManager.widgetSettingsFile !== "undefined" ? backendManager.widgetSettingsFile : ""
-        property bool collapsed: false
-        property real expandedHeight: 260
-    }
-
-    function flushWidgetState() { widgetSettings.sync(); }
-    property alias collapsed: widgetSettings.collapsed
-    property alias expandedHeight: widgetSettings.expandedHeight
+    property bool collapsed: false
+    property real expandedHeight: 260
+    property bool initiallyCollapsed: false
+    property real initialExpandedHeight: 0
+    property bool stateReady: false
 
     // ---- Metrics ----
     readonly property real dpr: card.Window.window ? card.Window.window.devicePixelRatio : 1.0
@@ -143,7 +133,8 @@ Item {
 
     property real cornerRadius: Theme.cornerRadius
     property int headerHeight: compactNavigation ? 0 : 38
-    readonly property real minExpandedHeight: compactNavigation ? 44 : headerHeight + 140
+    property int minimumCardHeight: 180
+    readonly property real minExpandedHeight: compactNavigation ? 44 : Math.min(minimumCardHeight, headerHeight + 140)
 
     // ---- WHAT surfaces ----
     property color bodyColor: Theme.surface
@@ -220,12 +211,9 @@ Item {
     function toggleCollapsed() {
         if (compactNavigation)
             return;
-        if (!card.collapsed) {
-            card.expandedHeight = Math.max(card.height, card.minExpandedHeight);
-            card.collapsed = true;
-        } else {
-            card.collapsed = false;
-        }
+        if (!collapsed && !collapseAnim.running)
+            expandedHeight = Math.max(height, minExpandedHeight);
+        collapsed = !collapsed;
     }
 
     onCollapsedChanged: _applyCollapsedState(true)
@@ -299,7 +287,7 @@ Item {
                 anchors.bottom: parent.bottom
                 height: card.px1
                 color: Theme.separator
-                opacity: card.collapsed ? 0 : 1
+                opacity: card.collapsed || card.homeLabel ? 0 : 1
                 Behavior on opacity {
                     NumberAnimation {
                         duration: 120
@@ -335,6 +323,7 @@ Item {
             id: titleText
             visible: !card.compactNavigation
             text: card.title
+            textFormat: Text.PlainText
             color: card.textColor
             font.pixelSize: Theme.fontBody
             font.weight: Font.DemiBold
@@ -342,7 +331,23 @@ Item {
             anchors.left: parent.left
             anchors.leftMargin: headerIcon.visible ? 42 : 12
             anchors.right: parent.right
-            anchors.rightMargin: (parent.width - menuBtn.x) + 10
+            anchors.rightMargin: (parent.width - menuBtn.x) + 10 + (headerHome.visible ? headerHome.width + Theme.spaceM : 0)
+            anchors.verticalCenter: header.verticalCenter
+            z: 12
+        }
+
+        Text {
+            id: headerHome
+            visible: !!text && !card.compactNavigation
+            text: card.homeLabel
+            textFormat: Text.PlainText
+            color: Theme.muted
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontSmall
+            width: Math.min(implicitWidth, card.width * 0.28)
+            elide: Text.ElideRight
+            anchors.right: parent.right
+            anchors.rightMargin: parent.width - menuBtn.x + 10
             anchors.verticalCenter: header.verticalCenter
             z: 12
         }
@@ -548,11 +553,10 @@ Item {
     }
 
     Component.onCompleted: {
-        if (compactNavigation)
-            collapsed = false;
-        if (card.height > card.headerHeight + 1)
-            card.expandedHeight = Math.max(card.height, card.minExpandedHeight);
+        collapsed = !compactNavigation && initiallyCollapsed;
+        expandedHeight = Math.max(initialExpandedHeight || height, minExpandedHeight);
         _applyCollapsedState(false);
+        stateReady = true;
         _startSpawnIfNeeded();
     }
 

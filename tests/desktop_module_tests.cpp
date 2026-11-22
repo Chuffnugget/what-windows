@@ -309,7 +309,8 @@ private slots:
         QVERIFY(!board->property("editing").toBool());
         bridge->setRoute("home", "home-route");
         window->hide();
-        QVERIFY(module.addEntityWidget("home", entity));
+        const QVariantMap toggle{{"entity_id", "switch.desk"}, {"name", "Desk"}, {"domain", "switch"}};
+        QVERIFY(module.addEntityWidget("home", toggle));
         QVERIFY(!window->isVisible());
         QVERIFY(!board->property("editing").toBool());
         window->show();
@@ -320,9 +321,11 @@ private slots:
         QVERIFY(backend->loadProfile("default").value("widgets").toList().isEmpty());
         const auto cards = backend->loadProfile("Kitchen").value("widgets").toList();
         QCOMPARE(cards.size(), 2);
+        QVERIFY(cards.last().toMap().value("h").toInt() < cards.first().toMap().value("h").toInt());
         const auto card = cards.first().toMap();
         QCOMPARE(card.value("kind").toString(), "HaEntity");
         QCOMPARE(card.value("title").toString(), "LED Helper");
+        QVERIFY(card.value("settings").toMap().value("followEntityName").toBool());
         const auto display = card.value("settings").toMap().value("display").toMap();
         QCOMPARE(display.value("installationId").toString(), "away");
         QCOMPARE(display.value("entityId").toString(), "light.led_helper");

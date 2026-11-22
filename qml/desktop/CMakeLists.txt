@@ -13,6 +13,7 @@ qt_add_qml_module(what_desktop
         BoardInspector.qml
         ProfileImportReview.qml
         WidgetInspector.qml
+        WidgetYamlEditor.qml
         controls/IconPicker.qml
         controls/WidgetIconEditor.qml
         controls/WidgetIconColorEditor.qml
@@ -96,6 +97,8 @@ target_sources(what_desktop PRIVATE
     ../../src/modules/desktop/WhatDesktop.cpp
     ../../src/modules/desktop/DesktopArchive.h
     ../../src/modules/desktop/DesktopArchive.cpp
+    ../../src/modules/desktop/DesktopLayoutYaml.h
+    ../../src/modules/desktop/DesktopLayoutYaml.cpp
     ../../src/modules/desktop/DesktopBackend.h
     ../../src/modules/desktop/DesktopBackend.cpp
     ../../src/modules/desktop/DesktopIconLibrary.h
@@ -107,7 +110,7 @@ target_sources(what_desktop PRIVATE
 )
 target_include_directories(what_desktop PUBLIC ../../src)
 target_compile_definitions(what_desktop PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(what_desktop PUBLIC Qt6::Quick PRIVATE Qt6::QuickControls2 Qt6::Widgets Qt6::Concurrent)
+target_link_libraries(what_desktop PUBLIC Qt6::Quick PRIVATE Qt6::QuickControls2 Qt6::Widgets Qt6::Concurrent what_settings yaml-cpp::yaml-cpp)
 if(WIN32)
     target_link_libraries(what_desktop PRIVATE dwmapi)
 endif()

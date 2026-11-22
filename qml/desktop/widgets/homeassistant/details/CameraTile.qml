@@ -7,6 +7,7 @@ DetailView {
     id: camera
     kind: tile?.displayRow?.domain === "image" ? "image" : "camera"
     intervalMs: 60000
+    showStatus: false
     Rectangle {
         Layout.fillWidth: true
         Layout.fillHeight: true
@@ -21,10 +22,30 @@ DetailView {
             fillMode: Image.PreserveAspectFit
             source: typeof camera.detailData.image === "string" && /^data:image\/(jpeg|png|webp);base64,/.test(camera.detailData.image) ? camera.detailData.image : ""
         }
-        PanelLabel {
+        ColumnLayout {
             anchors.centerIn: parent
-            visible: camera.ready && !camera.pending && !camera.message && (frame.status === Image.Null || frame.status === Image.Error)
-            text: qsTr("No snapshot available")
+            width: Math.max(0, parent.width - Theme.spaceM * 2)
+            spacing: Theme.spaceXs
+            visible: camera.ready && frame.status !== Image.Ready
+            Glyph {
+                Layout.alignment: Qt.AlignHCenter
+                implicitWidth: 26; implicitHeight: 26
+                name: "mdi:camera-outline"
+                ink: Theme.muted
+                iconLibrary: camera.tile?.iconLibrary ?? null
+            }
+            PanelLabel {
+                Layout.fillWidth: true
+                horizontalAlignment: Text.AlignHCenter
+                text: camera.pending || frame.status === Image.Loading ? qsTr("Loading snapshot…")
+                    : camera.message || (frame.status === Image.Error ? qsTr("The snapshot could not be decoded.") : qsTr("No snapshot available"))
+            }
+            QuietButton {
+                Layout.alignment: Qt.AlignHCenter
+                visible: !camera.pending && frame.status !== Image.Loading
+                text: qsTr("Retry")
+                onClicked: camera.reload()
+            }
         }
     }
 }

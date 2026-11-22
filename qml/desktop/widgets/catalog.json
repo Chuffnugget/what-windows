@@ -69,6 +69,7 @@
   },
   {
     "kind": "HaEntity",
+    "minimumHeight": 112,
     "pickerCategory": "Controls & inputs",
     "title": "Home Assistant entity",
     "icon": "mdi:home-automation",
@@ -85,6 +86,8 @@
   },
   {
     "kind": "HaButton",
+    "minimumHeight": 120,
+    "initialHeight": 140,
     "pickerCategory": "Actions",
     "title": "Button",
     "icon": "mdi:gesture-tap-button",
@@ -99,6 +102,8 @@
   },
   {
     "kind": "HaValue",
+    "minimumHeight": 112,
+    "initialHeight": 120,
     "pickerCategory": "Readings & history",
     "title": "Value",
     "icon": "mdi:numeric",
@@ -113,6 +118,8 @@
   },
   {
     "kind": "HaToggle",
+    "minimumHeight": 112,
+    "initialHeight": 120,
     "pickerCategory": "Controls & inputs",
     "title": "Toggle",
     "icon": "mdi:toggle-switch-outline",
@@ -127,6 +134,8 @@
   },
   {
     "kind": "HaIndicator",
+    "minimumHeight": 112,
+    "initialHeight": 120,
     "pickerCategory": "Readings & history",
     "title": "Indicator",
     "icon": "mdi:circle-outline",
@@ -169,6 +178,8 @@
   },
   {
     "kind": "HaSlider",
+    "minimumHeight": 140,
+    "initialHeight": 160,
     "pickerCategory": "Controls & inputs",
     "title": "Slider",
     "icon": "mdi:tune-vertical",
@@ -183,6 +194,8 @@
   },
   {
     "kind": "HaNumber",
+    "minimumHeight": 140,
+    "initialHeight": 140,
     "pickerCategory": "Controls & inputs",
     "title": "Number",
     "icon": "mdi:counter",
@@ -197,6 +210,8 @@
   },
   {
     "kind": "HaSelect",
+    "minimumHeight": 120,
+    "initialHeight": 140,
     "pickerCategory": "Controls & inputs",
     "title": "Selector",
     "icon": "mdi:form-dropdown",
@@ -211,6 +226,8 @@
   },
   {
     "kind": "HaText",
+    "minimumHeight": 140,
+    "initialHeight": 160,
     "pickerCategory": "Controls & inputs",
     "title": "Text input",
     "icon": "mdi:form-textbox",
@@ -225,6 +242,8 @@
   },
   {
     "kind": "HaDate",
+    "minimumHeight": 140,
+    "initialHeight": 160,
     "pickerCategory": "Dates & timers",
     "title": "Date",
     "icon": "mdi:calendar",
@@ -239,6 +258,8 @@
   },
   {
     "kind": "HaTime",
+    "minimumHeight": 140,
+    "initialHeight": 160,
     "pickerCategory": "Dates & timers",
     "title": "Time",
     "icon": "mdi:clock-outline",
@@ -253,6 +274,8 @@
   },
   {
     "kind": "HaDateTime",
+    "minimumHeight": 140,
+    "initialHeight": 160,
     "pickerCategory": "Dates & timers",
     "title": "Date and time",
     "icon": "mdi:calendar-clock",
@@ -444,6 +467,8 @@
   },
   {
     "kind": "HaEvent",
+    "minimumHeight": 120,
+    "initialHeight": 140,
     "pickerCategory": "Readings & history",
     "title": "Event",
     "icon": "mdi:flash-outline",
@@ -458,6 +483,8 @@
   },
   {
     "kind": "HaPresence",
+    "minimumHeight": 120,
+    "initialHeight": 120,
     "pickerCategory": "Readings & history",
     "title": "Presence",
     "icon": "mdi:map-marker-account",
@@ -472,6 +499,8 @@
   },
   {
     "kind": "HaAdvanced",
+    "minimumHeight": 120,
+    "initialHeight": 140,
     "pickerCategory": "Actions",
     "title": "Advanced action",
     "icon": "mdi:console",
@@ -486,6 +515,8 @@
   },
   {
     "kind": "HaAdministration",
+    "minimumHeight": 120,
+    "initialHeight": 140,
     "pickerCategory": "Actions",
     "title": "Administration",
     "icon": "mdi:shield-lock",

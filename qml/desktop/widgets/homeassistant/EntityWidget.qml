@@ -12,6 +12,13 @@ Item {
     property var widgetSettings: ({})
     property var definition: ({})
     property bool activeOnBoard: false
+    property bool inCard: false
+    readonly property string entityName: displayRow.name || sourceBinding.entityName || ""
+    readonly property string homeName: displayFeed.installation.name || sourceBinding.installationName || ""
+    readonly property bool editsDisplayedState: !!sourceBinding.entityId && !sourceBinding.attribute
+        && sourceBinding.entityId === actionBinding.entityId && sourceBinding.installationId === actionBinding.installationId
+    readonly property bool compactBody: ["controls/SliderTile.qml", "controls/SelectTile.qml", "controls/InputTile.qml",
+        "controls/ButtonTile.qml", "controls/ToggleTile.qml", "readings/ValueTile.qml"].includes(bodyPath)
     property var bridge: typeof backendManager !== "undefined" ? backendManager.homeAssistant : null
     property var iconLibrary: typeof backendManager !== "undefined" ? backendManager.iconLibrary : null
     readonly property var displayBinding: widgetSettings.display || ({})
@@ -22,6 +29,13 @@ Item {
     readonly property var sourceBinding: displayBinding.entityId ? displayBinding : actionBinding
     readonly property var displayRow: displayFeed.row
     readonly property var actionRow: singleEntity ? displayRow : actionFeed.row
+    readonly property bool separateTarget: !!definition.control && !!displayBinding.entityId && !!actionBinding.entityId
+        && (displayBinding.installationId !== actionBinding.installationId
+            || (displayBinding.registryId && actionBinding.registryId
+                ? displayBinding.registryId !== actionBinding.registryId : displayBinding.entityId !== actionBinding.entityId))
+    readonly property string actionTargetName: [actionFeed.installation.name || actionBinding.installationName || actionBinding.installationId,
+        actionRow.name || actionBinding.entityName || actionBinding.entityId].filter(Boolean).join(" · ")
+    signal actionCompleted(bool ok)
     readonly property var entityCapabilities: {
         const grants = actionRow.actions || [];
         const features = actionRow.capabilities || [];
@@ -168,7 +182,7 @@ Item {
         }
         const intent = automaticLight ? Bindings.requestedLightState(current.id, staged,
             (lightIntent?.state ?? displayRow.state) === "on") : null;
-        const kind = automaticEntity ? Presentation.typeFor(current, actionRow) : "";
+        const kind = automaticEntity || bodyPath === "controls/DeviceTile.qml" ? Presentation.typeFor(current, actionRow) : "";
         const fields = kind === "slider" || kind === "range" ? current.fields.map(field => field.name)
             : definition.filter === "slider" ? [primaryField.name]
             : current.id === "climate.set_temperature" ? ["temperature"] : [];
@@ -187,6 +201,7 @@ Item {
             tile.actionFailed = !ok;
             tile.actionFeedback = ok && (tracked || tile.automaticLight) ? ""
                 : payload.message || (ok ? qsTr("Action accepted.") : qsTr("Action failed."));
+            tile.actionCompleted(ok);
         }
     }
     EntitySubscription { id: displayFeed; bridge: tile.bridge; binding: tile.sourceBinding; watching: tile.activeOnBoard }
@@ -204,13 +219,13 @@ Item {
         }
         if (displayFeed.limitReached || actionFeed.limitReached) {
             const feed = displayFeed.limitReached ? displayFeed : actionFeed;
-            return qsTr("Widgets are watching 128 entities on %1. Collapse an unused widget, then retry.")
+            return qsTr("Widgets are watching 128 entities on %1. Live updates resume when a slot opens.")
                     .arg(feed.installation.name || qsTr("this installation"));
         }
         if (!displayRow.entity_id) return displayRow.message || (displayRow.available === false ? qsTr("Entity unavailable or no longer shared.") : qsTr("Waiting for entity…"));
         if (hasReading) return "";
         // Some states are timestamps populated by the first action, image or event.
-        if ((!displayBinding.entityId || automaticEntity) && definition.control && displayRow.available === true
+        if (!sourceBinding.attribute && definition.control && displayRow.available === true
                 && ["action", "button", "input_button", "scene", "event", "image", "image_processing", "notify"].includes(displayRow.domain)) return "";
         if (displayRow.message) return displayRow.message;
         if (displayRow.state === "unknown") return qsTr("State unknown in Home Assistant.");
@@ -224,13 +239,13 @@ Item {
         spacing: Theme.spaceS
         RowLayout {
             Layout.fillWidth: true
-            visible: !!nameLabel.text || !!homeLabel.text
+            visible: !tile.inCard && (!!nameLabel.text || !!homeLabel.text)
             spacing: Theme.spaceS
             PanelLabel {
                 id: nameLabel
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                text: tile.displayRow.name || tile.sourceBinding.entityName || ""
+                text: tile.entityName
                 font.weight: Font.DemiBold
                 color: Theme.ink
                 elide: Text.ElideRight
@@ -239,12 +254,19 @@ Item {
             PanelLabel {
                 id: homeLabel
                 Layout.maximumWidth: tile.width * 0.42
-                text: displayFeed.installation.name || tile.sourceBinding.installationName || ""
+                text: tile.homeName
                 color: Theme.muted
                 font.pixelSize: Theme.fontSmall
                 elide: Text.ElideRight
                 maximumLineCount: 1
             }
+        }
+        PanelLabel {
+            objectName: "desktopControlTarget"
+            Layout.fillWidth: true
+            text: tile.separateTarget ? qsTr("Controls %1").arg(tile.actionTargetName) : ""
+            visible: !!text
+            wrapMode: Text.Wrap
         }
         PanelLabel {
             Layout.fillWidth: true
@@ -269,7 +291,8 @@ Item {
         Loader {
             objectName: "desktopEntityBody"
             Layout.fillWidth: true
-            Layout.fillHeight: true
+            Layout.fillHeight: !tile.compactBody
+            Layout.alignment: Qt.AlignTop
             active: !!tile.bodyPath && !tile.reviewing && (!tile.automaticEntity || tile.renderedContext === tile.actionContext)
             visible: active && !!tile.sourceBinding.entityId
             source: active ? Qt.resolvedUrl(tile.bodyPath) : ""
@@ -280,7 +303,7 @@ Item {
             text: qsTr("Configure widget")
             onClicked: tile.board.openInspector("widget", tile.widgetIdKey)
         }
-        Item { Layout.fillHeight: true; visible: !tile.sourceBinding.entityId }
+        Item { Layout.fillHeight: true; visible: !tile.sourceBinding.entityId || (tile.compactBody && !tile.reviewing) }
         ScrollView {
             visible: tile.reviewing
             Layout.fillWidth: true
@@ -291,7 +314,8 @@ Item {
                 width: parent.width
                 PanelLabel {
                     Layout.fillWidth: true
-                    text: qsTr("%1 · %2").arg(tile.actionBinding.installationName || "").arg(tile.actionRow.name || tile.actionBinding.entityId || "")
+                    visible: !tile.separateTarget
+                    text: tile.actionTargetName
                 }
                 ActionFields {
                     Layout.fillWidth: true
