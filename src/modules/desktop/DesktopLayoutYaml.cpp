@@ -73,7 +73,11 @@ QJsonObject settingDefaults(const QString &kind) {
             const auto entry = item.toMap();
             if (entry.contains("page")) continue;
             const auto kind = entry.value("kind").toString();
-            QJsonObject options{{"icon", ""}, {"iconColor", ""}};
+            QJsonObject options{{"icon", ""}, {"iconColor", ""}, {"visible", true},
+                {"templateHome", bindingFields({"installationId", "installationName"})}};
+            if (!entry.value("navigation").toBool()) options["caption"] = "";
+            if (QStringList{"HaGauge","HaValue","HaEntity","HaSlider","HaNumber"}.contains(kind))
+                options["decimals"] = QJsonValue::Null;
             if (entry.value("navigation").toBool()) {
                 options["iconOnly"] = false;
                 options["panAnimated"] = true;
@@ -85,6 +89,7 @@ QJsonObject settingDefaults(const QString &kind) {
             if (kind == "HaGauge") {
                 options["gaugeMin"] = QJsonValue::Null;
                 options["gaugeMax"] = QJsonValue::Null;
+                options["warningThreshold"] = QJsonValue::Null;
             }
             if (entry.contains("filter")) {
                 options["followEntityName"] = QJsonValue::Null;
@@ -170,11 +175,22 @@ QJsonObject DesktopLayoutYaml::decodeWidget(const QJsonObject &doc, QString &err
         for (auto it = defaults.begin(); it != defaults.end(); ++it) {
             const auto value = settings.value(it.key());
             if (value.isUndefined()) continue;
+            static const QRegularExpression expression(QStringLiteral("\\{[\\{%#]"));
+            const QStringList templateFields{"visible", "caption", "icon", "iconColor", "label", "decimals",
+                                              "gaugeMin", "gaugeMax", "warningThreshold"};
+            if (value.isString() && expression.match(value.toString()).hasMatch()) {
+                if (!templateFields.contains(it.key()) || value.toString().size() > 1024)
+                    return fail(QString("Invalid template for settings.%1.").arg(it.key()));
+                continue;
+            }
             if (it.key() == "followEntityName" && !value.isBool())
                 return fail("Use true, false or null for settings.followEntityName.");
             if ((it.value().isBool() && !value.isBool()) || (it.value().isString() && !value.isString()))
                 return fail(QString("Enter %1 for settings.%2.").arg(it.value().isBool() ? "true or false" : "text", it.key()));
-            if ((it.key() == "gaugeMin" || it.key() == "gaugeMax") && !value.isDouble())
+            if (it.key() == "decimals" && (!value.isDouble() || value != QJsonValue(value.toInt())
+                    || value.toInt() < 0 || value.toInt() > 6))
+                return fail("Use 0 through 6 decimal places.");
+            if ((it.key() == "gaugeMin" || it.key() == "gaugeMax" || it.key() == "warningThreshold") && !value.isDouble())
                 return fail(QString("Enter a number or null for settings.%1.").arg(it.key()));
             if (it.key() == "panDurationMs" && (!value.isDouble() || value != QJsonValue(value.toInt())
                     || value.toInt() < 100 || value.toInt() > 3000))

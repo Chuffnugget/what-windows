@@ -22,7 +22,7 @@ Item {
             board.goHome(widgetIdKey, true);
     }
 
-    readonly property string label: {
+    property string label: {
         const revision = board ? board.layoutRevision : 0;
         return board ? board.homeLabelFor(widgetIdKey) : qsTr("Home");
     }
@@ -49,6 +49,7 @@ Item {
             visible: opacity > 0
             Behavior on opacity { NumberAnimation { duration: 120 } }
             text: root.label
+            textFormat: Text.PlainText
             font.pixelSize: Theme.fontBody
             font.weight: Font.DemiBold
             color: Theme.ink

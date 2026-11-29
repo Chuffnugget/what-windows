@@ -161,6 +161,8 @@ ColumnLayout {
         onActivated: index => editor.patch("action", Object.assign({}, editor.actionBinding, {field: choices[index].name, data:{}}))
     }
     ActionFields {
+        templateBridge: editor.bridge
+        templateHome: editor.actionBinding.installationId || ""
         visible: !editor.candidate && !!editor.descriptor.id && !editor.actionBinding.reviewRequired
         Layout.fillWidth: true
         contextKey: [editor.widgetId, editor.board?._activeProfileName, Bindings.key(editor.actionBinding), editor.actionBinding.service, editor.actionBinding.variant].join("/")

@@ -91,6 +91,7 @@ Item {
     property string modelId: ""
 
     property string title: "Widget"
+    property string caption: ""
     property string homeLabel: ""
     property string iconName: ""
     property color iconColor: accent
@@ -352,6 +353,22 @@ Item {
             z: 12
         }
 
+        Text {
+            id: captionLabel
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.topMargin: card.headerHeight + Theme.spaceS
+            anchors.leftMargin: Theme.spaceM
+            anchors.rightMargin: Theme.spaceM
+            visible: !card.compactNavigation && !card.collapsed && !!card.caption
+            text: card.caption
+            textFormat: Text.PlainText
+            color: Theme.secondary
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontCaption
+            elide: Text.ElideRight
+        }
         Item {
             id: contentHost
             objectName: "cardContentHost"
@@ -359,6 +376,7 @@ Item {
             anchors.right: parent.right
             anchors.top: parent.top
             anchors.topMargin: card.compactNavigation ? 0 : card.headerHeight + Theme.spaceS
+                + (captionLabel.visible ? captionLabel.implicitHeight + Theme.spaceXs : 0)
             anchors.bottom: parent.bottom
             anchors.leftMargin: 12
             anchors.rightMargin: card.compactNavigation && !card.iconOnly ? 42 : 12

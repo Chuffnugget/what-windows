@@ -55,6 +55,7 @@
 #include <QApplication>
 #include <QDesktopServices>
 #include <QClipboard>
+#include <QHostInfo>
 #include <QColorDialog>
 #include <QPushButton>
 #include <QToolButton>
@@ -125,11 +126,12 @@ class ControllerTests : public QObject {
     }
 
     // Other desktop apps can briefly lock the shared Windows clipboard. Retry
-    // writes with event processing between attempts; callers still verify the text.
-    bool writeClipboardWithRetry(const std::function<void()> &write) {
+    // writes with event processing between attempts. Some platforms provide
+    // a working clipboard without reporting an owner.
+    bool writeClipboardWithRetry(const QString &expected, const std::function<void()> &write) {
         return QTest::qWaitFor([&] {
             write();
-            return QApplication::clipboard()->ownsClipboard();
+            return QApplication::clipboard()->text() == expected;
         }, 3000);
     }
 
@@ -599,7 +601,7 @@ private slots:
         for (int i = 0; i < 2; ++i) {
             QTRY_VERIFY(find(inbox[i], "type", "hello")["desktop_v1"].toBool());
             QVERIFY(!desktop.installations().at(i).toMap()["supported"].toBool());
-            post(i, {{"type", "desktop_ready"}, {"web_url", i ? "file:///tmp" : "https://home.example"}});
+            post(i, {{"type", "desktop_ready"}, {"widget_templates", i == 0}, {"web_url", i ? "file:///tmp" : "https://home.example"}});
             QTRY_VERIFY(desktop.installations().at(i).toMap()["supported"].toBool());
         }
         QTRY_VERIFY(desktop.installations().first().toMap()["webAvailable"].toBool());
@@ -609,17 +611,23 @@ private slots:
         const auto first = desktop.watch(houses[0], binding).value("handle").toString();
         const auto duplicate = desktop.watch(houses[0], binding).value("handle").toString();
         const auto second = desktop.watch(houses[1], binding).value("handle").toString();
+        const QVariantMap expression{{"template", "{{ states('light.kitchen') }}"}};
+        QVERIFY(!desktop.watch(houses[0], expression).value("handle").toString().isEmpty());
+        QVERIFY(desktop.watch(houses[1], expression).isEmpty());
         QVERIFY(!first.isEmpty() && !duplicate.isEmpty() && !second.isEmpty());
         QString subscriptions[2];
         for (int i = 0; i < 2; ++i) {
             QTRY_VERIFY(!find(inbox[i], "op", "subscribe").isEmpty());
             const auto subscription = find(inbox[i], "op", "subscribe");
-            QCOMPARE(subscription["bindings"].toArray().size(), 1);
+            QCOMPARE(subscription["bindings"].toArray().size(), i ? 1 : 2);
             subscriptions[i] = subscription["id"].toString();
             auto reading = QJsonObject::fromVariantMap(binding);
             reading["state"] = i ? "off" : "on";
-            post(i, {{"type", "desktop_result"}, {"id", subscriptions[i]}, {"ok", true}, {"rows", QJsonArray{reading}}});
+            QJsonArray rows{reading};
+            if (!i) rows.append(QJsonObject{{"template_id", desktop.bindingKey(expression)}, {"available", true}, {"state", "Kitchen"}});
+            post(i, {{"type", "desktop_result"}, {"id", subscriptions[i]}, {"ok", true}, {"rows", rows}});
         }
+        QTRY_COMPARE(desktop.state(houses[0], expression)["state"].toString(), "Kitchen");
         QTRY_COMPARE(desktop.state(houses[0], binding)["state"].toString(), "on");
         QTRY_COMPARE(desktop.state(houses[1], binding)["state"].toString(), "off");
         const auto action = desktop.act(houses[0], binding, "light.turn_off", {});
@@ -929,9 +937,22 @@ private slots:
                     previous = command;
                     if (command == "desktop-camera") {
                         const QString id(32, 'b');
+                        const auto readyForTemplates = [&] {
+                            for (const auto &entry : desktop.installations()) {
+                                const auto home = entry.toMap();
+                                if (home.value("id").toString() == id)
+                                    return home.value("templates").toBool();
+                            }
+                            return false;
+                        };
+                        QTRY_VERIFY_WITH_TIMEOUT(readyForTemplates(), 10000);
                         const QVariantMap binding{{"entity_id", "camera.fixture"}};
                         const auto handle = desktop.watch(id, binding).value("handle").toString();
                         QVERIFY(!handle.isEmpty());
+                        const QVariantMap expression{{"template", "{{ states('camera.fixture') }}"}};
+                        const auto templateHandle = desktop.watch(id, expression).value("handle").toString();
+                        QVERIFY(!templateHandle.isEmpty());
+                        QTRY_COMPARE(desktop.state(id, expression)["state"].toString(), "Fixture template");
                         QTRY_COMPARE(desktop.state(id, binding)["state"].toString(), "streaming");
                         const auto request = desktop.detail(id, binding, "camera", {});
                         QTRY_COMPARE_WITH_TIMEOUT(replies.size(), 1, 10000);
@@ -940,7 +961,13 @@ private slots:
                         const auto image = replies.first()[2].toMap()["data"].toMap()["image"].toString();
                         const auto expected = QStringLiteral("data:image/jpeg;base64,") + QString(131072, 'a');
                         QVERIFY2(image == expected, "The signed camera payload from the current epoch must arrive intact.");
+                        const auto actionId = desktop.actWithTemplates(id, {{"entity_id", "input_number.level"}},
+                            "input_number.set_value", {}, {{"value", "{{ states('sensor.level') | int }}"}});
+                        QTRY_COMPARE_WITH_TIMEOUT(replies.size(), 2, 10000);
+                        QCOMPARE(replies.last()[0].toString(), actionId);
+                        QVERIFY(replies.last()[1].toBool());
                         desktop.unwatch(handle);
+                        desktop.unwatch(templateHandle);
                         QFile verified(fixture + ".desktop-verified");
                         QVERIFY(verified.open(QIODevice::WriteOnly));
                         verified.write("verified");
@@ -3594,6 +3621,64 @@ private slots:
         QCOMPARE(decoded.values["sources/wifi"], QJsonValue(false));
     }
 
+    void portableBrokerSettingsRequireLocalCredentials() {
+        QTemporaryDir dir;
+        QSettings local(dir.filePath("settings.yaml"), SettingsStore::format());
+        const QString id(32, 'a'), removedId(32, 'b');
+        const QString prefix = "connections/credentials/";
+        const QVariantMap credentials{{"token", QByteArray("local-pairing")}, {"password", QByteArray("local-password")}};
+        const QJsonObject mqtt{{"host", "broker.example"}, {"port", 8883}, {"tls", true}, {"scope", "local"},
+                               {"username", "sample"}, {"ca", "private-ca"}, {"certificate", "private-cert"}, {"key", "private-key"}};
+        const QJsonObject home{{"id", id}, {"name", "Home"}, {"type", "mqtt"}, {"enabled", true},
+                               {"controls", false}, {"url", ""}, {"mqtt", mqtt}};
+        local.setValue(prefix + id, credentials);
+        local.setValue(prefix + removedId, credentials);
+        local.setValue("connections/installations", QVariantList{home.toVariantMap()});
+        const auto exported = ConfigurationFile::encode(ConfigurationFile::snapshot(local));
+        QVERIFY(!exported.contains("private-"));
+        QVERIFY(!exported.contains("local-password"));
+        // A version-one export from an older WHAT installation can still contain paths.
+        const auto older = ConfigurationFile::encode({{"connections/installations", QJsonArray{home}}});
+        QVERIFY(ConfigurationFile::write(local.fileName() + ".import.yaml", older).isEmpty());
+        QVERIFY(ConfigurationFile::applyPending(local).startsWith("Configuration imported."));
+        const auto imported = local.value("connections/installations").toList().first().toMap();
+        QVERIFY(!imported.value("enabled").toBool());
+        for (const auto key : {"ca", "certificate", "key"})
+            QVERIFY(imported.value("mqtt").toMap().value(key).toString().isEmpty());
+        QCOMPARE(local.value(prefix + id).toMap().value("token"), credentials.value("token"));
+        QVERIFY(!local.value(prefix + id).toMap().contains("password"));
+        QVERIFY(!local.contains(prefix + removedId));
+    }
+
+    void savedMqttPasswordFollowsBrokerIdentity() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        auto home = local.installations().first().toMap();
+        home["type"] = "mqtt";
+        home["enabled"] = false;
+        QVariantMap mqtt{{"host", "example.invalid"}, {"port", 8883}, {"tls", true}, {"scope", "local"},
+                         {"username", "fixture"}, {"ca", ""}, {"certificate", ""}, {"key", ""}};
+        const auto key = "connections/credentials/" + home.value("id").toString();
+        const auto pairing = local.settings.value(key).toMap().value("token");
+        const QVariantMap changes{{"host", "new.example.invalid"}, {"port", 1884}, {"tls", false}, {"username", "new"}};
+        for (auto it = changes.cbegin(); it != changes.cend(); ++it) {
+            home["mqtt"] = mqtt;
+            QVERIFY(local.saveInstallation(home, "local-password"));
+            auto renamedHost = mqtt;
+            renamedHost["host"] = "EXAMPLE.INVALID";
+            home["mqtt"] = renamedHost;
+            QVERIFY(local.saveInstallation(home));
+            QVERIFY(local.settings.value(key).toMap().contains("password"));
+            auto changed = mqtt;
+            changed[it.key()] = it.value();
+            home["mqtt"] = changed;
+            QVERIFY(local.saveInstallation(home));
+            QVERIFY(!local.settings.value(key).toMap().contains("password"));
+            QCOMPARE(local.settings.value(key).toMap().value("token"), pairing);
+        }
+    }
+
     void configurationRejectsUnsafeOrInvalidInput() {
         for (const auto &values : QList<QJsonObject>{
                  {{"token", "injected"}},
@@ -4143,6 +4228,33 @@ private slots:
         QCOMPARE(local.catalog.value("win_b").value("value").toInt(), 4);
     }
 
+    void scopedPollsWithHistoricalNetworkReadings() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        ++local.collectionGeneration;
+        local.catalog.clear();
+        for (int i = 0; i < 9000; ++i) {
+            const auto id = QString("win_net_%1_received").arg(i);
+            local.catalog.insert(id, {{"id", id}, {"source", "windows"}, {"available", false},
+                                      {"value", QJsonValue::Null}});
+        }
+        const QString meter = "win_opt_audio_levels_test";
+        const auto scope = OptionalWindows::scopeForId(meter);
+        const QString adapter = "win_net_current_received";
+        local.mergeReadings("windows", {row(adapter, 42)}, 1);
+        local.mergeReadings("windows", {row(meter, 7)}, scope);
+        QBENCHMARK_ONCE {
+            for (int i = 0; i < 20; ++i)
+                local.mergeReadings("windows", {row(meter, i)}, scope);
+        }
+        QCOMPARE(local.catalog.value(adapter).value("value").toInt(), 42);
+        QCOMPARE(local.reportedReadingIds.value("windows"), QSet<QString>({adapter, meter}));
+        QCOMPARE(local.catalog.value(meter).value("value").toInt(), 19);
+        local.mergeReadings("windows", {}, scope);
+        QVERIFY(local.catalog.value(meter).value("value").isNull());
+        QCOMPARE(local.catalog.size(), 9002);
+    }
+
     void preparedReadingsPreserveConcurrentChanges() {
         QTemporaryDir dir;
         Controller local(dir.path(), true);
@@ -4175,8 +4287,8 @@ private slots:
         QVERIFY(!local.catalog.value("hw_missing")["available"].toBool());
         QVERIFY(local.catalog.value("hw_missing")["value"].isNull());
         QCOMPARE(local.catalog.size(), 5);
-        QCOMPARE(local.catalogSourceIds.value("hwinfo"), QSet<QString>({"hw_a", "hw_missing", "hw_new"}));
-        QCOMPARE(local.catalogSourceIds.value("coretemp"), QSet<QString>({"core_new"}));
+        QCOMPARE(local.reportedReadingIds.value("hwinfo"), QSet<QString>({"hw_a", "hw_new"}));
+        QCOMPARE(local.reportedReadingIds.value("coretemp"), QSet<QString>({"core_new"}));
     }
 
     void preparedReadingsRespectConcurrentCapacityLimit() {
@@ -4196,8 +4308,72 @@ private slots:
         QCOMPARE(local.catalog.size(), 9990);
         QVERIFY(local.catalog.contains("win_last_slot"));
         QVERIFY(!local.catalog.contains("hw_new"));
-        QVERIFY(!local.catalogSourceIds.value("hwinfo").contains("hw_new"));
+        QVERIFY(!local.reportedReadingIds.value("hwinfo").contains("hw_new"));
         QVERIFY(!local.selected.contains("hw_new"));
+    }
+
+    void fullCatalogReclaimsOnlyUnconfiguredHistory() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        ++local.collectionGeneration;
+        local.catalog.clear();
+        local.selected = {"keep_share"};
+        local.favourites = {"keep_favourite"};
+        local.publishingPolicies = {{"keep_policy", QJsonObject{{"scope", 1}}}};
+        QVariantList iconRows;
+        for (const auto &id : {"keep_tray", "keep_taskbar"})
+            iconRows.append(QVariantMap{{"id", id}, {"name", id}, {"available", false}});
+        local.sensorTray->setReadings(iconRows);
+        local.sensorTray->add("keep_tray");
+        local.sensorTray->taskbarIcons()->addSelected({"keep_taskbar"});
+        const QStringList protectedIds{"keep_share", "keep_favourite", "keep_policy", "keep_tray", "keep_taskbar"};
+        for (const auto &id : protectedIds)
+            local.catalog.insert(id, {{"id", id}, {"source", "windows"}, {"available", false}, {"value", QJsonValue::Null}});
+        local.catalog.insert("old_adapter", {{"source", "windows"}, {"available", false}, {"value", QJsonValue::Null}});
+        for (int n = 0; local.catalog.size() < 9990; ++n)
+            local.catalog.insert(QString("live_%1").arg(n), {{"source", "windows"}, {"value", n}, {"available", true}});
+        local.mergeReadings("hwinfo", {row("new_device", 42)});
+        QVERIFY(local.catalog.contains("new_device"));
+        QVERIFY(!local.catalog.contains("old_adapter"));
+        QCOMPARE(local.catalog.size(), 9990);
+        local.mergeReadings("coretemp", {row("other_device", 45)});
+        QCOMPARE(local.catalogRejected.value("coretemp").value(0), 1);
+        const auto revision = local.catalogMetadataRevision;
+        local.mergeReadings("coretemp", {row("other_device", 46)});
+        QCOMPARE(local.catalogMetadataRevision, revision);
+        local.mergeReadings("hwinfo", {});
+        local.mergeReadings("coretemp", {row("other_device", 47)});
+        QCOMPARE(local.catalogRejected.value("coretemp").value(0), 0);
+        QCOMPARE(local.catalog.value("other_device").value("value").toInt(), 47);
+        for (const auto &id : protectedIds)
+            QVERIFY2(local.catalog.contains(id), qPrintable(id));
+    }
+
+    void reconnectionsAreCountedPerInstallation() {
+        NetworkWorker worker;
+        QSignalSpy changes(&worker, &NetworkWorker::reconnectionsChanged);
+        worker.recordAuthentication("one");
+        worker.recordAuthentication("two");
+        QCOMPARE(changes.size(), 0);
+        worker.recordAuthentication("one");
+        worker.recordAuthentication("two");
+        QCOMPARE(changes.size(), 2);
+        QCOMPARE(changes.last().first().toULongLong(), 2ull);
+    }
+
+    void readingFreshnessTracksWindowsPollInterval() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.sampleTimer.setInterval(60000);
+        for (const int familyMinimum : {30000, 45000, 120000}) {
+            QVERIFY(!local.collectionReadingFresh(-1, familyMinimum));
+            QVERIFY(local.collectionReadingFresh(59999, familyMinimum));
+            QVERIFY(local.collectionReadingFresh(119999, familyMinimum));
+            QVERIFY(!local.collectionReadingFresh(180000, familyMinimum));
+        }
+        local.sampleTimer.setInterval(1000);
+        QVERIFY(!local.collectionReadingFresh(30000, 30000));
+        QVERIFY(local.collectionReadingFresh(30000, 45000));
     }
 
     void sensorValueUpdatesDoNotInvalidateMetadata() {
@@ -7882,7 +8058,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!local.diagnosticReportBusy(), 5000);
         QVERIFY(local.diagnosticReport().contains("DISCOVERED SENSOR TREE"));
         QVERIFY(!local.diagnosticReport().contains(local.token));
-        QVERIFY2(writeClipboardWithRetry([&] { local.copyDiagnostics(); }),
+        QVERIFY2(writeClipboardWithRetry(local.diagnosticReport(), [&] { local.copyDiagnostics(); }),
                  "Windows clipboard remained unavailable for diagnostic copying");
         QCOMPARE(QApplication::clipboard()->text(), local.diagnosticReport());
     }
@@ -11008,7 +11184,7 @@ private slots:
         const auto frozen = log->property("displayedText").toString();
         log->setProperty("sourceText", lines + "Paused arrival\n");
         QCOMPARE(log->property("displayedText").toString(), frozen);
-        QVERIFY2(writeClipboardWithRetry([&] { local.copyLogSnapshot(frozen); }),
+        QVERIFY2(writeClipboardWithRetry(frozen, [&] { local.copyLogSnapshot(frozen); }),
                  "Windows clipboard remained unavailable for log copying");
         QCOMPARE(QApplication::clipboard()->text(), frozen);
         log->setProperty("paused", false);
@@ -11517,10 +11693,38 @@ private slots:
         QVERIFY(instructions->property("text").toString().contains("Choose MQTT"));
         const auto credentials = local.settings.value("connections/credentials/" + secondId).toMap();
         const auto token = QString::fromLatin1(unprotectSecret(credentials["token"].toByteArray()));
-        QVERIFY(writeClipboardWithRetry([&] { QMetaObject::invokeMethod(copy, "clicked"); }));
-        QVERIFY(QApplication::clipboard()->text().contains("Installation: Second House"));
-        QVERIFY(QApplication::clipboard()->text().contains("Token: " + token));
-        QVERIFY(QApplication::clipboard()->text().contains("Device ID: " + local.deviceId));
+        const auto expectedPairing = QStringList{
+            "WHAT: " + QHostInfo::localHostName(), "Installation: Second House",
+            "IP: " + local.info()["addresses"].toString(), "Port: " + QString::number(local.activePort),
+            "Token: " + token, "SHA-256 fingerprint: " + local.fingerprint, "Device ID: " + local.deviceId
+        }.join('\n');
+        QVERIFY(writeClipboardWithRetry(expectedPairing, [&] { QMetaObject::invokeMethod(copy, "clicked"); }));
+        {
+            const auto key = "connections/credentials/" + secondId;
+            auto damaged = credentials;
+            damaged["token"] = QByteArrayLiteral("unreadable credential");
+            local.settings.setValue(key, damaged);
+            const auto previous = QApplication::clipboard()->text();
+            QVERIFY(!local.copyInstallationToken(secondId));
+            QVERIFY(QMetaObject::invokeMethod(copy, "clicked"));
+            QCOMPARE(window->property("feedback").toString(), local.installationError());
+            QVERIFY(local.installationError().contains("Replace Token"));
+            QVERIFY(QApplication::clipboard()->text() == previous);
+            local.settings.setValue(key, credentials);
+        }
+
+        auto *copyFingerprint = window->findChild<QObject *>("pairingCopyFingerprint");
+        QVERIFY(copyFingerprint);
+        QTRY_VERIFY(!local.fingerprint.isEmpty());
+        const auto fingerprint = local.fingerprint;
+        QVERIFY(writeClipboardWithRetry(fingerprint, [&] { QMetaObject::invokeMethod(copyFingerprint, "clicked"); }));
+        QCOMPARE(window->property("feedback").toString(), "Certificate fingerprint copied");
+        local.fingerprint.clear();
+        QVERIFY(QMetaObject::invokeMethod(copyFingerprint, "clicked"));
+        QCOMPARE(window->property("feedback").toString(), local.installationError());
+        QVERIFY(local.installationError().contains("not available"));
+        QVERIFY(QApplication::clipboard()->text() == fingerprint);
+        local.fingerprint = fingerprint;
 
         QVERIFY(QMetaObject::invokeMethod(edit, "clicked"));
         QCOMPARE(editor->property("installationId").toString(), secondId);
@@ -13408,8 +13612,8 @@ private slots:
         }
         const qreal labelWidth = copyLabel->width();
         const qreal labelX = copyLabel->x();
-        QVERIFY(writeClipboardWithRetry([&] { QMetaObject::invokeMethod(copy, "clicked"); }));
-        QCOMPARE(QApplication::clipboard()->text(), QString("sensor.my_actual_renamed_temperature"));
+        QVERIFY(writeClipboardWithRetry("sensor.my_actual_renamed_temperature",
+                                       [&] { QMetaObject::invokeMethod(copy, "clicked"); }));
         QVERIFY(copy->property("copied").toBool());
         QCOMPARE(copyLabel->property("text").toString(), QString::fromUtf8("✓ Copied"));
         QCOMPARE(copyLabel->width(), labelWidth);

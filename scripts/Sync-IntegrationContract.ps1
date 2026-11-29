@@ -1,10 +1,19 @@
 [CmdletBinding()]
 param([string]$IntegrationRoot = (Join-Path (Split-Path $PSScriptRoot -Parent) '../what-integration'))
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/Release.Common.ps1"
 $IntegrationRoot = [IO.Path]::GetFullPath($IntegrationRoot)
 $destination = Join-Path (Split-Path $PSScriptRoot -Parent) 'tests/integration_contract'
 $files = @(
     'custom_components/what/api.py',
+    'custom_components/what/const.py',
+    'custom_components/what/coordinator.py',
+    'custom_components/what/connection_health.py',
+    'custom_components/what/connection_info.py',
+    'custom_components/what/device_groups.py',
+    'custom_components/what/entity_cleanup.py',
+    'custom_components/what/entity_maintenance.py',
+    'custom_components/what/remote.py',
     'custom_components/what/mqtt_transport.py',
     'custom_components/what/protocol.py',
     'custom_components/what/custom_protocol.py',
@@ -14,6 +23,9 @@ $files = @(
     'custom_components/what/icue_protocol.py',
     'custom_components/what/icue_automation_protocol.py',
     'tests/test_protocol.py',
+    'tests/test_remote.py',
+    'tests/test_mqtt_transport.py',
+    'tests/test_multiple_installations.py',
     'tests/test_live_app.py'
 )
 foreach ($file in $files) {
@@ -22,7 +34,8 @@ foreach ($file in $files) {
 $hashes = [ordered]@{}
 foreach ($file in $files) {
     New-Item -ItemType Directory -Path (Split-Path "$destination/$file" -Parent) -Force | Out-Null
-    Copy-Item -LiteralPath "$IntegrationRoot/$file" -Destination "$destination/$file" -Force
+    $source = Read-IntegrationContractSource "$IntegrationRoot/$file"
+    [IO.File]::WriteAllText("$destination/$file", $source, [Text.UTF8Encoding]::new($false))
     $hashes[$file] = (Get-FileHash -LiteralPath "$destination/$file" -Algorithm SHA256).Hash
 }
 @{ source = 'what-integration'; files = $hashes } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 "$destination/source.json"

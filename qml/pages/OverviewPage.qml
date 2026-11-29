@@ -150,8 +150,8 @@ DragScrollView {
                     enabled: !!overviewScroll.status.fingerprint && !overviewScroll.status.certificateBusy
                     ToolTip.text: "Copy the current fingerprint for this PC's existing WHAT entry in Home Assistant."
                     onClicked: {
-                        controller.copyFingerprint();
-                        overviewScroll.notification("Certificate fingerprint copied");
+                        overviewScroll.notification(controller.copyFingerprint()
+                            ? "Certificate fingerprint copied" : controller.installationError);
                     }
                 }
             }

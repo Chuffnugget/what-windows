@@ -32,15 +32,18 @@ const WidgetCatalogue &catalogue() {
 }
 
 bool validBindings(const QJsonObject &settings) {
-    for (const auto *key : {"action", "display"}) {
+    for (const auto *key : {"action", "display", "templateHome"}) {
         const auto value = settings.value(key);
         if (value.isUndefined()) continue;
         if (!value.isObject()) return false;
         const auto binding = value.toObject();
         for (const auto *field : {"installationId", "installationName", "sourceSlot", "sourceName",
-                                  "entityId", "registryId", "service"}) {
+                                  "entityId", "registryId", "service", "variant", "field", "attribute"}) {
             const auto v = binding.value(field);
             if (!v.isUndefined() && (!v.isString() || v.toString().size() > 512)) return false;
+            if (QLatin1StringView(field) != "installationName" && QLatin1StringView(field) != "sourceName"
+                && (v.toString().contains("{{") || v.toString().contains("{%") || v.toString().contains("{#")))
+                return false;
         }
         if (binding.contains("reviewRequired") && !binding["reviewRequired"].isBool()) return false;
         if (binding.contains("data") && !binding["data"].isObject()) return false;
@@ -100,7 +103,7 @@ QJsonObject portableBindings(QJsonObject profile) {
         const bool displayCanControl = kind == "HaLight" || kind == "HaEntity";
         auto settings = widget["settings"].toObject();
         bool changed = false;
-        for (const auto *role : {"display", "action"}) {
+        for (const auto *role : {"display", "action", "templateHome"}) {
             if (!settings.value(role).isObject()) continue;
             auto binding = settings.value(role).toObject();
             if (QLatin1StringView(role) == "action" && binding.isEmpty() && displayCanControl) {
@@ -127,7 +130,7 @@ QJsonObject portableBindings(QJsonObject profile) {
             if (QLatin1StringView(role) == "action") {
                 binding.remove("data"); // Script parameters can include private text and codes.
                 binding["reviewRequired"] = true;
-            } else if (displayCanControl) {
+            } else if (displayCanControl && QLatin1StringView(role) == "display") {
                 // Re-selecting the entity confirms the control target on its remapped home.
                 binding["reviewRequired"] = true;
             }
@@ -187,6 +190,8 @@ bool DesktopArchive::validProfileName(const QString &name) {
     return safeName(name, maximumProfileNameLength);
 }
 bool DesktopArchive::validWidgetBindings(const QString &kind, const QJsonObject &settings) {
+    if (settings.contains("templateHome") && !validBindings({{"templateHome", settings["templateHome"]}}))
+        return false;
     return !kind.startsWith("Ha") || !catalogue().kinds.contains(kind) || validBindings(settings);
 }
 
@@ -213,7 +218,7 @@ QVariantList DesktopArchive::importSources(const QJsonObject &profile) {
     QHash<QString, qsizetype> lookup;
     for (const auto &item : profile["widgets"].toArray()) {
         const auto widget = item.toObject();
-        for (const auto *role : {"display", "action"}) {
+        for (const auto *role : {"display", "action", "templateHome"}) {
             const auto binding = widget["settings"].toObject().value(role).toObject();
             const auto slot = binding.value("sourceSlot").toString();
             if (slot.isEmpty()) continue;
@@ -248,7 +253,7 @@ QJsonObject DesktopArchive::remapImportedProfile(QJsonObject profile, const QVar
     for (qsizetype i = 0; i < widgets.size(); ++i) {
         auto widget = widgets[i].toObject();
         auto settings = widget["settings"].toObject();
-        for (const auto *role : {"display", "action"}) {
+        for (const auto *role : {"display", "action", "templateHome"}) {
             if (!settings.value(role).isObject()) continue;
             auto binding = settings.value(role).toObject();
             const auto slot = binding.value("sourceSlot").toString();

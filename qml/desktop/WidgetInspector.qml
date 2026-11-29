@@ -79,9 +79,13 @@ Item {
                 objectName: "inspectorTitle"
                 Layout.fillWidth: true
                 text: panel.widget ? panel.widget.title : ""
-                maximumLength: 100
+                maximumLength: 1024
                 onEditingFinished: if (canCommit(panel.board) && text.trim() !== panel.widget.title)
                     panel.board.updateWidgetTitle(editingTarget, text)
+            }
+            WidgetTemplateEditor {
+                Layout.fillWidth: true
+                board: panel.board
             }
             Loader {
                 id: entityInspectorLoader

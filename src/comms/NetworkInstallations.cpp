@@ -192,6 +192,13 @@ void NetworkWorker::updateInstallationState(QVariantMap changes) {
     owner->aggregateInstallationState();
 }
 
+void NetworkWorker::recordAuthentication(const QString &id) {
+    if (authenticatedInstallations.contains(id))
+        emit reconnectionsChanged(++repeatConnections);
+    else
+        authenticatedInstallations.insert(id);
+}
+
 void NetworkWorker::aggregateInstallationState() {
     int count = 0;
     quint64 total = 0;

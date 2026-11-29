@@ -427,11 +427,13 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
                 log(serverStatus);
                 emit changed();
             });
-    connect(&server, &NetworkService::clientCount, this, [this](int count, quint64 total) {
+    connect(&server, &NetworkService::reconnectionsChanged, this, [this](quint64 total) {
+        repeatConnections = total;
+    });
+    connect(&server, &NetworkService::clientCount, this, [this](int count) {
         if (clientCount > 0 && count == 0)
             connectionWaitingSince = QDateTime::currentMSecsSinceEpoch();
         clientCount = count;
-        connections = total;
         log(QString("Home Assistant clients: %1").arg(count));
         emit changed();
     });
@@ -1080,8 +1082,15 @@ void Controller::copyToken() {
         copyInstallationToken(id);
 }
 
-void Controller::copyFingerprint() {
-    QApplication::clipboard()->setText(fingerprint);
+bool Controller::copyFingerprint() {
+    if (fingerprint.isEmpty())
+        installationFailure = "The certificate fingerprint is not available yet.";
+    else if (copyTextToClipboard(fingerprint))
+        return true;
+    else
+        installationFailure = "Windows could not copy the certificate fingerprint to the clipboard. Try again.";
+    emit installationsChanged();
+    return false;
 }
 
 void Controller::renewCertificate() {

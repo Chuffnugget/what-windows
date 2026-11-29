@@ -16,7 +16,7 @@ Item {
         return targetTitle();
     }
     readonly property bool iconOnly: widgetSettings && widgetSettings.iconOnly === true
-    readonly property string label: {
+    property string label: {
         const revision = board ? board.layoutRevision : 0;
         const picking = root.picking;
         return board ? board.jumpLabelFor(widgetIdKey) : qsTr("Choose destination");
@@ -68,6 +68,7 @@ Item {
             visible: opacity > 0
             Behavior on opacity { NumberAnimation { duration: 120 } }
             text: root.label
+            textFormat: Text.PlainText
             font.pixelSize: Theme.fontBody
             font.weight: Font.DemiBold
             color: root.destinationTitle.length || root.picking ? Theme.ink : Theme.secondary

@@ -136,23 +136,23 @@ must have working `host-qmake.bat`, `host-qtpaths.bat` and `qt.toolchain.cmake`.
 Set `Arm64Qt` in `release.local.json` if it is not beside the x64 kit.
 
 ```powershell
-./scripts/Prepare-Arm64OpenSSL.ps1
+./scripts/Prepare-OpenSSL.ps1 -Architecture arm64
 ./scripts/Build-Release.ps1 -Architecture arm64
 ```
 
-Build-All automatically runs the preparation script when the project-local
-ARM64 OpenSSL dependency is missing or incomplete, including after clearing
-`build`. You only need the explicit preparation command when running the stages
-separately. It builds pinned OpenSSL 3.5.9 using verified OpenSSL source and
+Build-All and Build-Release prepare pinned OpenSSL 3.5.9 for each requested
+architecture under `build/dependencies/openssl-x64` or `openssl-arm64`.
+To prepare the SDK alone, run the command above with `x64` or `arm64`.
+The script uses verified OpenSSL source and
 portable Strawberry Perl downloads under `build/dependencies`, without installing
 global tools. Windows `tar` extracts only the Perl runtime; Strawberry's bundled
 GCC tools are not needed. Interrupted extractions are retried on the next run.
 Later builds reuse the completed dependency.
 
-Alternatively set `Arm64OpenSSLRoot` to a native MSVC OpenSSL 3 installation with
-headers, import libraries and ARM64 DLLs. An incomplete override stops the build;
-the script does not replace it. Signing uses the existing x64 host OpenSSL tool,
-never the ARM64 executable.
+To use an existing SDK, set `OpenSSLRoot` for x64 or `Arm64OpenSSLRoot` for ARM64.
+Supply matching MSVC headers, import libraries and OpenSSL 3.5 LTS DLLs at patch
+level 3.5.9 or newer. The x64 SDK also supplies the host `openssl.exe`.
+Clear an obsolete override to use the project-local SDK.
 
 Cross builds produce a portable runtime and test executables, and verify every
 deployed EXE/DLL's architecture. On an x64 host, the scripts print the staging
@@ -201,8 +201,8 @@ under emulation stay on the x64 update channel until manually replaced.
   Concurrent and Test, plus CMake and Ninja.
 - Visual Studio 2022 17.14+ or Visual Studio 2026, with the C++ desktop workload
   and Windows SDK. The SDK must include RC, MakeAppx and SignTool.
-- Qt's OpenSSL 3 toolkit for Windows x64. Other MSVC OpenSSL builds need headers,
-  import libraries, runtime DLLs and `openssl.exe`.
+- Build-All prepares the release OpenSSL SDKs automatically. For an existing SDK,
+  use the overrides above.
 - Native Windows Python 3.12+ for the integration contract tests.
 
 Detection searches `D:\Qt`, `C:\Qt`, the user-profile Qt directory and standard
@@ -236,8 +236,8 @@ and waits for it to save before starting. Use `--data-dir <directory>` to run a
 separate development profile alongside your usual session. When Qt Creator needs
 to relink WHAT.exe, it first closes any copy running from that build directory.
 
-Set `OPENSSL_ROOT_DIR` in Qt Creator's initial CMake configuration to Qt's
-`Tools/OpenSSLv3/Win_x64` directory. MSYS2 OpenSSL headers cannot be used with
+Set `OPENSSL_ROOT_DIR` in Qt Creator's initial CMake configuration to the prepared
+`build/dependencies/openssl-x64` directory. MSYS2 OpenSSL headers cannot be used with
 MSVC. When switching OpenSSL installations, clear cached `OPENSSL_*`,
 `LIB_EAY_*` and `SSL_EAY_*` entries before reconfiguring.
 
@@ -299,14 +299,16 @@ It runs on pushes to `main`, pull requests targeting `main`, version tags and
 manual dispatch. CI builds both x64 and ARM64 with Qt 6.11.2 MSVC2022. The x64
 build runs its tests; ARM64 is cross-compiled and its runtime remains untested.
 CI uses the pinned aqt installer and `scripts/aqt_qt611.py` to locate both kits.
-Qt, x64 OpenSSL and Ninja archives are
+Qt and Ninja archives are
 extracted with the runner's existing 7-Zip through aqt's `--external` option.
 `scripts/aqt-ci.ini` limits installation to one worker because parallel extraction
 can fail when archives create the same directory on Windows. aqt still verifies
 the archive checksums.
 
-The x64 kit supplies the host tools for ARM64. CI uses the same ARM64 OpenSSL
-preparation script as local Build-All and caches the resulting dependency.
+The x64 kit supplies the host tools for ARM64. CI uses the same OpenSSL
+preparation script as local Build-All and caches both SDKs. Native runtime
+validation runs the direct integration contract and the real-broker single-home
+and multi-home MQTT fixtures before packaging.
 
 Repository settings are separate from Git. When moving to a new repository,
 create an empty `ci` environment and a `release` environment restricted to tags

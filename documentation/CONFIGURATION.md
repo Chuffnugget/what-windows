@@ -53,7 +53,9 @@ Defaults that have never been explicitly saved may be absent. Sensor IDs refer t
 
 The file excludes passwords, pairing tokens, device identity, TLS keys, signing identities, certificate/key paths, executable paths, live readings and diagnostic caches. Windows sign-in registration, saved display layouts and iCUE LED-group definitions are not migrated. This is a portable settings export, not a complete profile clone.
 
-Imported Home Assistant remote connections are disabled until explicitly enabled again. Imported MQTT settings are disconnected, with the existing MQTT password removed and certificate paths cleared, so old credentials cannot be sent to an imported broker. Enter the required credentials and certificate paths and select MQTT again when ready. Existing pairing identity is preserved; a new PC still needs its own pairing.
+Imported Home Assistant installations start disabled. For each imported MQTT installation, enter the broker password and select any local certificates it needs before enabling it. Existing installations with matching IDs keep their WHAT pairing tokens. A new PC needs its own pairing.
+
+When editing an installation locally, changing the broker hostname, port, TLS setting or username clears the previous account’s saved MQTT password. You can enter the replacement password in the same edit.
 
 The YAML is not encrypted. It contains addresses, usernames and sensor names, so review it before sharing. Before applying an import, WHAT saves `settings.yaml.before-import` beside the current settings. That rollback copy contains the original local profile settings, including Windows-protected credential blobs, and must remain private. For rollback, quit WHAT, remove any pending `settings.yaml.import.yaml`, and restore the backup as `settings.yaml` on the same Windows account. Keep a separate copy before replacing either file.
 

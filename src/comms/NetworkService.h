@@ -73,6 +73,7 @@ signals:
     void installationTransportFailed(QString id, QString requested, QString retained, QString message);
     void listenFinished(quint64 request, bool ok, quint16 port, QString error);
     void clientCount(int count, quint64 total);
+    void reconnectionsChanged(quint64 total);
     void remoteState(QString state);
     void mqttState(QString state);
     void connectionProgress(QString transport, QString phase, int retryMs = 0);
@@ -115,6 +116,9 @@ private:
     void startInstallation();
     void acceptInstallation(QWebSocket *socket);
     void updateInstallationState(QVariantMap changes);
+    void recordAuthentication(const QString &id);
+    QSet<QString> authenticatedInstallations;
+    quint64 repeatConnections = 0;
     void aggregateInstallationState();
     QJsonObject installationSnapshot(QJsonObject value) const;
     void accept();
@@ -224,6 +228,7 @@ signals:
     void installationTransportFailed(QString id, QString requested, QString retained, QString message);
     void listenFinished(quint64 request, bool ok, quint16 port, QString error);
     void clientCount(int count, quint64 total);
+    void reconnectionsChanged(quint64 total);
     void remoteState(QString state);
     void mqttState(QString state);
     void connectionProgress(QString transport, QString phase, int retryMs = 0);

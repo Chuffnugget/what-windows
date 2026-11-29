@@ -104,6 +104,43 @@ Existing layouts convert on their next save. WHAT also reads older shared
 profile exports. New `.whatdesktop` exports contain YAML and require a WHAT
 version with support for the widget `state` field.
 
+## Live Jinja templates
+
+In **Edit → Selected widget → Visual editor → Widget templates**, choose a field,
+enter an expression, and check the live preview. **Apply field** saves the expression.
+The YAML editor accepts the same expressions as quoted strings. For example, these
+fields give a widget a live temperature caption and an icon that follows a light.
+
+```yaml
+name: "Desk · {{ states('light.desk') | title }}"
+settings:
+  caption: "Room temperature · {{ states('sensor.room_temperature') }} °C"
+  icon: "{{ 'mdi:lightbulb-on' if is_state('light.desk', 'on') else 'mdi:lightbulb-outline' }}"
+  iconColor: "{{ '#ffd26e' if is_state('light.desk', 'on') else '#8796a8' }}"
+  visible: "{{ has_value('sensor.room_temperature') }}"
+```
+
+Merge these fields into the widget's existing YAML. Edit mode keeps conditionally
+hidden widgets selectable. Numeric widgets offer decimal places (0–6). Gauges
+also accept numeric minimum, maximum and warning threshold templates. Home markers
+can template their label. Widget IDs, positions, sizes, entity bindings and service
+names are fixed values.
+
+**Template home** defaults to the widget's displayed entity home, then its action
+home, then the Desktop default. Choose a specific installation to override it.
+For a saved action argument, select **Template** beside the argument or put the
+expression in `settings.action.data`. The action's home evaluates the argument
+when you click and validates the result before running the service. Previewing
+only reads shared state.
+
+Use literal entity IDs with `states()`, `state_attr()`, `is_state()`,
+`is_state_attr()` and `has_value()`. The renderer supports conditions, numeric
+arithmetic and filters including `float`, `int`, `round`, `default` and `title`.
+For loops, dynamic entity discovery or time-driven calculations, define a template
+sensor in Home Assistant and share its result. Each expression can reference up to
+16 entities and contain up to 1,024 characters. Both the Windows app and the
+integration need widget template support. The paired API and MQTT carry live updates.
+
 ## Home Assistant widgets
 
 You can also open **Sensors > Home Assistant**, choose a home and select an

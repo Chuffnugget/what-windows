@@ -384,11 +384,11 @@ public:
                                       bool clearPassword = false);
     Q_INVOKABLE bool setInstallationEnabled(const QString &id, bool enabled);
     Q_INVOKABLE bool deleteInstallation(const QString &id);
-    Q_INVOKABLE void copyInstallationPairing(const QString &id);
-    Q_INVOKABLE void copyInstallationToken(const QString &id);
+    Q_INVOKABLE bool copyInstallationPairing(const QString &id);
+    Q_INVOKABLE bool copyInstallationToken(const QString &id);
     Q_INVOKABLE bool rotateInstallationToken(const QString &id);
     Q_INVOKABLE void copyToken();
-    Q_INVOKABLE void copyFingerprint();
+    Q_INVOKABLE bool copyFingerprint();
     Q_INVOKABLE void setSensorEnabled(const QString &id, bool enabled);
     Q_INVOKABLE void selectSensors(const QString &mode);
     Q_INVOKABLE void selectFiltered(bool enabled);
@@ -670,6 +670,7 @@ private:
     void persistSelection();
     void restoreSharingScope(const QString &id);
     void generateToken();
+    static bool copyTextToClipboard(const QString &text);
     void refreshStartup(std::optional<bool> enabled = {});
     bool startupActive = false, startupBusy = false;
     std::optional<bool> pendingStartup;
@@ -678,6 +679,7 @@ private:
     QString sourceStatus() const;
     QString wifiIssue;
     QJsonObject sourceOptions() const;
+    bool collectionReadingFresh(qint64 ageMs, int minimumMs) const;
     QJsonArray allReadings(const QSet<QString> *ids = nullptr) const;
     QJsonObject publishingPolicies;
     void refreshPublishingPolicies();
@@ -690,6 +692,7 @@ private:
     struct ReadingsUpdate {
         SensorCatalog before, after;
         QSet<QString> sourceIds, recommended, autoSelected;
+        QSet<QString> inserted, appeared, disappeared;
         bool metadataChanged = false, hasReadings = false;
     };
 
@@ -708,12 +711,17 @@ private:
     QSslConfiguration tlsConfiguration;
     BackgroundWorker certificateJob{"TLS certificate renewal"};
     SensorCatalog catalog;
-    QHash<QString, QSet<QString>> catalogSourceIds;
+    // Only these readings still need invalidating when a collector stops reporting them.
+    // Historical rows remain in the catalogue for selection, sharing and display.
+    QHash<QString, QSet<QString>> reportedReadingIds;
+    QSet<QString> historicalReadingIds;
+    QHash<QString, QMap<int, qsizetype>> catalogRejected;
+    QSet<QString> reclaimCatalogSpace(const ReadingsUpdate &update);
     qsizetype catalogSourceIndexSize = -1;
     QSet<QString> favourites;
     QElapsedTimer appClock, windowsClock;
     QDateTime lastTransmission;
-    quint64 connections = 0;
+    quint64 repeatConnections = 0;
     QJsonValue displayState = QJsonValue(QJsonValue::Null);
     void *powerNotification = nullptr;
     quintptr nativeWindow = 0;

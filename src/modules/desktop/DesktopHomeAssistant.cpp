@@ -1,6 +1,8 @@
 #include "DesktopHomeAssistant.h"
 
 #include <QDesktopServices>
+#include <QCryptographicHash>
+#include <QJsonDocument>
 #include <QJsonArray>
 #include <utility>
 #include <QUuid>
@@ -21,6 +23,11 @@ constexpr Page navigation[] = {
 };
 
 QVariantMap reference(const QVariantMap &binding) {
+    if (binding.contains("template")) {
+        const auto source = binding.value("template").toString();
+        if (source.isEmpty() || source.size() > 1024) return {};
+        return {{"template", source}};
+    }
     QVariantMap ref;
     for (const auto *field : {"entity_id", "registry_id"}) {
         const auto value = binding.value(field).toString();
@@ -87,7 +94,7 @@ QVariantList DesktopHomeAssistant::installations() const {
         if (it != houses_.cend())
             rows.append(QVariantMap{{"id", id}, {"name", it->name}, {"enabled", it->enabled},
                                     {"connected", it->connected}, {"supported", !it->route.isEmpty()},
-                                    {"webAvailable", !it->webBase.isEmpty()}, {"lastSeenMs", it->lastSeen}});
+                                    {"templates", it->templates}, {"webAvailable", !it->webBase.isEmpty()}, {"lastSeenMs", it->lastSeen}});
     }
     return rows;
 }
@@ -140,6 +147,7 @@ void DesktopHomeAssistant::setRoute(const QString &installation, const QString &
     if (it == houses_.end() || it->route == route || (!it->enabled && !route.isEmpty())) return;
     retire(installation);
     it->route = route;
+    it->templates = false;
     it->webBase = QUrl{};
     it->subscription.clear();
     const auto keys = it->readings.keys();
@@ -168,6 +176,8 @@ void DesktopHomeAssistant::retire(const QString &installation) {
 
 QString DesktopHomeAssistant::bindingKey(const QVariantMap &binding) const {
     const auto ref = reference(binding);
+    if (ref.contains("template"))
+        return "template:" + QString::fromLatin1(QCryptographicHash::hash(ref["template"].toString().toUtf8(), QCryptographicHash::Sha256).toHex());
     return ref.value("registry_id", ref.value("entity_id")).toString();
 }
 
@@ -175,13 +185,21 @@ QVariantMap DesktopHomeAssistant::watch(const QString &installation, const QVari
     const auto key = bindingKey(binding);
     auto house = houses_.find(installation);
     if (house == houses_.end() || key.isEmpty()) return {};
+    if (binding.contains("template") && !house->templates) return {};
     if (!house->readings.contains(key) && house->readings.size() >= maximumWatches)
         return {{"atCapacity", true}};
-    auto &reading = house->readings[key];
-    if (!reading.references++) {
-        reading.binding = reference(binding);
+    if (!house->readings.contains(key)) {
+        const auto ref = reference(binding);
+        const auto bytes = QJsonDocument(QJsonObject::fromVariantMap(ref)).toJson(QJsonDocument::Compact).size() + 1;
+        if (house->bindingBytes + bytes > 60000)
+            return {{"atCapacity", true}};
+        auto &reading = house->readings[key];
+        reading.binding = ref;
+        reading.bindingBytes = bytes;
+        house->bindingBytes += bytes;
         scheduleSubscription(installation);
     }
+    ++house->readings[key].references;
     const auto handle = newId();
     watches_.insert(handle, {installation, key});
     return {{"handle", handle}};
@@ -193,10 +211,10 @@ void DesktopHomeAssistant::unwatch(const QString &handle) {
     if (house == houses_.end()) return;
     auto it = house->readings.find(where.second);
     if (it != house->readings.end() && --it->references == 0) {
-        const bool wasFull = house->readings.size() == maximumWatches;
+        house->bindingBytes -= it->bindingBytes;
         house->readings.erase(it);
         scheduleSubscription(where.first);
-        if (wasFull) emit watchCapacityAvailable(where.first);
+        emit watchCapacityAvailable(where.first);
     }
 }
 
@@ -221,8 +239,10 @@ void DesktopHomeAssistant::flushSubscriptions() {
         if (it == houses_.end() || it->route.isEmpty() ||
             (it->readings.isEmpty() && it->subscription.isEmpty())) continue;
         QJsonArray bindings;
-        for (const auto &reading : std::as_const(it->readings))
-            bindings.append(QJsonObject::fromVariantMap(reading.binding));
+        for (const auto &reading : std::as_const(it->readings)) {
+            if (it->templates || !reading.binding.contains("template"))
+                bindings.append(QJsonObject::fromVariantMap(reading.binding));
+        }
         send(id, "subscribe", {{"bindings", bindings}});
     }
 }
@@ -280,6 +300,17 @@ QString DesktopHomeAssistant::detail(const QString &installation, const QVariant
     return send(installation, "detail", parameters);
 }
 
+QString DesktopHomeAssistant::actWithTemplates(const QString &installation, const QVariantMap &binding,
+        const QString &action, const QVariantMap &data, const QVariantMap &expressions) {
+    if (!houses_.value(installation).templates) {
+        const auto id = newId();
+        failLater(id, "Reconnect to a Home Assistant integration with widget template support.");
+        return id;
+    }
+    return send(installation, "action", {{"binding", QJsonObject::fromVariantMap(reference(binding))},
+        {"action", action}, {"data", QJsonObject::fromVariantMap(data)}, {"templates", QJsonObject::fromVariantMap(expressions)}});
+}
+
 void DesktopHomeAssistant::acceptRows(const QString &installation, const QVariantMap &message, bool snapshot) {
     auto house = houses_.find(installation);
     if (house == houses_.end()) return;
@@ -292,7 +323,10 @@ void DesktopHomeAssistant::acceptRows(const QString &installation, const QVarian
         const auto state = row.value("state").toString();
         if (!row.contains("available"))
             row.insert("available", !state.isEmpty() && state != "unavailable" && state != "unknown");
-        for (const auto &key : {entity, registry}) {
+        QStringList rowKeys{entity, registry};
+        if (row.contains("template_id"))
+            rowKeys = {row.value("template_id").toString()};
+        for (const auto &key : rowKeys) {
             auto it = house->readings.find(key);
             if (it == house->readings.end() || key.isEmpty()) continue;
             received.insert(key);
@@ -324,7 +358,9 @@ void DesktopHomeAssistant::receiveMessage(const QString &installation, const QSt
             base.host().isEmpty() || base.authority().contains('@') || base.hasQuery() || base.hasFragment()) {
             base = QUrl{};
         }
-        if (base != house->webBase) {
+        const bool templates = message.value("widget_templates").toBool();
+        if (base != house->webBase || templates != house->templates) {
+            house->templates = templates;
             house->webBase = base;
             emit installationsChanged();
         }

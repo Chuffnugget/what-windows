@@ -6,6 +6,7 @@ import "contexts"
 import "controls"
 import "BoardLayout.js" as BoardLayout
 import "widgets/homeassistant/Bindings.js" as EntityBindings
+import "TemplateFields.js" as Templates
 
 Item {
     id: board
@@ -233,7 +234,7 @@ Item {
         return definition(kind).navigation === true;
     }
 
-    TextMetrics {
+    FontMetrics {
         id: jumpTextMetrics
         font.pixelSize: Theme.fontBody
         font.weight: Font.DemiBold
@@ -260,8 +261,11 @@ Item {
         return item.settings && item.settings.label !== undefined ? String(item.settings.label) : qsTr("Home");
     }
     function measuredJumpWidth(label) {
-        jumpTextMetrics.text = label;
-        return 82 + Math.ceil(Math.max(jumpTextMetrics.advanceWidth, jumpTextMetrics.boundingRect.width));
+        return 82 + Math.ceil(Math.max(jumpTextMetrics.advanceWidth(label), jumpTextMetrics.boundingRect(label).width));
+    }
+    function layoutWidth(index, item) {
+        if (!isNavigationKind(item.kind)) return item.w;
+        return cardRepeater.itemAt(index)?.shortcutWidth ?? item.w;
     }
     function refreshJumpWidths() {
         let changed = false;
@@ -269,8 +273,7 @@ Item {
             const item = cardsModel.get(i);
             if (!isNavigationKind(item.kind))
                 continue;
-            const label = item.kind === "HomeMarker" ? homeLabelFor(item.idKey) : jumpLabelFor(item.idKey);
-            const width = item.settings && item.settings.iconOnly === true ? 44 : measuredJumpWidth(label);
+            const width = layoutWidth(i, item);
             if (item.w !== width) {
                 cardsModel.setProperty(i, "w", width);
                 changed = true;
@@ -314,7 +317,7 @@ Item {
         if (exiting)
             return;
         const idx = indexForWidgetId(id);
-        const value = String(title).trim().slice(0, 100);
+        const value = String(title).trim().slice(0, Templates.expression(title) ? 1024 : 100);
         if (idx < 0 || !value.length)
             return;
         const widget = cardsModel.get(idx);
@@ -355,7 +358,8 @@ Item {
         if (result.error) return result.error;
         const w = result.widget;
         if (w.idKey !== id) return qsTr("Keep the widget ID so links to it continue to work.");
-        if (!w.title.trim() || w.title.length > 100) return qsTr("Enter a name between 1 and 100 characters.");
+        if (!w.title.trim() || w.title.length > (Templates.expression(w.title) ? 1024 : 100))
+            return qsTr("Use up to 100 characters for a name or 1024 for a template.");
         const current = selectedWidget;
         if (w.kind !== current.kind && (!definition(w.kind).view || configurationPage(w.kind)))
             return qsTr("Choose a subtype from the widget catalogue.");
@@ -428,7 +432,7 @@ Item {
         if (exiting || !cardsModel.count)
             return;
         tidyUndo = getWidgetsSnapshot();
-        const positions = BoardLayout.tidy(tidyUndo, viewportForLayout(), snapToGrid ? gridSize : 0);
+        const positions = BoardLayout.tidy(getWidgetsSnapshot(true), viewportForLayout(), snapToGrid ? gridSize : 0);
         applyPositions(positions);
         scheduleAutoSave("tidyLayout");
         fitToWidgets();
@@ -459,7 +463,7 @@ Item {
     }
 
     function fitToWidgets() {
-        const area = BoardLayout.bounds(getWidgetsSnapshot());
+        const area = BoardLayout.bounds(getWidgetsSnapshot(true));
         if (!area) {
             recenterView();
             return;
@@ -759,6 +763,8 @@ Item {
         if (idx < 0)
             return "";
         const m = cardsModel.get(idx);
+        if (Templates.expression(m.cardTitle))
+            return cardRepeater.itemAt(idx)?.title || definition(m.kind).title || m.kind;
         return (m && m.cardTitle !== undefined) ? String(m.cardTitle) : "";
     }
 
@@ -776,8 +782,10 @@ Item {
         const next = ({});
         for (const k in cur)
             next[k] = cur[k];
-        for (const p in patch)
-            next[p] = patch[p];
+        for (const p in patch) {
+            if (patch[p] === undefined) delete next[p];
+            else next[p] = patch[p];
+        }
 
 
         cardsModel.set(idx, {
@@ -1325,7 +1333,7 @@ Item {
         return backendManager ? backendManager.currentProfileSettings() : {};
     }
 
-    function getWidgetsSnapshot() {
+    function getWidgetsSnapshot(forLayout = false) {
         const out = [];
         for (let i = 0; i < cardsModel.count; i++) {
             const m = cardsModel.get(i);
@@ -1338,7 +1346,7 @@ Item {
                 title: m.cardTitle,
                 posX: m.posX,
                 posY: m.posY,
-                w: m.w,
+                w: forLayout ? layoutWidth(i, m) : m.w,
                 h: m.h,
                 state: cardState(i),
                 settings: (m.settings !== undefined ? m.settings : {})
@@ -1736,7 +1744,7 @@ Item {
             viewport.x = (offsetX + clamp(screenX, 32, Math.max(32, width - baseW * zoom - 32))) / zoom;
         if (!worldPosition && screenY !== undefined)
             viewport.y = (offsetY + clamp(screenY, 32, Math.max(32, height - baseH * zoom - 32))) / zoom;
-        const spawn = BoardLayout.openPosition(getWidgetsSnapshot(), viewport, baseW, baseH, snapToGrid ? gridSize : 0);
+        const spawn = BoardLayout.openPosition(getWidgetsSnapshot(true), viewport, baseW, baseH, snapToGrid ? gridSize : 0);
         const newId = _newIdKey();
         const number = _nextIndexForKind(kind);
         cardsModel.append({
@@ -1842,6 +1850,19 @@ Item {
                 initiallyCollapsed: startCollapsed
                 initialExpandedHeight: startHeight
                 required property var settings
+                readonly property var displaySettings: templateSet.values
+                WidgetTemplateSet {
+                    id: templateSet
+                    kind: widgetCard.kind
+                    settings: widgetCard.settings || ({})
+                    nameSource: widgetCard.cardTitle
+                    bridge: backendManager.homeAssistant
+                    watching: widgetCard.inViewport && board.visible && !board.exiting && !widgetCard.removing
+                        && !!board.window?.visible && board.window.visibility !== Window.Minimized
+                }
+                visible: inViewport && (board.editing || (Templates.expression(settings?.visible)
+                    ? templateSet.resolved("visible", false) : settings?.visible !== false))
+                caption: String(displaySettings?.caption ?? "")
                 required property int spawnDelayRoleMs
                 required property bool removing
                 required property int index
@@ -1875,6 +1896,9 @@ Item {
                 iconOnly: compactNavigation && !!settings && settings.iconOnly === true
                 shortcutLabel: {
                     const revision = board.layoutRevision;
+                    if (Templates.expression(cardTitle)) return title;
+                    if (kind === "HomeMarker" && Templates.expression(settings?.label))
+                        return String(templateSet.resolved("label", qsTr("Home")));
                     return kind === "JumpLink" ? board.jumpLabelFor(idKey) : kind === "HomeMarker" ? board.homeLabelFor(idKey) : cardTitle;
                 }
                 onActivated: {
@@ -1891,14 +1915,17 @@ Item {
                 modelId: idKey
                 readonly property var entityTile: contentLoader.item && "homeName" in contentLoader.item ? contentLoader.item : null
                 readonly property var savedSource: settings?.display?.entityId ? settings.display : settings?.action
-                title: board.followsEntityName(kind, cardTitle, settings)
+                title: Templates.expression(cardTitle) ? String(templateSet.resolved("name", board.definition(kind).title || kind))
+                    : board.followsEntityName(kind, cardTitle, settings)
                     ? entityTile?.entityName || savedSource?.entityName || cardTitle : cardTitle
                 homeLabel: entityTile?.homeName || (savedSource?.entityId ? savedSource.installationName || "" : "")
-                iconName: settings && settings.icon ? String(settings.icon) : board.defaultWidgetIcon(kind, settings)
-                iconColor: Theme.widgetIconColor(settings)
+                iconName: displaySettings?.icon || board.defaultWidgetIcon(kind, displaySettings)
+                iconColor: Theme.widgetIconColor(displaySettings)
                 x: posX
                 y: posY
-                width: w
+                readonly property real shortcutWidth: compactNavigation && !iconOnly
+                    ? board.measuredJumpWidth(shortcutLabel) : 44
+                width: compactNavigation ? shortcutWidth : w
                 height: h
                 onHChanged: if (h > 0)
                     applyExpandedHeight(h)
@@ -1978,7 +2005,7 @@ Item {
                         if ("definition" in item)
                             item.definition = Qt.binding(() => board.definition(widgetCard.kind));
                         if ("activeOnBoard" in item)
-                            item.activeOnBoard = Qt.binding(() => widgetCard.inViewport && !widgetCard.collapsed
+                            item.activeOnBoard = Qt.binding(() => widgetCard.visible && !widgetCard.collapsed
                                 && board.visible && !board.exiting && !widgetCard.removing && board.window
                                 && board.window.visible && board.window.visibility !== Window.Minimized);
                         if ("inCard" in item)
@@ -1987,8 +2014,10 @@ Item {
                             item.board = world.boardRef;
                         if ("widgetIdKey" in item)
                             item.widgetIdKey = String(idKey);
+                        if (widgetCard.compactNavigation && "label" in item)
+                            item.label = Qt.binding(() => widgetCard.shortcutLabel);
                         if ("widgetSettings" in item) {
-                            item.widgetSettings = Qt.binding(() => widgetCard.settings || ({}));
+                            item.widgetSettings = Qt.binding(() => widgetCard.displaySettings || ({}));
                         }
                     }
                 }

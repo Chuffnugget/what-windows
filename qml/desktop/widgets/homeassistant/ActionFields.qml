@@ -1,11 +1,15 @@
 import QtQuick
 import QtQuick.Layouts
 import "../../controls"
+import "../.." as Desktop
+import "../../TemplateFields.js" as Templates
 import "Bindings.js" as Bindings
 
 ColumnLayout {
     id: form
     property bool live: false
+    property var templateBridge: null
+    property string templateHome: ""
     property string contextKey: ""
     property var fields: []
     property var values: ({})
@@ -18,15 +22,67 @@ ColumnLayout {
             required property var modelData
             readonly property var spec: modelData
             readonly property var current: form.values[spec.name]
+            property bool composing: false
+            readonly property bool supportsTemplate: !!form.templateBridge && !form.live && !Bindings.secret(spec)
+            readonly property bool templateMode: supportsTemplate && (composing || Templates.expression(current))
             Layout.fillWidth: true
             spacing: 3
-            PanelLabel {
+            RowLayout {
                 Layout.fillWidth: true
-                text: (fieldRow.spec.label || fieldRow.spec.name) + (fieldRow.spec.required ? "" : qsTr(" (optional)"))
+                PanelLabel {
+                    Layout.fillWidth: true
+                    text: (fieldRow.spec.label || fieldRow.spec.name) + (fieldRow.spec.required ? "" : qsTr(" (optional)"))
+                }
+                ActionButton {
+                    visible: fieldRow.supportsTemplate
+                    text: fieldRow.templateMode ? qsTr("Use value") : qsTr("Template")
+                    onClicked: {
+                        if (fieldRow.templateMode) {
+                            fieldRow.composing = false;
+                            if (Templates.expression(fieldRow.current)) form.changed(fieldRow.spec.name, undefined);
+                        } else fieldRow.composing = true;
+                    }
+                }
             }
             Loader {
                 Layout.fillWidth: true
-                sourceComponent: fieldRow.spec.type === "select" || fieldRow.spec.type === "boolean" ? choice : input
+                sourceComponent: fieldRow.templateMode ? templateInput
+                    : fieldRow.spec.type === "select" || fieldRow.spec.type === "boolean" ? choice : input
+            }
+            Component {
+                id: templateInput
+                ColumnLayout {
+                    InputField {
+                        id: expression
+                        Layout.fillWidth: true
+                        maximumLength: 1024
+                        text: Templates.expression(fieldRow.current) ? fieldRow.current : ""
+                        placeholderText: "{{ states('sensor.level') | float(0) }}"
+                        Accessible.name: qsTr("Action value template")
+                        onTextEdited: delay.restart()
+                    }
+                    Timer { id: delay; interval: 300; onTriggered: preview.source = expression.text }
+                    Desktop.WidgetTemplateValue {
+                        id: preview
+                        field: "action"
+                        homeId: form.templateHome
+                        bridge: form.templateBridge
+                        enabledForWidget: expression.visible
+                        Component.onCompleted: source = expression.text
+                    }
+                    PanelLabel {
+                        Layout.fillWidth: true
+                        visible: Templates.expression(expression.text)
+                        text: preview.problem || (Templates.validActionResult(fieldRow.spec, preview.value)
+                            ? qsTr("Preview · %1").arg(String(preview.value))
+                            : qsTr("The result is outside this action's allowed values."))
+                    }
+                    ActionButton {
+                        text: qsTr("Save action template")
+                        enabled: Templates.expression(expression.text)
+                        onClicked: form.changed(fieldRow.spec.name, expression.text)
+                    }
+                }
             }
             Component {
                 id: choice

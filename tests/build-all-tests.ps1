@@ -125,7 +125,7 @@ Write-Host 'PASS: native stderr, exit code and missing executable checks.'
 Write-Host 'PASS: duplicate executable names on PATH and explicit tool priority.'
 
 # Dependency output must still be transcribed when tool discovery returns a value.
-$prepareAst = [Management.Automation.Language.Parser]::ParseFile("$root/scripts/Prepare-Arm64OpenSSL.ps1", [ref]$parseTokens, [ref]$parseErrors)
+$prepareAst = [Management.Automation.Language.Parser]::ParseFile("$root/scripts/Prepare-OpenSSL.ps1", [ref]$parseTokens, [ref]$parseErrors)
 $preparePipeline = $prepareAst.Find({ param($node) $node -is [Management.Automation.Language.PipelineAst] -and $node.Extent.Text.StartsWith('Invoke-Checked $env:ComSpec') }, $false).Extent.Text
 $command = "$fixture/dependency-output.cmd"
 Set-Content -LiteralPath $command -Value '@echo warning C4998: dependency compiler warning 1>&2'
@@ -310,7 +310,7 @@ try {
 }
 
 # Exercise dependency recovery with real file checks and a local preparation stub.
-foreach ($name in @('Get-Configured', 'Get-Arm64OpenSSLRoot')) {
+foreach ($name in @('Get-Configured', 'Get-ReleaseOpenSSLRoot')) {
     $definition = $commonAst.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name }, $false)
     Add-Content -LiteralPath "$fixture/scripts/Release.Common.ps1" -Value $definition.Extent.Text
 }
@@ -325,9 +325,10 @@ foreach ($name in @('Get-Configured', 'Get-Arm64OpenSSLRoot')) {
         }
     }
     'Preparation output must not become part of the returned OpenSSL path.'
-}.ToString() | Set-Content -LiteralPath "$fixture/scripts/Prepare-Arm64OpenSSL.ps1" -Encoding UTF8
+}.ToString() | Set-Content -LiteralPath "$fixture/scripts/Prepare-OpenSSL.ps1" -Encoding UTF8
 & {
     . "$fixture/scripts/Release.Common.ps1"
+    function Test-ReleaseOpenSSLVersion { $true } # The fixture files are placeholders.
     $opensslFiles = @('include/openssl/ssl.h', 'lib/libcrypto.lib', 'lib/libssl.lib',
         'bin/libcrypto-3-arm64.dll', 'bin/libssl-3-arm64.dll')
     $dependencyCases = @(
@@ -359,7 +360,7 @@ foreach ($name in @('Get-Configured', 'Get-Arm64OpenSSLRoot')) {
         $preparationCalls = [Collections.Generic.List[string]]::new()
         $failure = ''
         $result = $null
-        try { $result = Get-Arm64OpenSSLRoot $config -Prepare:$dependencyCase.Prepare 6>$null }
+        try { $result = Get-ReleaseOpenSSLRoot $config 'arm64' -Prepare:$dependencyCase.Prepare 6>$null }
         catch { $failure = $_.Exception.Message }
         if ($preparationCalls.Count -ne $dependencyCase.Calls) { throw "Wrong preparation count: $($dependencyCase.Name). $failure" }
         if ($dependencyCase.Error) {

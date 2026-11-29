@@ -306,6 +306,7 @@ DragScrollView {
             InstallationList {
                 controller: settingsScroll.controller
                 backdropSource: settingsScroll.backdropSource
+                onNotification: message => settingsScroll.notification(message)
             }
 
             SettingsSection {

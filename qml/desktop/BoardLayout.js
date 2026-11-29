@@ -38,8 +38,9 @@ function tidy(widgets, viewport, step) {
     const result = [];
     for (let i = 0; i < widgets.length; ++i) {
         const item = widgets[i];
-        const width = item.kind === "JumpLink" ? item.w : item.kind === "HomeMarker" ? 220 : item.w >= 400 ? 480 : 320;
-        const height = (item.kind === "JumpLink" || item.kind === "HomeMarker") ? 44 : Math.max(200, item.h);
+        const shortcut = item.kind === "JumpLink" || item.kind === "HomeMarker";
+        const width = shortcut ? item.w : item.w >= 400 ? 480 : 320;
+        const height = shortcut ? 44 : Math.max(200, item.h);
         if (x > originX && x + width > originX + viewport.width) {
             x = originX;
             y += rowHeight + gap;

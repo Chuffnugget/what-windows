@@ -4,6 +4,7 @@ import QtQuick.Layouts
 import "../../controls"
 import "Bindings.js" as Bindings
 import "controls/EntityPresentation.js" as Presentation
+import "../../TemplateFields.js" as Templates
 
 Item {
     id: tile
@@ -67,7 +68,13 @@ Item {
     readonly property var lightActions: automaticLight && actionRow.domain === "light"
         ? (actionRow.actions || []).filter(action => ["light.turn_on", "light.turn_off", "light.toggle", "light.set_effect"].includes(action.id)) : []
     readonly property var value: Bindings.attributeValue(displayRow, sourceBinding)
-    readonly property string valueText: Bindings.readable(value) + (displayRow.unit && !sourceBinding.attribute ? " " + displayRow.unit : "")
+    readonly property string valueText: {
+        const digits = widgetSettings.decimals;
+        const numeric = value !== null && value !== undefined && String(value).trim() && Number.isFinite(Number(value));
+        const reading = numeric && Number.isInteger(digits) && digits >= 0 && digits <= 6
+            ? Number(value).toLocaleString(Qt.locale(), "f", digits) : Bindings.readable(value);
+        return reading + (displayRow.unit && !sourceBinding.attribute ? " " + displayRow.unit : "");
+    }
     readonly property bool hasReading: displayFeed.online && displayRow.available !== false
         && value !== undefined && value !== null && typeof value !== "object"
         && !["", "unknown", "unavailable", "NaN"].includes(String(value).trim())
@@ -187,6 +194,19 @@ Item {
             : definition.filter === "slider" ? [primaryField.name]
             : current.id === "climate.set_temperature" ? ["temperature"] : [];
         const data = staged;
+        const templates = {}, literal = Object.assign({}, data);
+        for (const field of current.fields || []) {
+            const key = field.name;
+            if (!Bindings.secret(field) && Templates.expression(data[key]) && actionBinding.data?.[key] === data[key]) {
+                templates[key] = data[key];
+                delete literal[key];
+            }
+        }
+        if (Object.keys(templates).length) {
+            pending = bridge.actWithTemplates(actionBinding.installationId, Bindings.wire(actionBinding), current.id, literal, templates);
+            resetInput(); actionFailed = false; actionFeedback = qsTr("Sending…");
+            return;
+        }
         pending = bridge.act(actionBinding.installationId, Bindings.wire(actionBinding), current.id, staged);
         const tracking = confirmations.remember(pending, current, data, intent, fields);
         resetInput();
@@ -219,7 +239,7 @@ Item {
         }
         if (displayFeed.limitReached || actionFeed.limitReached) {
             const feed = displayFeed.limitReached ? displayFeed : actionFeed;
-            return qsTr("Widgets are watching 128 entities on %1. Live updates resume when a slot opens.")
+            return qsTr("Live subscriptions are full on %1. Updates resume when capacity is available.")
                     .arg(feed.installation.name || qsTr("this installation"));
         }
         if (!displayRow.entity_id) return displayRow.message || (displayRow.available === false ? qsTr("Entity unavailable or no longer shared.") : qsTr("Waiting for entity…"));

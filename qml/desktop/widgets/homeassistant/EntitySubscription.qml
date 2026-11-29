@@ -7,7 +7,7 @@ Item {
     property var bridge: null
     property var binding: ({})
     property bool watching: false
-    readonly property string identity: Bindings.key(binding)
+    readonly property string identity: binding.template ? JSON.stringify([binding.installationId, binding.template]) : Bindings.key(binding)
     property var activeReference: ({})
     property string activeInstallation: ""
     property string activeKey: ""
@@ -18,7 +18,7 @@ Item {
     property bool ready: false
     property bool restarting: false
     readonly property var installation: bridge ? bridge.installations.find(entry => entry.id === binding.installationId) || ({}) : ({})
-    readonly property bool configured: !!installation.id && installation.enabled !== false
+    readonly property bool configured: !!installation.id && installation.enabled !== false && (!binding.template || installation.templates === true)
     readonly property bool online: installation.connected === true && installation.enabled !== false && installation.supported === true
     function stop() {
         if (handle && owner) owner.unwatch(handle);
@@ -40,14 +40,14 @@ Item {
         }
     }
     function start() {
-        if (!bridge || !watching || !configured || !binding.installationId || !binding.entityId) return;
+        if (!bridge || !watching || !configured || !binding.installationId || !(binding.entityId || binding.template)) return;
         activeInstallation = binding.installationId;
-        activeReference = Bindings.wire(binding);
+        activeReference = binding.template ? {template: binding.template} : Bindings.wire(binding);
         const attempt = bridge.watch(activeInstallation, activeReference);
         limitReached = attempt.atCapacity === true;
         if (!attempt.handle) {
             if (!limitReached)
-                row = {available: false, message: qsTr("Choose the entity again in widget properties.")};
+                row = {available: false, message: attempt.message || qsTr("Check the widget binding in its properties.")};
             return;
         }
         owner = bridge;

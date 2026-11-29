@@ -18,6 +18,7 @@
 #include <utility>
 
 namespace {
+constexpr qsizetype catalogLimit = 9990; // Leave room for the built-in app readings in each frame.
 QString searchText(const QVariantMap &row) {
     const auto name = row.value("name").toString();
     QString text = row.value("source").toString() + " / " + row.value("group").toString() + " " + name;
@@ -527,12 +528,18 @@ void Controller::mergeReadings(const QString &source, const QJsonArray &rows, in
 std::function<Controller::ReadingsUpdate(const QJsonArray &)>
 Controller::prepareReadingsUpdate(const QString &source, int scope) {
     if (catalogSourceIndexSize != catalog.size()) {
-        catalogSourceIds.clear();
-        for (auto it = catalog.cbegin(); it != catalog.cend(); ++it)
-            catalogSourceIds[it.value().value("source").toString()].insert(it.key());
+        reportedReadingIds.clear();
+        historicalReadingIds.clear();
+        for (auto it = catalog.cbegin(); it != catalog.cend(); ++it) {
+            const auto &row = it.value();
+            if (row.value("available").toBool() || (!row.value("value").isNull() && row.contains("value")))
+                reportedReadingIds[row.value("source").toString()].insert(it.key());
+            else
+                historicalReadingIds.insert(it.key());
+        }
         catalogSourceIndexSize = catalog.size();
     }
-    const auto sourceIds = catalogSourceIds.value(source);
+    const auto sourceIds = reportedReadingIds.value(source);
     const auto before = catalog;
     const bool autoDrives = settings.value("sources/auto_drives", true).toBool();
     // All captures own their data. This closure also runs on the HWiNFO worker.
@@ -544,9 +551,9 @@ Controller::prepareReadingsUpdate(const QString &source, int scope) {
         for (const auto &value : rows)
             incoming.insert(value.toObject().value("id").toString());
         for (const auto &id : sourceIds) {
-            const auto previous = catalog.value(id);
             if (incoming.contains(id))
                 continue;
+            const auto previous = catalog.value(id);
             const int rowScope = id.startsWith("win_opt_") ? OptionalWindows::scopeForId(id)
                                  : id.startsWith("win_media_") ? 7
                                  : id.startsWith("win_display_") ? 6
@@ -558,6 +565,8 @@ Controller::prepareReadingsUpdate(const QString &source, int scope) {
                                             ? 2
                                             : 1);
             if (previous.value("source") == source && (scope == 0 || scope == rowScope)) {
+                update.sourceIds.remove(id);
+                update.disappeared.insert(id);
                 if (previous.value("available").toBool())
                     catalog[id]["available"] = false;
                 if (!previous.value("value").isNull())
@@ -579,16 +588,19 @@ Controller::prepareReadingsUpdate(const QString &source, int scope) {
                                      name == "gpu power" || name == "gpu core load" ||
                                      name == "total cpu usage";
             }
-            if (!catalog.contains(id) && catalog.size() >= 9990)
-                continue;
-            update.metadataChanged = update.metadataChanged || !catalog.contains(id) ||
-                                     catalog.value(id).value("group") != row["group"] ||
-                                     catalog.value(id).value("name") != row["name"];
-            if (!catalog.contains(id) && id.startsWith("win_disk_") &&
-                (id.endsWith("_connected") || id.endsWith("_percent")) && autoDrives)
-                update.autoSelected.insert(id);
+            if (!catalog.contains(id)) {
+                update.inserted.insert(id);
+                if (id.startsWith("win_disk_") && (id.endsWith("_connected") || id.endsWith("_percent")) && autoDrives)
+                    update.autoSelected.insert(id);
+            } else if (!update.metadataChanged) {
+                const auto previous = catalog.value(id);
+                update.metadataChanged = previous.value("group") != row["group"] || previous.value("name") != row["name"];
+            }
             catalog[id] = row;
-            update.sourceIds.insert(id);
+            if (!update.sourceIds.contains(id)) {
+                update.appeared.insert(id);
+                update.sourceIds.insert(id);
+            }
             if (row["recommended"].toBool())
                 update.recommended.insert(id);
         }
@@ -596,14 +608,57 @@ Controller::prepareReadingsUpdate(const QString &source, int scope) {
     };
 }
 
+QSet<QString> Controller::reclaimCatalogSpace(const ReadingsUpdate &update) {
+    QSet<QString> evicted;
+    if (catalog.size() + update.inserted.size() <= catalogLimit)
+        return evicted;
+    QSet<QString> iconIds;
+    for (const auto &item : sensorTray->entries()) {
+        const auto row = item.toMap();
+        iconIds.insert(row.value("sensor", row.value("id")).toString());
+    }
+    for (const auto &item : sensorTray->taskbarIcons()->entries())
+        iconIds.insert(item.toMap().value("sensor").toString());
+    const auto configured = [&](const QString &id) {
+        return selected.contains(id) || favourites.contains(id) || publishingPolicies.contains(id) || iconIds.contains(id);
+    };
+    qsizetype needed = 0;
+    for (const auto &id : update.inserted)
+        if (!catalog.contains(id)) ++needed;
+    for (auto it = historicalReadingIds.begin(); it != historicalReadingIds.end() && catalog.size() + needed > catalogLimit;) {
+        if (configured(*it)) {
+            ++it;
+            continue;
+        }
+        evicted.insert(*it);
+        catalog.remove(*it);
+        it = historicalReadingIds.erase(it);
+    }
+    // Admit returning configured readings first if only a few slots are available.
+    // If every remaining reading is live, keep the existing live set stable.
+    for (const auto &id : update.inserted)
+        if (catalog.size() < catalogLimit && configured(id) && !catalog.contains(id))
+            catalog.insert(id, update.after.value(id));
+    return evicted;
+}
+
 void Controller::applyReadingsUpdate(const QString &source, const ReadingsUpdate &update, int scope) {
     const bool indexValid = catalogSourceIndexSize == catalog.size();
     auto sourceIds = update.sourceIds;
-    if (!catalog.applyChanges(update.before, update.after, 9990)) {
+    historicalReadingIds.unite(update.disappeared);
+    historicalReadingIds.subtract(update.appeared);
+    const auto evicted = reclaimCatalogSpace(update);
+    qsizetype rejected = 0;
+    if (!catalog.applyChanges(update.before, update.after, catalogLimit, evicted)) {
         // Another collector can fill the remaining slots while this job runs.
-        sourceIds.removeIf([this](const QString &id) { return !catalog.contains(id); });
+        rejected = sourceIds.removeIf([this](const QString &id) { return !catalog.contains(id); });
     }
-    catalogSourceIds[source] = sourceIds;
+    if (catalogRejected.value(source).value(scope) != rejected) {
+        if (rejected) catalogRejected[source][scope] = rejected;
+        else catalogRejected[source].remove(scope);
+        emit changed();
+    }
+    reportedReadingIds[source] = sourceIds;
     if (indexValid)
         catalogSourceIndexSize = catalog.size();
     selected.unite(update.autoSelected & sourceIds);
@@ -622,7 +677,7 @@ void Controller::applyReadingsUpdate(const QString &source, const ReadingsUpdate
         settings.setValue(selectionKey, true);
         settings.setValue("selected", QStringList(selected.begin(), selected.end()));
     }
-    if (update.metadataChanged) {
+    if (update.metadataChanged || update.inserted.size() > rejected || !evicted.isEmpty()) {
         ++catalogMetadataRevision;
         settings.setValue("selected", QStringList(selected.begin(), selected.end()));
         metadataPending = true;
@@ -666,6 +721,10 @@ QJsonArray Controller::allReadings(const QSet<QString> *ids) const {
     return captureReadings(ids)();
 }
 
+bool Controller::collectionReadingFresh(qint64 ageMs, int minimumMs) const {
+    return ageMs >= 0 && ageMs < qMax(minimumMs, sampleTimer.interval() * 3);
+}
+
 std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids) const {
     // Capture implicitly shared data and scalar state only. Worker code never reads this.
     const auto rows = catalog;
@@ -673,8 +732,10 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
     const auto wanted = ids ? *ids : QSet<QString>{};
     const auto options = sourceOptions();
     const bool optionalEnabled = moduleEnabled("windows");
-    const bool windowsReady = moduleEnabled("windows") && windowsClock.isValid() &&
-                              windowsClock.elapsed() < qMax(30000, sampleTimer.interval() * 3);
+    const auto fresh = [this](const QElapsedTimer &clock, int minimumMs) {
+        return collectionReadingFresh(clock.isValid() ? clock.elapsed() : -1, minimumMs);
+    };
+    const bool windowsReady = optionalEnabled && fresh(windowsClock, 30000);
     const bool hwinfoReady = healthy(), hwinfoValid = latest.valid;
     const auto hwinfoStatus = latest.status;
     const bool automationReady = icueAutomationState()["connected"].toBool();
@@ -683,11 +744,11 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
     const bool beacnEnabled = moduleEnabled("beacn"), beacnReady = beacnData.value("ready").toBool();
     const bool coretempReady = coretempHealthy(), nvidiaReady = nvidiaHealthy();
     const bool customReady = moduleEnabled("custom");
-    const bool storageReady = inventoryClock.isValid() && inventoryClock.elapsed() < 30000;
-    const bool mediaReady = moduleEnabled("windows") && mediaClock.isValid() && mediaClock.elapsed() < 45000;
-    const bool slowReady = windowsSlowClock.isValid() && windowsSlowClock.elapsed() < 120000;
+    const bool storageReady = optionalEnabled && fresh(inventoryClock, 30000);
+    const bool mediaReady = optionalEnabled && fresh(mediaClock, 45000);
+    const bool slowReady = optionalEnabled && fresh(windowsSlowClock, 120000);
     const bool displaysReady = displaysEnabled() && displayInfo["available"].toBool() &&
-                               displayClock.isValid() && displayClock.elapsed() < 30000;
+                               fresh(displayClock, 30000);
     QJsonArray appReadings;
     auto add = [&](QString id, QString name, QJsonValue value, QString kind, QString unit = "") {
         if (ids && !ids->contains("app_" + id))
@@ -706,7 +767,7 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
     };
     add("uptime", "WHAT uptime", double(appClock.elapsed()) / 1000, "number", "s");
     add("clients", "Home Assistant connections", int(clientCount), "number");
-    add("reconnections", "Repeat connections since app start", double(connections > 0 ? connections - 1 : 0),
+    add("reconnections", "Repeat connections since app start", double(repeatConnections),
         "number");
     add("last_transmission", "Last snapshot sent",
         lastTransmission.isValid() ? QJsonValue(lastTransmission.toString(Qt::ISODateWithMs))
@@ -1475,6 +1536,8 @@ bool Controller::nativeEventFilter(const QByteArray &, void *message, qintptr *)
         row["value"] = value;
         row["available"] = true;
         catalog[id] = row;
+        reportedReadingIds["windows"].insert(id);
+        historicalReadingIds.remove(id);
         eventVersions[id] = ++eventCounter;
     };
     if (msg->message == AudioMonitor::VolumeMessage) {

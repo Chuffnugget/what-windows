@@ -428,6 +428,9 @@ private slots:
         auto expectedOptions = QJsonObject::fromVariantMap(options);
         expectedOptions["iconColor"] = "";
         expectedOptions["measuring"] = true;
+        expectedOptions["visible"] = true;
+        expectedOptions["caption"] = "";
+        expectedOptions["templateHome"] = QJsonObject{{"installationId", QJsonValue::Null}, {"installationName", QJsonValue::Null}};
         QCOMPARE(entry["settings"].toObject(), expectedOptions);
         QVERIFY(!bytes(path).trimmed().startsWith('{'));
         DesktopBackend reopened(nullptr, dir.path());
@@ -474,6 +477,92 @@ private slots:
             QVERIFY2(parsed["error"].toString().isEmpty(), qPrintable(kind + ": " + parsed["error"].toString()));
             QCOMPARE(QJsonObject::fromVariantMap(parsed["widget"].toMap()), QJsonObject::fromVariantMap(widget));
         }
+    }
+
+    void widgetTemplatesRenderWithoutOverwritingYaml() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        const QString installation = "home", route = "local", source = "{{ states('sensor.level') }}";
+        home.setInstallations({QVariantMap{{"id", installation}, {"name", "Home"}, {"enabled", true}, {"connected", true}}});
+        home.setRoute(installation, route);
+        home.receiveMessage(installation, route, {{"type", "desktop_ready"}, {"widget_templates", true}});
+        Scene scene(backend);
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const auto id = scene.call("addWidget", {"Performance"}).toString();
+        scene.call("updateWidgetTitle", {id, source});
+        const QVariantMap settings{{"caption", source}, {"templateHome", QVariantMap{{"installationId", installation}}}};
+        scene.call("patchWidgetSettings", {id, scene.engine.toScriptValue(settings)});
+        auto *card = visualChild(scene.window.contentItem(), "card-" + id);
+        QVERIFY(card);
+        QTRY_VERIFY(!requests.isEmpty());
+        const auto request = requests.last()[2].toJsonObject();
+        QCOMPARE(request["bindings"].toArray().size(), 1);
+        QCOMPARE(request["bindings"].toArray().first().toObject()["template"].toString(), source);
+        const QJsonObject row{{"template_id", home.bindingKey({{"template", source}})}, {"available", true}, {"state", "19"}};
+        home.receiveMessage(installation, route, QJsonObject{{"type", "desktop_result"}, {"id", request["id"]},
+            {"ok", true}, {"rows", QJsonArray{row}}}.toVariantMap());
+        QTRY_COMPARE(card->property("title").toString(), "19");
+        QCOMPARE(card->property("caption").toString(), "19");
+        const QString condition = "{{ is_state('switch.show', 'on') }}";
+        scene.call("patchWidgetSettings", {id, scene.engine.toScriptValue(QVariantMap{{"visible", condition}})});
+        QTRY_COMPARE(requests.last()[2].toJsonObject()["bindings"].toArray().size(), 2);
+        const auto sub = requests.last()[2].toJsonObject().value("id").toString();
+        QJsonObject visibility{{"template_id", home.bindingKey({{"template", condition}})}, {"available", true}, {"state", "False"}};
+        home.receiveMessage(installation, route, QJsonObject{{"type", "desktop_result"}, {"id", sub},
+            {"ok", true}, {"rows", QJsonArray{row, visibility}}}.toVariantMap());
+        QVERIFY(card->isVisible()); // Hidden widgets can still be selected in edit mode.
+        scene.object->setProperty("editMode", false);
+        QTRY_VERIFY(!card->isVisible());
+        visibility["state"] = "True";
+        home.receiveMessage(installation, route, QJsonObject{{"type", "desktop_states"}, {"id", sub},
+            {"rows", QJsonArray{visibility}}}.toVariantMap());
+        QTRY_VERIFY(card->isVisible());
+        scene.object->setProperty("editMode", true);
+        QVERIFY(scene.call("selectedWidgetYaml").toString().contains(source));
+        QQmlComponent component(&scene.engine, QUrl(WHAT_DESKTOP_QML_URL "WidgetTemplateEditor.qml"));
+        std::unique_ptr<QObject> editor(component.createWithInitialProperties({{"board", QVariant::fromValue(scene.object.get())}}));
+        QVERIFY2(editor, qPrintable(component.errorString()));
+        auto *panel = qobject_cast<QQuickItem *>(editor.get());
+        panel->setParentItem(scene.window.contentItem());
+        auto *open = visualChild(panel, "openWidgetTemplates");
+        QVERIFY(open && QMetaObject::invokeMethod(open, "clicked"));
+        auto *preview = visualChild(panel, "widgetTemplatePreview");
+        QVERIFY(preview);
+        QTRY_VERIFY(preview->property("text").toString().contains("19"));
+        auto *input = visualChild(panel, "widgetTemplateSource");
+        auto *apply = visualChild(panel, "applyWidgetTemplate");
+        QVERIFY(input && apply);
+        input->setProperty("text", "Room temperature");
+        QVERIFY(QMetaObject::invokeMethod(input, "textEdited"));
+        QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        QTRY_COMPARE(card->property("title").toString(), "Room temperature");
+        QCOMPARE(card->property("caption").toString(), "19");
+        const auto marker = scene.call("addWidget", {"HomeMarker"}).toString();
+        scene.call("patchWidgetSettings", {marker, scene.engine.toScriptValue(QVariantMap{{"label", source},
+            {"templateHome", QVariantMap{{"installationId", installation}}}})});
+        auto *markerCard = visualChild(scene.window.contentItem(), "card-" + marker);
+        QVERIFY(markerCard);
+        QTRY_VERIFY(visualChild(markerCard, "homeShortcutLabel"));
+        QTRY_COMPARE(visualChild(markerCard, "homeShortcutLabel")->property("text").toString(), "19");
+        const auto link = scene.call("addWidget", {"JumpLink"}).toString();
+        scene.call("patchWidgetSettings", {link, scene.engine.toScriptValue(QVariantMap{{"targetIdKey", id}})});
+        scene.call("updateWidgetTitle", {id, source});
+        auto *linkCard = visualChild(scene.window.contentItem(), "card-" + link);
+        QVERIFY(linkCard);
+        QTRY_COMPARE(linkCard->property("shortcutLabel").toString(), "19");
+        const auto resolvedWidth = scene.call("measuredJumpWidth", {"19"}).toNumber();
+        const auto layout = scene.call("getWidgetsSnapshot", {true}).toVariant().toList();
+        for (const auto &entry : layout) {
+            const auto widget = entry.toMap();
+            if (widget["idKey"] == marker || widget["idKey"] == link)
+                QCOMPARE(widget["w"].toDouble(), resolvedWidth);
+        }
+        scene.call("tidyLayout");
+        QTRY_COMPARE(markerCard->width(), resolvedWidth);
+        QTRY_COMPARE(linkCard->width(), resolvedWidth);
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
     }
 
     void widgetInspectorYamlRoundTrip() {
@@ -3345,16 +3434,51 @@ private slots:
         QVERIFY2(feed.warnings.isEmpty(), qPrintable(feed.warnings.join('\n')));
     }
 
+    void templateSubscriptionResumesWhenByteCapacityOpens()
+    {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id", "home"}, {"enabled", true}}});
+        home.setRoute("home", "route");
+        home.receiveMessage("home", "route", {{"type", "desktop_ready"}, {"widget_templates", true}});
+        QStringList handles;
+        QString waiting;
+        for (int i = 0; i < 128; ++i) {
+            const auto source = QString("{{ '%1-%2' }}").arg(i).arg(QString(980, 'a'));
+            const auto attempt = home.watch("home", {{"template", source}});
+            if (attempt.value("atCapacity").toBool()) {
+                waiting = source;
+                break;
+            }
+            QVERIFY(!attempt.value("handle").toString().isEmpty());
+            handles.append(attempt["handle"].toString());
+        }
+        QVERIFY(!waiting.isEmpty() && !handles.isEmpty() && handles.size() < 128);
+        Scene feed(backend, "widgets/homeassistant/EntitySubscription.qml",
+            {{"bridge", QVariant::fromValue(&home)}, {"watching", true},
+             {"binding", QVariantMap{{"installationId", "home"}, {"template", waiting}}}});
+        QVERIFY2(feed.object, qPrintable(feed.errors));
+        QVERIFY(feed.object->property("limitReached").toBool());
+        home.unwatch(handles.last());
+        QTRY_VERIFY(!feed.object->property("handle").toString().isEmpty());
+        QVERIFY(!feed.object->property("limitReached").toBool());
+        QVERIFY2(feed.warnings.isEmpty(), qPrintable(feed.warnings.join('\n')));
+    }
+
     void namedInputShowsLiveStateAfterApply_data()
     {
         QTest::addColumn<QString>("domain");
-        QTest::newRow("number") << QStringLiteral("number");
-        QTest::newRow("empty-text") << QStringLiteral("input_text");
+        QTest::addColumn<bool>("automatic");
+        QTest::newRow("number") << QStringLiteral("number") << false;
+        QTest::newRow("empty-text") << QStringLiteral("input_text") << false;
+        QTest::newRow("automatic-text") << QStringLiteral("input_text") << true;
     }
 
     void namedInputShowsLiveStateAfterApply()
     {
         QFETCH(QString, domain);
+        QFETCH(bool, automatic);
         QTemporaryDir dir;
         DesktopHomeAssistant home;
         DesktopBackend backend(nullptr, dir.path(), &home);
@@ -3367,7 +3491,8 @@ private slots:
         const QVariantMap binding{{"installationId","home"},{"entityId",entity},{"service",service},{"field","value"}};
         const QJsonObject field{{"name","value"},{"type",number ? "number" : "text"},{"required",true}};
         const QJsonObject descriptor{{"id",service},{"fields",QJsonArray{field}}};
-        const QVariantMap definition{{"kind",number ? "HaNumber" : "HaText"},{"control",true},{"body","controls/InputTile.qml"}};
+        const QVariantMap definition{{"kind",automatic ? "HaEntity" : number ? "HaNumber" : "HaText"},
+                                     {"control",true},{"body","controls/InputTile.qml"}};
         Scene scene(backend, "widgets/homeassistant/EntityWidget.qml",
                     {{"definition", definition}, {"board", QVariantMap{{"editing",false}}}, {"activeOnBoard",true},
                      {"widgetSettings", QVariantMap{{"display",binding},{"action",binding}}}});
@@ -3381,9 +3506,10 @@ private slots:
                                 {"ok",true},{"rows",QJsonArray{row}}}.toVariantMap());
         };
         reading("desktop_result", "8");
-        auto *form = visualChild(scene.window.contentItem(), "desktopNamedInputFields");
-        auto *apply = visualChild(scene.window.contentItem(), "desktopNamedInputApply");
-        QVERIFY(form && apply);
+        QQuickItem *form = nullptr;
+        QTRY_VERIFY((form = visualChild(scene.window.contentItem(), automatic ? "desktopEntityInputFields" : "desktopNamedInputFields")));
+        auto *apply = visualChild(scene.window.contentItem(), automatic ? "desktopApply-" + service : QStringLiteral("desktopNamedInputApply"));
+        QVERIFY(apply);
         const auto jsForm = scene.engine.newQObject(form);
         auto values = [&] { return jsForm.property("values").property("value").toString(); };
         QCOMPARE(values(), "8");
@@ -3391,6 +3517,13 @@ private slots:
         QVERIFY(apply->isEnabled());
         reading("desktop_states", "9");
         QCOMPARE(values(), number ? "5" : "");
+        QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        QCOMPARE(requests.size(), 1);
+        const auto rejected = requests.takeFirst()[2].toJsonObject();
+        home.receiveMessage("home", "route", QJsonObject{{"type","desktop_result"},{"id",rejected["id"]},
+                            {"ok",false},{"message","Request failed"}}.toVariantMap());
+        QCOMPARE(values(), number ? "5" : "");
+        QVERIFY(apply->isEnabled());
         QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
         QCOMPARE(requests.size(), 1);
         const auto action = requests.takeFirst()[2].toJsonObject();

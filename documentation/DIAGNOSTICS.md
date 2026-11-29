@@ -49,6 +49,7 @@ the underlying operation, Windows error code and shared-memory header details.
 | Shared memory busy | HWiNFO is updating its data. WHAT retries automatically and retains a previous sample until it becomes stale. |
 | Waiting for the first sample | The mapping exists, but HWiNFO has not published a sample yet. |
 | Connected, but no sensors or readings published | Open Sensors and check monitoring is enabled. An empty catalogue is not reported as healthy. |
+| Sensor catalogue is full | WHAT keeps up to 9,990 module readings. It reuses space from previously reported readings while keeping shared readings, favourites, publishing settings and icon assignments. The affected module shows how many new readings could not fit. |
 | Stopped publishing | Reopen Sensors and check Shared Memory Support. This does not prove that a licence limit expired. |
 | Stale readings | No new sample is arriving. Resume sensor polling, reopen Sensors or restart HWiNFO. |
 | Unsupported format or invalid data | Restart HWiNFO and check for WHAT/HWiNFO updates. Diagnostics contains the format or bounds failure. |

@@ -62,8 +62,6 @@ jobs:
             python scripts/aqt_qt611.py --config scripts/aqt-ci.ini install-qt windows desktop 6.11.2 $architecture -m qtwebsockets qtshadertools --external "$sevenZip" --outputdir "$env:RUNNER_TEMP/what-qt"
             if ($LASTEXITCODE -ne 0) { throw "Qt 6.11.2 installation failed: $architecture" }
           }
-          python -m aqt --config scripts/aqt-ci.ini install-tool windows desktop tools_opensslv3_x64 --external "$sevenZip" --outputdir "$env:RUNNER_TEMP/what-qt"
-          if ($LASTEXITCODE -ne 0) { throw 'OpenSSL installation failed' }
           python -m aqt --config scripts/aqt-ci.ini install-tool windows desktop tools_ninja --external "$sevenZip" --outputdir "$env:RUNNER_TEMP/what-qt"
           if ($LASTEXITCODE -ne 0) { throw 'Ninja installation failed' }
       - name: Verify Qt kits
@@ -80,15 +78,15 @@ jobs:
       - name: Configure CI tool paths
         run: |
           $tools = $env:IQTA_TOOLS
-          $config = @{ Qmake="$env:QT_ROOT_DIR/bin/qmake.exe"; Ninja="$tools/Ninja/ninja.exe"; CMake=(Get-Command cmake.exe).Source; OpenSSLRoot="$tools/OpenSSLv3/Win_x64" }
+          $config = @{ Qmake="$env:QT_ROOT_DIR/bin/qmake.exe"; Ninja="$tools/Ninja/ninja.exe"; CMake=(Get-Command cmake.exe).Source }
           $config | ConvertTo-Json | Set-Content "$env:PROJECT_DIR/release.local.json"
-          Set-Location $env:PROJECT_DIR
-          . ./scripts/Release.Common.ps1
       - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          path: build/dependencies/openssl-arm64
-          key: windows-2022-openssl-arm64-msvc14.44-${{ hashFiles('scripts/Prepare-Arm64OpenSSL.ps1') }}
-      - name: Prepare ARM64 OpenSSL and verify toolchains
+          path: |
+            build/dependencies/openssl-arm64
+            build/dependencies/openssl-x64
+          key: windows-2022-openssl35-both-${{ hashFiles('scripts/Prepare-OpenSSL.ps1') }}
+      - name: Prepare OpenSSL and verify both toolchains
         run: |
           . ./scripts/Release.Common.ps1
           $config = Read-Configuration

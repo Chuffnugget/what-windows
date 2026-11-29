@@ -242,8 +242,8 @@ serial numbers, account names and network addresses.
 ## Build from source
 
 Use Qt 6.11.2 MSVC2022 64-bit with Visual Studio 2022 17.14+ or Visual Studio 2026.
-The app and Windows helper use MSVC. The build also needs the Windows SDK,
-OpenSSL and native Windows Python 3.12+.
+Install the Windows SDK and native Windows Python 3.12+. The release scripts
+prepare the pinned OpenSSL SDK for each target architecture on the first build.
 
 ```bat
 scripts\Build-Release.cmd

@@ -14,6 +14,10 @@ qt_add_qml_module(what_desktop
         ProfileImportReview.qml
         WidgetInspector.qml
         WidgetYamlEditor.qml
+        TemplateFields.js
+        WidgetTemplateValue.qml
+        WidgetTemplateSet.qml
+        WidgetTemplateEditor.qml
         controls/IconPicker.qml
         controls/WidgetIconEditor.qml
         controls/WidgetIconColorEditor.qml

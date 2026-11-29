@@ -10,8 +10,9 @@ mirrored as release assets, with SHA-256 checksums. The release scripts assume a
 unmodified official Qt kit. A modified kit requires publishing its corresponding
 modified source and build changes instead; do not release using mismatched sources.
 
-Install the matching x64 or ARM64 Qt/MSVC kit, CMake, Ninja and OpenSSL development
-files. ARM64 cross builds also need the x64 Qt host tools; see documentation/RELEASE.md.
+Install the matching x64 or ARM64 Qt/MSVC kit, CMake and Ninja. The release
+scripts prepare the matching OpenSSL SDK. ARM64 cross builds also need the x64
+Qt host tools.
 Include Qt Shader Tools in the kit; CMake uses `qsb` to compile WHAT's open/close effects.
 If the Windows SDK's `fxc` is on PATH, the build also compiles Direct3D bytecode
 so opening an effect does not need HLSL compilation at runtime.

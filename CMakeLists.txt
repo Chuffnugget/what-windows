@@ -28,8 +28,9 @@ else()
     message(FATAL_ERROR "WHAT supports native MSVC x64 and ARM64 targets only.")
 endif()
 message(STATUS "WHAT target architecture: ${WHAT_ARCHITECTURE}")
-if(WHAT_ARCHITECTURE STREQUAL "arm64" AND NOT OPENSSL_ROOT_DIR)
-    set(OPENSSL_ROOT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build/dependencies/openssl-arm64")
+set(what_local_openssl "${CMAKE_CURRENT_SOURCE_DIR}/build/dependencies/openssl-${WHAT_ARCHITECTURE}")
+if(NOT OPENSSL_ROOT_DIR AND NOT DEFINED ENV{OPENSSL_ROOT_DIR} AND EXISTS "${what_local_openssl}/include/openssl/ssl.h")
+    set(OPENSSL_ROOT_DIR "${what_local_openssl}")
 endif()
 find_package(OpenSSL 3 REQUIRED)
 # MinGW's include directory also contains incompatible Windows and CRT headers.
@@ -37,7 +38,7 @@ if(MSVC AND EXISTS "${OPENSSL_INCLUDE_DIR}/_mingw.h")
     message(FATAL_ERROR
         "MSVC cannot use MinGW OpenSSL headers from ${OPENSSL_INCLUDE_DIR}. "
         "Set OPENSSL_ROOT_DIR to a matching ${WHAT_ARCHITECTURE} MSVC OpenSSL installation "
-        "(Qt: Tools/OpenSSLv3/Win_x64), clear the cached OPENSSL_*, LIB_EAY_* "
+        "(Build-All prepares ${what_local_openssl}), clear the cached OPENSSL_*, LIB_EAY_* "
         "and SSL_EAY_* entries, then reconfigure."
     )
 endif()

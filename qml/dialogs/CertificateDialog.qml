@@ -48,8 +48,8 @@ GlassDialog {
                 text: "Copy New Fingerprint"
                 ToolTip.text: "Copy the replacement certificate fingerprint for Home Assistant's Reconfigure form."
                 onClicked: {
-                    certificateDialog.controller.copyFingerprint();
-                    certificateDialog.notification("New certificate fingerprint copied");
+                    certificateDialog.notification(certificateDialog.controller.copyFingerprint()
+                        ? "New certificate fingerprint copied" : certificateDialog.controller.installationError);
                 }
             }
         }

@@ -5,6 +5,16 @@
 #include <QUrl>
 
 namespace InstallationConfig {
+inline QString credentialKey(const QString &id) {
+    return "connections/credentials/" + id;
+}
+
+inline bool sameBrokerAccount(const QJsonObject &first, const QJsonObject &second) {
+    return first["host"].toString().compare(second["host"].toString(), Qt::CaseInsensitive) == 0 &&
+           first["port"] == second["port"] && first["tls"] == second["tls"] &&
+           first["username"] == second["username"];
+}
+
 inline QString validate(const QJsonObject &value) {
     static const QRegularExpression identifier("^[a-f0-9]{32}$");
     const auto id = value["id"].toString();
@@ -55,6 +65,19 @@ inline QJsonObject sanitise(QJsonObject value) {
         if (value["mqtt"].toObject().contains(key))
             mqtt[key] = value["mqtt"].toObject()[key];
     result["mqtt"] = mqtt;
+    return result;
+}
+
+inline QJsonArray portableInstallations(const QJsonArray &definitions) {
+    QJsonArray result;
+    for (const auto &value : definitions) {
+        auto row = sanitise(value.toObject());
+        auto mqtt = row["mqtt"].toObject();
+        for (const auto key : {"ca", "certificate", "key"})
+            if (mqtt.contains(key)) mqtt[key] = QString{};
+        row["mqtt"] = mqtt;
+        result.append(row);
+    }
     return result;
 }
 } // namespace InstallationConfig

@@ -30,6 +30,8 @@ public:
                                int offset, const QString &area = {}, const QString &domain = {});
     Q_INVOKABLE QString act(const QString &installation, const QVariantMap &binding, const QString &action,
                             const QVariantMap &data);
+    Q_INVOKABLE QString actWithTemplates(const QString &installation, const QVariantMap &binding,
+                                         const QString &action, const QVariantMap &data, const QVariantMap &expressions);
     Q_INVOKABLE QString detail(const QString &installation, const QVariantMap &binding, const QString &kind,
                                const QVariantMap &options);
     Q_INVOKABLE void cancel(const QString &requestId);
@@ -49,11 +51,14 @@ private:
         QVariantMap binding;
         QVariantMap row;
         int references = 0;
+        qsizetype bindingBytes = 0;
     };
     struct House {
         QString name;
         bool enabled = false;
         bool connected = false;
+        bool templates = false;
+        qsizetype bindingBytes = 0;
         qint64 lastSeen = 0;
         QString route;
         QString subscription;

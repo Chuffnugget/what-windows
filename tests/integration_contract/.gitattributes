@@ -1,2 +1,2 @@
-# Preserve exact upstream bytes for SHA256 contract verification.
-*.py -text
+# Hash Python sources in the same LF representation on Windows and Linux.
+*.py text eol=lf

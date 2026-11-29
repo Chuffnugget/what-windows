@@ -288,12 +288,8 @@ QJsonObject snapshot(QSettings &settings, QString *error) {
             value = QJsonDocument::fromJson(settings.value(key).toByteArray()).array();
         if (key == "tray/main")
             value = QJsonDocument::fromJson(settings.value(key).toByteArray()).object();
-        if (key == "connections/installations") {
-            QJsonArray entries;
-            for (const auto &entry : value.toArray())
-                entries.append(InstallationConfig::sanitise(entry.toObject()));
-            value = entries;
-        }
+        if (key == "connections/installations")
+            value = InstallationConfig::portableInstallations(value.toArray());
         if (key == "mqtt/options") {
             const auto original = value.toObject();
             QJsonObject safe;
@@ -376,7 +372,9 @@ Result decode(const QByteArray &data) {
             return fail(QString("Invalid, duplicate or unsupported setting at line %1: %2")
                             .arg(lineNumber)
                             .arg(key.left(100)));
-        result.values[key] = valueArray[0];
+        // Older exports included machine-local MQTT certificate paths.
+        result.values[key] = key == "connections/installations"
+            ? QJsonValue(InstallationConfig::portableInstallations(valueArray[0].toArray())) : valueArray[0];
         if (result.values.size() > 11000)
             return fail("Too many settings.");
     }
@@ -448,14 +446,27 @@ QString applyPending(QSettings &settings) {
             if (!result.values.contains("connections/default_installation"))
                 merged.remove("connections/default_installation");
             auto entries = merged.value("connections/installations").toList();
+            QSet<QString> importedIds;
             for (auto &entry : entries) {
                 auto row = entry.toMap();
+                importedIds.insert(row.value("id").toString());
                 row["enabled"] = false;
                 entry = row;
             }
             merged.setValue("connections/installations", entries);
-            // Credentials never travel in an export. Keep only this PC's existing
-            // credentials for matching IDs; new entries receive tokens at startup.
+            // Only matching local pairing identities survive replacement. Broker
+            // passwords need explicit re-entry even if the imported ID matches.
+            merged.beginGroup("connections/credentials");
+            for (const auto &id : merged.childKeys()) {
+                if (!importedIds.contains(id)) {
+                    merged.remove(id);
+                    continue;
+                }
+                auto credentials = merged.value(id).toMap();
+                credentials.remove("password");
+                merged.setValue(id, credentials);
+            }
+            merged.endGroup();
         }
         if (result.values.contains("selected")) {
             merged.setValue("selection_initialized", true);

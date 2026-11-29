@@ -6,6 +6,7 @@ import "../controls"
 ColumnLayout {
     id: list
     required property var controller
+    signal notification(string message)
     property Item backdropSource: null
     property double now: Date.now()
     spacing: 1
@@ -84,9 +85,11 @@ ColumnLayout {
                     text: copied ? "Copied" : "Pairing"
                     ToolTip.text: "Copy this installation's PC address, port, pairing token and certificate fingerprint. Add WHAT in the matching Home Assistant installation using these details."
                     onClicked: {
-                        list.controller.copyInstallationPairing(row.modelData.id);
-                        copied = true;
-                        copyFeedback.restart();
+                        copied = list.controller.copyInstallationPairing(row.modelData.id);
+                        if (copied)
+                            copyFeedback.restart();
+                        else
+                            list.notification(list.controller.installationError);
                     }
                     Timer { id: copyFeedback; interval: 1800; onTriggered: parent.copied = false }
                 }

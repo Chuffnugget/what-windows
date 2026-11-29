@@ -7,13 +7,13 @@ param(
 . "$PSScriptRoot/Release.Common.ps1"
 . "$PSScriptRoot/Release.Stage.ps1"
 $config = Read-Configuration
-$tools = Get-ReleaseTools $config $Architecture
+$tools = Get-ReleaseTools $config $Architecture -PrepareDependencies
 $version = Get-ProjectVersion
 $runId = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 $release = Join-Path $ProjectRoot "build/staging/$version/$runId"
 $runtime = Join-Path $release 'portable'
 $logs = Join-Path $ProjectRoot "build/logs/$version/$runId"
-$kitName = "qt-6.11.2-msvc-$Architecture-" + $tools.CompilerVersion
+$kitName = "qt-6.11.2-msvc-$Architecture-" + $tools.CompilerVersion + "-openssl35"
 $build = Join-Path $ProjectRoot "build/release/$kitName"
 if ($Clean) {
     # An isolated tree prevents CMake/Ninja caches from hiding missing inputs.
@@ -48,7 +48,7 @@ try {
             $targetOptions += "-DCMAKE_TOOLCHAIN_FILE=$toolchain"
         }
     }
-    Invoke-Checked $tools.CMake (@('-S',$ProjectRoot,'-B',$build,'-G','Ninja',"-DCMAKE_MAKE_PROGRAM=$($tools.Ninja.Replace('\','/'))","-DCMAKE_CXX_COMPILER=$($tools.Compiler.Replace('\','/'))","-DCMAKE_C_COMPILER=$($tools.Compiler.Replace('\','/'))","-DCMAKE_PREFIX_PATH=$($tools.Qt.Replace('\','/'))","-DOPENSSL_ROOT_DIR=$($tools.OpenSSLRoot.Replace('\','/'))",'-DCMAKE_BUILD_TYPE=Release','-DBUILD_TESTING=ON','-DQT_ENABLE_QML_DEBUG=OFF') + $targetOptions)
+    Invoke-Checked $tools.CMake (@('-S',$ProjectRoot,'-B',$build,'-G','Ninja',"-DCMAKE_MAKE_PROGRAM=$($tools.Ninja.Replace('\','/'))","-DCMAKE_CXX_COMPILER=$($tools.Compiler.Replace('\','/'))","-DCMAKE_C_COMPILER=$($tools.Compiler.Replace('\','/'))","-DCMAKE_PREFIX_PATH=$($tools.Qt.Replace('\','/'))",'-ULIB_EAY*','-USSL_EAY*','-UOPENSSL_INCLUDE_DIR','-UOPENSSL_APPLINK_SOURCE',"-DOPENSSL_ROOT_DIR=$($tools.OpenSSLRoot.Replace('\','/'))",'-DCMAKE_BUILD_TYPE=Release','-DBUILD_TESTING=ON','-DQT_ENABLE_QML_DEBUG=OFF') + $targetOptions)
     if ((Get-Content -LiteralPath "$build/what-version.txt" -Raw).Trim() -ne $version) { throw 'CMake and release script versions disagree.' }
     # Recreate all icon sizes from the current artwork before the executable build.
     Write-Host 'WHAT build task: Preparing application icons'
@@ -80,6 +80,7 @@ try {
         }
     }
     foreach ($dll in @("libcrypto-3-$Architecture.dll","libssl-3-$Architecture.dll")) { Copy-Item -LiteralPath "$($tools.OpenSSLRoot)/bin/$dll" -Destination $runtime -Force }
+    if (!(Test-ReleaseOpenSSLVersion $runtime $Architecture)) { throw "Unexpected OpenSSL DLLs in $runtime" }
     foreach ($name in @('LICENSE','COPYING.GPL-3.0','COPYRIGHT')) { Copy-Item -LiteralPath "$ProjectRoot/$name" -Destination $runtime }
     Copy-Item -LiteralPath "$ProjectRoot/licenses" -Destination $runtime -Recurse
     # Keep generated icon notices paired with the exact catalogue compiled above.

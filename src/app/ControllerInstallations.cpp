@@ -1,7 +1,5 @@
 #include "Controller.h"
 #include "InstallationConfig.h"
-#include <QApplication>
-#include <QClipboard>
 #include <QHostInfo>
 #include <QRandomGenerator>
 #include <QUuid>
@@ -10,9 +8,7 @@
 #include <cmath>
 
 namespace {
-QString credentialKey(const QString &id) {
-    return "connections/credentials/" + id;
-}
+using InstallationConfig::credentialKey;
 
 QString newPairingToken() {
     QByteArray bytes(32, Qt::Uninitialized);
@@ -297,7 +293,9 @@ bool Controller::saveInstallation(const QVariantMap &input, const QString &passw
             unprotectSecret(credentials["token"].toByteArray());
         if (!password.isEmpty())
             credentials["password"] = protectSecret(password.toUtf8());
-        else if (clearPassword)
+        else if (clearPassword || (index >= 0 && !InstallationConfig::sameBrokerAccount(
+                     QJsonObject::fromVariantMap(values[index].toMap().value("mqtt").toMap()),
+                     definition["mqtt"].toObject())))
             credentials.remove("password");
     } catch (const std::exception &) {
         installationFailure = "Windows could not protect the installation credentials. Nothing was saved.";
@@ -346,18 +344,21 @@ bool Controller::deleteInstallation(const QString &id) {
     return true;
 }
 
-void Controller::copyInstallationToken(const QString &id) {
+bool Controller::copyInstallationToken(const QString &id) {
     const auto credentials = settings.value(credentialKey(id)).toMap();
     try {
-        QApplication::clipboard()->setText(
-            QString::fromLatin1(unprotectSecret(credentials.value("token").toByteArray())));
+        const auto token = QString::fromLatin1(unprotectSecret(credentials.value("token").toByteArray()));
+        if (copyTextToClipboard(token))
+            return true;
+        installationFailure = "Windows could not copy the token to the clipboard. Try again.";
     } catch (const std::exception &) {
-        installationFailure = "The pairing token could not be read.";
-        emit installationsChanged();
+        installationFailure = "The pairing token could not be read. Use Replace Token to create a new one.";
     }
+    emit installationsChanged();
+    return false;
 }
 
-void Controller::copyInstallationPairing(const QString &id) {
+bool Controller::copyInstallationPairing(const QString &id) {
     for (const auto &value : settings.value("connections/installations").toList()) {
         const auto row = value.toMap();
         if (row.value("id").toString() != id)
@@ -366,19 +367,23 @@ void Controller::copyInstallationPairing(const QString &id) {
             const auto credentials = settings.value(credentialKey(id)).toMap();
             const auto secret =
                 QString::fromLatin1(unprotectSecret(credentials.value("token").toByteArray()));
-            QApplication::clipboard()->setText(
-                QString(
+            if (copyTextToClipboard(QString(
                     "WHAT: %1\nInstallation: %2\nIP: %3\nPort: %4\nToken: %5\nSHA-256 fingerprint: %6\nDevice ID: %7")
                     .arg(QHostInfo::localHostName(), row.value("name").toString(),
                          info()["addresses"].toString())
                     .arg(activePort)
-                    .arg(secret, fingerprint, deviceId));
+                    .arg(secret, fingerprint, deviceId)))
+                return true;
+            installationFailure = "Windows could not copy the pairing details to the clipboard. Try again.";
         } catch (const std::exception &) {
-            installationFailure = "The pairing details could not be read.";
-            emit installationsChanged();
+            installationFailure = "The pairing token could not be read. Use Replace Token to create a new one.";
         }
-        return;
+        emit installationsChanged();
+        return false;
     }
+    installationFailure = "This installation no longer exists.";
+    emit installationsChanged();
+    return false;
 }
 
 bool Controller::rotateInstallationToken(const QString &id) {

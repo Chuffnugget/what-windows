@@ -60,7 +60,7 @@ function Invoke-StagedRuntimeTests {
         # The contract harness needs the configured Windows Python on PATH.
         $env:PATH = "$runtime;$oldPath"
         Write-Host 'WHAT build task: Checking the integration contract'
-        & "$PSScriptRoot/Test-IntegrationContract.ps1" -Executable "$runtime/WHAT.exe" -OutputDirectory "$logs/integration-contract" -ExpectedVersion $state.version
+        & "$PSScriptRoot/Test-IntegrationContract.ps1" -Executable "$runtime/WHAT.exe" -MqttFixture "$tests/controller_tests.exe" -OutputDirectory "$logs/integration-contract" -ExpectedVersion $state.version
         Write-Host 'WHAT build task: Testing packaged application startup'
         # Keep developer Qt/OpenSSL folders out of the deployment smoke test.
         $env:PATH = "$env:SystemRoot/System32;$env:SystemRoot"

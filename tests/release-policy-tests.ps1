@@ -43,6 +43,32 @@ foreach($file in Get-ChildItem "$root/scripts","$root/packaging" -Filter '*.ps1'
 }
 Write-Output 'PASS: initial and incremental ARM64 toolchain selection, incompatible cache rejection.'
 
+$versionFixture = Join-Path $OutputDirectory 'openssl-version'
+New-Item -ItemType Directory -Path $versionFixture -Force | Out-Null
+$compiler = "$env:WINDIR/Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+$fixtureSource = Join-Path $versionFixture 'version.cs'
+foreach ($version in @('3.0.12','3.5.9','3.5.10')) {
+    "[assembly: System.Reflection.AssemblyInformationalVersion(`"$version`")] public class Fixture {}" |
+        Set-Content -LiteralPath $fixtureSource -Encoding ASCII
+    $fixtureDll = Join-Path $versionFixture "$version.dll"
+    & $compiler /nologo /target:library "/out:$fixtureDll" $fixtureSource
+    if ($LASTEXITCODE) { throw 'Failed to create the OpenSSL version fixture.' }
+}
+foreach ($arch in @('x64','arm64')) {
+    foreach ($case in @(
+        @{Crypto='3.0.12'; Ssl='3.0.12'; Accepted=$false},
+        @{Crypto='3.5.10'; Ssl='3.5.9'; Accepted=$false},
+        @{Crypto='3.5.9'; Ssl='3.5.9'; Accepted=$true},
+        @{Crypto='3.5.10'; Ssl='3.5.10'; Accepted=$true})) {
+        Copy-Item "$versionFixture/$($case.Crypto).dll" "$versionFixture/libcrypto-3-$arch.dll" -Force
+        Copy-Item "$versionFixture/$($case.Ssl).dll" "$versionFixture/libssl-3-$arch.dll" -Force
+        if ((Test-ReleaseOpenSSLVersion $versionFixture $arch) -ne $case.Accepted) {
+            throw "Incorrect $arch OpenSSL validation for $($case.Crypto) / $($case.Ssl)."
+        }
+    }
+}
+Write-Output 'PASS: release DLLs must have matching supported OpenSSL versions.'
+
 # Relative overrides must work when a clone or its launcher has a different path.
 $originalProjectRoot = $script:ProjectRoot
 $configurationFixture = Join-Path $OutputDirectory 'clone with spaces'

@@ -1,6 +1,9 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $script:ProjectRoot = Split-Path $PSScriptRoot -Parent
+function Read-IntegrationContractSource([string]$Path) {
+    return [IO.File]::ReadAllText($Path, [Text.UTF8Encoding]::new($false, $true)).Replace("`r`n", "`n")
+}
 function Find-Tool([string]$Name, [string[]]$Candidates) {
     foreach ($candidate in $Candidates) { if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) { return (Resolve-Path -LiteralPath $candidate).Path } }
     $command = Get-Command $Name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -49,30 +52,45 @@ function Get-MsvcEnvironment([string]$VcVars, [string]$Architecture = 'x64') {
     }
     return $result
 }
-function Get-Arm64OpenSSLRoot($Config, [switch]$Prepare) {
-    $root = Get-Configured $Config 'Arm64OpenSSLRoot' "$script:ProjectRoot/build/dependencies/openssl-arm64"
+function Get-ReleaseOpenSSLRoot($Config, [ValidateSet('x64','arm64')]$Architecture, [switch]$Prepare) {
+    $key = if ($Architecture -eq 'arm64') { 'Arm64OpenSSLRoot' } else { 'OpenSSLRoot' }
+    $root = Get-Configured $Config $key "$script:ProjectRoot/build/dependencies/openssl-$Architecture"
     $requiredFiles = @('include/openssl/ssl.h', 'lib/libcrypto.lib', 'lib/libssl.lib',
-        'bin/libcrypto-3-arm64.dll', 'bin/libssl-3-arm64.dll')
+        "bin/libcrypto-3-$Architecture.dll", "bin/libssl-3-$Architecture.dll")
+    if ($Architecture -eq 'x64') { $requiredFiles += 'bin/openssl.exe' }
+    $custom = $Config.ContainsKey($key) -and $Config[$key]
     $missing = @($requiredFiles | Where-Object { !(Test-Path -LiteralPath "$root/$_" -PathType Leaf) })
-    $customRoot = $Config.ContainsKey('Arm64OpenSSLRoot') -and $Config.Arm64OpenSSLRoot
-    # Only prepare the checkout's own dependency. Never overwrite a supplied SDK.
-    if ($missing.Count -and $Prepare -and !$customRoot) {
-        Write-Host "Preparing missing ARM64 OpenSSL dependency: $root" -ForegroundColor Cyan
-        Write-Host 'The first run downloads verified build dependencies and compiles OpenSSL. Later builds reuse it.'
-        & "$PSScriptRoot/Prepare-Arm64OpenSSL.ps1" | Out-Host
+    $current = !$missing.Count -and (Test-ReleaseOpenSSLVersion "$root/bin" $Architecture)
+    if (!$current -and $Prepare -and !$custom) {
+        Write-Host "Preparing OpenSSL 3.5.9 for $Architecture..."
+        & "$PSScriptRoot/Prepare-OpenSSL.ps1" -Architecture $Architecture | Out-Host
     }
     foreach ($file in $requiredFiles) {
         if (!(Test-Path -LiteralPath "$root/$file" -PathType Leaf)) {
-            if ($customRoot) { throw "Configured Arm64OpenSSLRoot is incomplete: $root/$file. Correct the path or remove the override to use the project-local dependency." }
-            throw "ARM64 OpenSSL missing: $root/$file. Run Build-All without -ValidateOnly or run scripts/Prepare-Arm64OpenSSL.ps1."
+            if ($custom) { throw "Configured $key is incomplete: $root/$file" }
+            throw "$Architecture OpenSSL missing: $root/$file. Run Build-All or Prepare-OpenSSL.ps1 -Architecture $Architecture."
         }
     }
+    if (!(Test-ReleaseOpenSSLVersion "$root/bin" $Architecture)) {
+        throw "Expected matching OpenSSL 3.5 LTS DLLs (3.5.9 or newer) in $root/bin. Clear $key to use the pinned SDK or update that override."
+    }
     return $root
+}
+function Test-ReleaseOpenSSLVersion([string]$Directory, [string]$Architecture) {
+    $cryptoVersion = $null
+    foreach ($name in 'libcrypto','libssl') {
+        $file = Get-Item -LiteralPath "$Directory/$name-3-$Architecture.dll" -ErrorAction SilentlyContinue
+        if (!$file -or $file.VersionInfo.ProductVersion -notmatch '^(3\.5\.\d+)(?:\.0)?$') { return $false }
+        $version = [version]$Matches[1]
+        if ($version -lt [version]'3.5.9' -or ($cryptoVersion -and $version -ne $cryptoVersion)) { return $false }
+        $cryptoVersion = $version
+    }
+    return $true
 }
 function Get-ReleaseTools($Config, [ValidateSet('x64', 'arm64')][string]$Architecture = 'x64', [switch]$PrepareDependencies) {
     if ($Architecture -eq 'arm64') {
         # Host tools (signing, deployment, icon generation) still run on x64.
-        $tools = Get-ReleaseTools $Config 'x64'
+        $tools = Get-ReleaseTools $Config 'x64' -PrepareDependencies:$PrepareDependencies
         $tools.HostQt = $tools.Qt
         $tools.Qt = Get-Configured $Config 'Arm64Qt' (Join-Path (Split-Path $tools.Qt) 'msvc2022_arm64')
         $tools.Qmake = Join-Path $tools.Qt 'bin/host-qmake.bat'
@@ -90,17 +108,16 @@ function Get-ReleaseTools($Config, [ValidateSet('x64', 'arm64')][string]$Archite
         $crt = @(Get-ChildItem -Path "$vcRoot/Redist/MSVC/14.44.*/arm64/Microsoft.VC*.CRT" -Directory | Sort-Object FullName -Descending | Select-Object -First 1)
         if (!$crt.Count) { throw 'Visual Studio ARM64 redistributable DLLs are missing.' }
         $tools.Crt = $crt[0].FullName
-        $tools.OpenSSLRoot = Get-Arm64OpenSSLRoot $Config -Prepare:$PrepareDependencies
+        $tools.OpenSSLRoot = Get-ReleaseOpenSSLRoot $Config 'arm64' -Prepare:$PrepareDependencies
         $tools.Architecture = 'arm64'
         return $tools
     }
     $qtRoots = @('D:\Qt','C:\Qt',(Join-Path $env:USERPROFILE 'Qt'))
-    $qtCandidates = @(); $ninjaCandidates = @(); $cmakeCandidates = @(); $opensslCandidates = @()
+    $qtCandidates = @(); $ninjaCandidates = @(); $cmakeCandidates = @()
     foreach ($root in $qtRoots) {
         $qtCandidates += "$root/6.11.2/msvc2022_64/bin/qmake.exe"
         $ninjaCandidates += "$root/Tools/Ninja/ninja.exe"
         $cmakeCandidates += "$root/Tools/CMake_64/bin/cmake.exe"
-        $opensslCandidates += "$root/Tools/OpenSSLv3/Win_x64"
     }
     $qmake = Resolve-ConfiguredTool $Config 'Qmake' 'qmake.exe' $qtCandidates
     $qtVersion = (& $qmake -query QT_VERSION).Trim()
@@ -126,17 +143,7 @@ function Get-ReleaseTools($Config, [ValidateSet('x64', 'arm64')][string]$Archite
     if (!$crt.Count) { throw 'Visual Studio x64 redistributable DLLs are missing.' }
     $cmake = Resolve-ConfiguredTool $Config 'CMake' 'cmake.exe' ($cmakeCandidates + @('C:\Program Files\CMake\bin\cmake.exe'))
     $ninja = Resolve-ConfiguredTool $Config 'Ninja' 'ninja.exe' $ninjaCandidates
-    $opensslRoot = Get-Configured $Config 'OpenSSLRoot' ''
-    if (!$opensslRoot) {
-        foreach ($root in ($opensslCandidates + @("$script:ProjectRoot/build/qt-tools/Tools/OpenSSLv3/Win_x64", "$script:ProjectRoot/_local/openssl", 'C:/Program Files/OpenSSL-Win64'))) {
-            if (Test-Path -LiteralPath "$root/lib/libcrypto.lib") { $opensslRoot = $root; break }
-        }
-    }
-    foreach ($file in @('include/openssl/ssl.h','lib/libcrypto.lib','lib/libssl.lib','bin/libcrypto-3-x64.dll','bin/libssl-3-x64.dll','bin/openssl.exe')) {
-        if (!$opensslRoot -or !(Test-Path -LiteralPath "$opensslRoot/$file")) {
-            throw "MSVC OpenSSL 3 development files missing ($file). Install Qt's OpenSSL toolkit or set OpenSSLRoot to an x64 MSVC build."
-        }
-    }
+    $opensslRoot = Get-ReleaseOpenSSLRoot $Config 'x64' -Prepare:$PrepareDependencies
     $openssl = Join-Path $opensslRoot 'bin/openssl.exe'
     $sdk = Get-Configured $Config 'WindowsSdkBin' ''
     if (!$sdk) {

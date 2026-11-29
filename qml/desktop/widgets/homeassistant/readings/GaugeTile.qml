@@ -29,7 +29,9 @@ ColumnLayout {
                     height: parent.height
                     width: parent.width * Math.min(1,Math.max(0,gauge.fraction * 20 - index))
                     radius: 2
-                    color: Theme.widgetIconColor(gauge.tile?.widgetSettings)
+                    color: Number.isFinite(gauge.tile?.widgetSettings?.warningThreshold)
+                        && Number(gauge.tile.value) >= gauge.tile.widgetSettings.warningThreshold
+                        ? Theme.warning : Theme.widgetIconColor(gauge.tile?.widgetSettings)
                 }
             }
         }

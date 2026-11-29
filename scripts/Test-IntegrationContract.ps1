@@ -3,6 +3,7 @@ param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [Parameter(Mandatory)][string]$ExpectedVersion,
+    [string]$MqttFixture,
     [string]$IntegrationRoot = $env:WHAT_INTEGRATION_SOURCE
 )
 . "$PSScriptRoot/Release.Common.ps1"
@@ -14,11 +15,14 @@ if (!$IntegrationRoot) {
 }
 $IntegrationRoot = [IO.Path]::GetFullPath($IntegrationRoot)
 foreach ($entry in $manifest.files.PSObject.Properties) {
-    foreach ($root in @($bundled, $IntegrationRoot)) {
-        $file = Join-Path $root $entry.Name
-        if (!(Test-Path -LiteralPath $file -PathType Leaf) -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $entry.Value) {
-            throw "Integration contract differs: $file. Run scripts/Sync-IntegrationContract.ps1 against the intended integration checkout, review, and commit the updated contract before releasing."
-        }
+    $mirror = Join-Path $bundled $entry.Name
+    if ((Get-FileHash -LiteralPath $mirror -Algorithm SHA256).Hash -ne $entry.Value) {
+        throw "Bundled integration contract differs: $mirror. Run scripts/Sync-IntegrationContract.ps1 before releasing."
+    }
+    $file = Join-Path $IntegrationRoot $entry.Name
+    if ($IntegrationRoot -ne [IO.Path]::GetFullPath($bundled) -and
+        ![string]::Equals((Read-IntegrationContractSource $file), [IO.File]::ReadAllText($mirror), [StringComparison]::Ordinal)) {
+        throw "Integration contract differs: $file. Run scripts/Sync-IntegrationContract.ps1 against the intended integration checkout, review, and commit the updated contract before releasing."
     }
 }
 # Release PATH includes MSYS2 for OpenSSL. Its Python uses a different venv
@@ -33,20 +37,35 @@ if (!$python) { throw 'Native Windows Python 3.12+ is required on PATH for the i
 $venv = Join-Path $ProjectRoot 'build/contract-python-win32'
 if (!(Test-Path "$venv/Scripts/python.exe")) { Invoke-Checked $python @('-m','venv',$venv) }
 $python = "$venv/Scripts/python.exe"
-& $python -c "import importlib.util, sys; sys.exit(0 if all(importlib.util.find_spec(m) for m in ('pytest','aiohttp','voluptuous','yaml')) else 1)"
-if ($LASTEXITCODE -ne 0) { Invoke-Checked $python @('-m','pip','install','pytest','aiohttp','voluptuous','PyYAML') }
+$dependencies = @('pytest','aiohttp','voluptuous','PyYAML')
+$imports = @('pytest','aiohttp','voluptuous','yaml')
+if ($MqttFixture) {
+    $MqttFixture = (Resolve-Path -LiteralPath $MqttFixture -ErrorAction Stop).Path
+    $dependencies += @('amqtt==0.11.4','paho-mqtt>=2,<3','cryptography')
+    $imports += @('amqtt','paho.mqtt.client','cryptography')
+}
+& $python -c "import importlib,sys; [importlib.import_module(m) for m in sys.argv[1:]]" @imports 2>$null
+if ($LASTEXITCODE -ne 0) { Invoke-Checked $python (@('-m','pip','install') + $dependencies) }
 $OutputDirectory = [IO.Path]::GetFullPath($OutputDirectory)
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $previousExe = $env:WHAT_TEST_EXE; $previousProfile = $env:WHAT_TEST_PROFILE; $previousVersion = $env:WHAT_EXPECTED_VERSION
+$previousMqttFixture = $env:WHAT_MQTT_TEST_EXE
 try {
     $env:WHAT_TEST_EXE = [IO.Path]::GetFullPath($Executable)
     $env:WHAT_TEST_PROFILE = Join-Path $OutputDirectory 'profile'
     $env:WHAT_EXPECTED_VERSION = $ExpectedVersion
+    $env:WHAT_MQTT_TEST_EXE = $MqttFixture
     Push-Location $IntegrationRoot
     try {
         "Integration contract source: $IntegrationRoot; manifest SHA256: $((Get-FileHash "$bundled/source.json" -Algorithm SHA256).Hash); WHAT version: $ExpectedVersion" | Set-Content "$OutputDirectory/revisions.txt"
-        Invoke-Checked $python @('-B','-m','pytest','-q','-p','no:cacheprovider','tests/test_live_app.py','--basetemp',"$OutputDirectory/temp",'--junitxml',"$OutputDirectory/results.xml")
+        $cases = @('tests/test_live_app.py')
+        if ($MqttFixture) {
+            $cases += @('tests/test_mqtt_transport.py::test_live_mqtt_handover_scopes_and_commands',
+                        'tests/test_multiple_installations.py::test_multiple_installations_share_and_isolate_brokers')
+        }
+        Invoke-Checked $python (@('-B','-m','pytest','-q','-p','no:cacheprovider') + $cases + @('--basetemp',"$OutputDirectory/temp",'--junitxml',"$OutputDirectory/results.xml"))
     } finally { Pop-Location }
 } finally {
     $env:WHAT_TEST_EXE = $previousExe; $env:WHAT_TEST_PROFILE = $previousProfile; $env:WHAT_EXPECTED_VERSION = $previousVersion
+    $env:WHAT_MQTT_TEST_EXE = $previousMqttFixture
 }

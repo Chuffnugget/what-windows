@@ -175,8 +175,8 @@ ColumnLayout {
             primary: true
             ToolTip.text: "Copy this installation's token, PC device ID, PC name, fingerprint and local address. Only paste these details into a trusted Home Assistant."
             onClicked: {
-                controller.copyInstallationPairing(pairing.selectedInstallationId);
-                pairing.notification("Pairing details copied");
+                pairing.notification(controller.copyInstallationPairing(pairing.selectedInstallationId)
+                    ? "Pairing details copied" : controller.installationError);
             }
         }
 
@@ -185,17 +185,18 @@ ColumnLayout {
             enabled: pairing.selectedInstallation !== null
             ToolTip.text: "Copy the existing token for the selected installation without replacing it."
             onClicked: {
-                controller.copyInstallationToken(pairing.selectedInstallationId);
-                pairing.notification("Pairing token copied");
+                pairing.notification(controller.copyInstallationToken(pairing.selectedInstallationId)
+                    ? "Pairing token copied" : controller.installationError);
             }
         }
 
         QuietButton {
+            objectName: "pairingCopyFingerprint"
             text: "Copy Fingerprint"
             ToolTip.text: "Copy this PC's certificate fingerprint. It is shared by all installations."
             onClicked: {
-                controller.copyFingerprint();
-                pairing.notification("Certificate fingerprint copied");
+                pairing.notification(controller.copyFingerprint()
+                    ? "Certificate fingerprint copied" : controller.installationError);
             }
         }
     }

@@ -36,11 +36,16 @@ void Controller::requestHaEntity(const QVariantMap &row) {
     server.setEntityLookup(id, keys);
 }
 
+bool Controller::copyTextToClipboard(const QString &text) {
+    auto *clipboard = QApplication::clipboard();
+    clipboard->setText(text);
+    return clipboard->text() == text;
+}
+
 bool Controller::copyHaEntity(const QString &entity) {
     if (!haEntityLookup.value("entities").toStringList().contains(entity))
         return false;
-    QApplication::clipboard()->setText(entity);
-    return QApplication::clipboard()->ownsClipboard();
+    return copyTextToClipboard(entity);
 }
 
 QString Controller::uiTheme() const {

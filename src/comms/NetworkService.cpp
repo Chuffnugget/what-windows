@@ -634,6 +634,8 @@ void NetworkWorker::attachPeer(WirePeer *s) {
             feedbackPeers.insert(s, {});
         emit feedbackSupport(!feedbackPeers.isEmpty());
         ++connections;
+        auto *owner = qobject_cast<NetworkWorker *>(parent());
+        (owner ? owner : this)->recordAuthentication(installationId);
         if (s->socket == outbound && outbound) {
             remoteDelay = 1000;
             emit remoteState("Connected remotely to Home Assistant");
@@ -708,6 +710,7 @@ NetworkService::NetworkService(QObject *parent) : QObject(parent), worker(new Ne
                 emit listenFinished(request, ok, port, message);
             });
     connect(worker, &NetworkWorker::clientCount, this, &NetworkService::clientCount);
+    connect(worker, &NetworkWorker::reconnectionsChanged, this, &NetworkService::reconnectionsChanged);
     connect(worker, &NetworkWorker::installationTransportFailed, this, &NetworkService::installationTransportFailed);
     connect(worker, &NetworkWorker::transmitted, this, &NetworkService::transmitted);
     connect(worker, &NetworkWorker::haCommunication, this, &NetworkService::haCommunication);
@@ -758,6 +761,7 @@ bool NetworkWorker::receiveDesktopMessage(WirePeer *peer, const QJsonObject &mes
     if (type == "desktop_ready") {
         changeDesktopPeer(peer);
         emit desktopMessage(installationId, desktopRouteId, {{"type", "desktop_ready"},
+                            {"widget_templates", message["widget_templates"].toBool()},
                             {"web_url", message["web_url"].toString().left(2048)}});
         return true;
     }

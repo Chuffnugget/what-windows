@@ -234,7 +234,7 @@ Dialog {
                     id: passwordField
                     Layout.fillWidth: true
                     echoMode: TextInput.Password
-                    placeholderText: editor.hasPassword ? "Password saved - leave blank to keep" : "Broker password (optional)"
+                    placeholderText: editor.hasPassword ? "Saved for the current broker and username" : "Broker password (optional)"
                     ToolTip.text: "The password is protected by Windows and is never shown in the installation list or logs."
                 }
                 OptionCheckBox {

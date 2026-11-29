@@ -97,6 +97,13 @@ QVariantMap Controller::moduleIssues() const {
     if (homeAssistantWeb)
         issues["haweb"] = homeAssistantWeb->issues();
 
+    for (auto it = catalogRejected.cbegin(); it != catalogRejected.cend(); ++it) {
+        qsizetype omitted = 0;
+        for (const auto count : it.value()) omitted += count;
+        if (omitted)
+            add(it.key(), QString("Sensor catalogue is full. %1 reported readings could not be added.").arg(omitted));
+    }
+
     QVariantMap result;
     for (auto it = issues.cbegin(); it != issues.cend(); ++it)
         if (!it.value().isEmpty())
