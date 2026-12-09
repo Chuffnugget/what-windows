@@ -7,6 +7,16 @@
 #include <QUuid>
 #include <QRegularExpression>
 
+namespace {
+// win_media_album_art matches the win_media_ prefix but is metadata, not a
+// control: mirroring its Base64 value into controls.values would exceed the
+// 512-character control-value limit and invalidate the entire controls frame.
+bool isMediaControlId(const QString &id) {
+    return id != "win_media_album_art" &&
+           (id.startsWith("win_media_") || id == "win_audio_volume" || id == "win_audio_muted");
+}
+} // namespace
+
 QJsonObject Controller::controlPermissions() const {
     QJsonObject result;
     for (const auto &key :
@@ -50,15 +60,13 @@ QJsonObject Controller::controlState() const {
     QSet<QString> mediaIds;
     if (permissions["media"].toBool())
         for (auto it = catalog.cbegin(); it != catalog.cend(); ++it)
-            if (it.key().startsWith("win_media_") || it.key() == "win_audio_volume" ||
-                it.key() == "win_audio_muted")
+            if (isMediaControlId(it.key()))
                 mediaIds.insert(it.key());
     if (permissions["media"].toBool())
         for (const auto &entry : allReadings(&mediaIds)) {
             const auto row = entry.toObject();
             const auto id = row["id"].toString();
-            if (row["available"].toBool() &&
-                (id.startsWith("win_media_") || id == "win_audio_volume" || id == "win_audio_muted"))
+            if (row["available"].toBool() && isMediaControlId(id))
                 values[id] = row["value"];
         }
     return {{"version", 1},

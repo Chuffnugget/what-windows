@@ -14,7 +14,7 @@ ModuleCard {
     moduleKey: "windows"
     heading: "Windows"
     summary: "System sensors and optional personal data"
-    keywords: "windows security defender antivirus firewall updates display displays topology layout primary mirror extend disconnect system storage disk memory audio network power polling interval user session idle lock remote control reboot shutdown hibernate monitor sleep url web browser plans foreground application window titles privacy microphone camera bluetooth ble printers virtual desktop location signal levels events errors messages media track notifications contents speech tts speak announcements replies actions shell powershell pwsh cmd wsl command commands named saved yaml terminal output stream debugging debug"
+    keywords: "windows security defender antivirus firewall updates display displays topology layout primary mirror extend disconnect system storage disk memory audio network power polling interval user session idle lock remote control reboot shutdown hibernate monitor sleep url web browser plans foreground application window titles privacy microphone camera bluetooth ble printers virtual desktop location signal levels events errors messages media track album art notifications contents speech tts speak announcements replies actions shell powershell pwsh cmd wsl command commands named saved yaml terminal output stream debugging debug"
 
     RowLayout {
         Layout.fillWidth: true

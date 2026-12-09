@@ -107,6 +107,8 @@ QString SensorTrayManager::compact(const QVariantMap &reading) {
         return QString::fromUtf8("-");
     if (reading["kind"] == "binary")
         return reading["value"].toBool() ? "On" : "Off";
+    if (reading["kind"] == "image")
+        return QString::fromUtf8("IMG");
     if (reading["kind"] != "number")
         return reading["value"].toString().left(4);
     bool ok = false;
@@ -146,6 +148,9 @@ QString SensorTrayManager::tooltip(const QVariantMap &reading) {
     }
     else if (reading["kind"] == "binary")
         value = reading["value"].toBool() ? "On" : "Off";
+    else if (reading["kind"] == "image")
+        // Never put the Base64 payload into a tray tip.
+        value = QString::fromUtf8("Image");
     else
         value = reading["value"].toString();
     const auto symbol = unit(reading);

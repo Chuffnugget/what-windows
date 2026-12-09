@@ -93,15 +93,20 @@ Snapshot fields:
 - `publish_seconds`, `license`: self-reported unknown/free/pro, `sensors`: list.
 
 Each selected reading has `id`, `source` (windows/hwinfo), `group`, `name`, `unit`,
-legacy integer `type`, `kind` (number/text/binary/timestamp), `available`, `value`,
+legacy integer `type`, `kind` (number/text/binary/timestamp/image), `available`, `value`,
 and optional `state_class` (empty/measurement/total/total_increasing).
 Reading IDs contain 1 to 512 characters in snapshots, selections and delta removals.
-Numbers must be finite; binary values are JSON booleans; strings are at most 255
-characters. Timestamps are ISO 8601 with a timezone. Unavailable values MUST be
+Numbers must be finite; binary values are JSON booleans; text strings are at most 255
+characters. Timestamps are ISO 8601 with a timezone. Image values are Base64 JPEG:
+the PC producer caps them at 96 KiB, while the integration accepts up to 128 KiB and
+silently drops a malformed or oversized image row instead of rejecting the frame. The
+only image reading is `win_media_album_art`, gated by the media-title privacy option
+and never mirrored into `controls.values`. Unavailable values MUST be
 null. Non-numeric readings have empty units/state classes. Additional UI metadata
 such as `recommended` is permitted. Limits: 8 MiB/message and 10,000 readings.
 
-HA creates numeric/text/timestamp sensor entities and binary_sensor entities.
+HA creates numeric/text/timestamp sensor entities, binary_sensor entities and image
+entities.
 Per-reading availability is independent of HWiNFO health. An empty text value is
 valid. Wrong types, invalid timestamps, NaN, duplicate IDs and identity changes
 are rejected. Changing an established reading's kind/unit makes it unavailable
