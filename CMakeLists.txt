@@ -5,7 +5,7 @@ project(
     LANGUAGES C CXX RC
 )
 # Leave empty for stable releases; use beta.1, beta.2, etc. for prereleases.
-set(WHAT_PRERELEASE "beta.1")
+set(WHAT_PRERELEASE "beta.3")
 if(WHAT_PRERELEASE AND NOT WHAT_PRERELEASE MATCHES "^beta\\.[1-9][0-9]*$")
     message(FATAL_ERROR "WHAT_PRERELEASE must be empty or beta.N")
 endif()
@@ -176,6 +176,14 @@ qt_add_executable(
     src/modules/windows/lighting/ControllerLighting.cpp
     src/modules/coretemp/CoreTempReader.cpp
     src/modules/coretemp/ControllerCoreTemp.cpp
+    src/modules/flux/ControllerFlux.cpp
+    src/modules/flux/FluxReceiver.cpp
+    src/modules/flux/FluxControls.cpp
+    src/modules/flux/ControllerFluxControls.cpp
+    src/modules/voicemeeter/VoicemeeterRemote.cpp
+    src/modules/voicemeeter/VoicemeeterButtons.cpp
+    src/modules/voicemeeter/VoicemeeterOperations.cpp
+    src/modules/voicemeeter/ControllerVoicemeeter.cpp
     src/modules/hwinfo/HwinfoReader.cpp
     src/modules/hwinfo/HwinfoReader.h
     src/comms/TlsIdentity.cpp
@@ -242,6 +250,8 @@ set(WHAT_QML_FILES
     qml/components/PopupTransition.qml
     qml/components/SavedColours.qml
     qml/components/ServiceControls.qml
+    qml/components/PublishingStats.qml
+    qml/components/SensorPublishingSettings.qml
     qml/components/ConnectionHeartbeats.qml
     qml/components/ConnectionHeartbeat.qml
     qml/components/HeartbeatTrace.js
@@ -282,8 +292,13 @@ set(WHAT_QML_FILES
     qml/controls/WideScrollBar.qml
     qml/controls/qmldir
     qml/modules/BeacnSettings.qml
+    qml/modules/VoicemeeterSettings.qml
+    qml/modules/VoicemeeterChannelControls.qml
+    qml/modules/VoicemeeterTools.qml
+    qml/modules/VoicemeeterOperations.js
     qml/modules/ControlOption.qml
     qml/modules/CoreTempSettings.qml
+    qml/modules/FluxSettings.qml
     qml/modules/CustomSettings.qml
     qml/controls/PermissionOption.qml
     qml/custom/CommandEditor.qml
@@ -302,6 +317,7 @@ set(WHAT_QML_FILES
     qml/modules/ModuleReorderArea.qml
     qml/modules/ModuleReorderGrip.qml
     qml/modules/ModuleStatus.js
+    qml/modules/VoicemeeterParameters.js
     qml/modules/NvidiaSettings.qml
     qml/modules/PollingInput.qml
     qml/modules/SourceOption.qml
@@ -324,6 +340,7 @@ set(WHAT_QML_FILES
     qml/sensors/BrowserDeviceControls.qml
     qml/sensors/BrowserAudioMeter.qml
     qml/sensors/BrowserMeter.qml
+    qml/sensors/SensorDeliveryEditor.qml
     qml/sensors/BrowserWallpaper.qml
     qml/sensors/HaEntityDetails.qml
     qml/sensors/HaEntityBrowser.qml
@@ -368,11 +385,13 @@ qt_add_resources(
     ${WHAT_MODULE_ICON_FILES}
     assets/brands/corsair.svg
     assets/brands/coretemp.svg
+    assets/brands/flux.svg
     assets/brands/hwinfo.png
     assets/brands/nvidia.svg
     assets/brands/windows.svg
     assets/brands/wallpaper.png
     assets/brands/beacn.svg
+    assets/brands/voicemeeter.svg
     assets/brands/github-sponsors.svg
     assets/Logo150.png
     assets/chevron.svg
@@ -516,6 +535,14 @@ if(BUILD_TESTING)
         src/modules/windows/lighting/ControllerLighting.cpp
         src/modules/coretemp/CoreTempReader.cpp
         src/modules/coretemp/ControllerCoreTemp.cpp
+        src/modules/flux/ControllerFlux.cpp
+        src/modules/flux/FluxReceiver.cpp
+        src/modules/flux/FluxControls.cpp
+        src/modules/flux/ControllerFluxControls.cpp
+        src/modules/voicemeeter/VoicemeeterRemote.cpp
+        src/modules/voicemeeter/VoicemeeterButtons.cpp
+        src/modules/voicemeeter/VoicemeeterOperations.cpp
+        src/modules/voicemeeter/ControllerVoicemeeter.cpp
         src/modules/hwinfo/HwinfoReader.cpp
         src/comms/TlsIdentity.cpp
         src/comms/Discovery.cpp
@@ -554,11 +581,13 @@ if(BUILD_TESTING)
         ${WHAT_MODULE_ICON_FILES}
         assets/brands/corsair.svg
         assets/brands/coretemp.svg
+        assets/brands/flux.svg
         assets/brands/hwinfo.png
         assets/brands/nvidia.svg
         assets/brands/windows.svg
         assets/brands/wallpaper.png
         assets/brands/beacn.svg
+        assets/brands/voicemeeter.svg
         assets/brands/github-sponsors.svg
         assets/Logo150.png
         assets/chevron.svg
@@ -600,7 +629,10 @@ if(BUILD_TESTING)
     target_compile_definitions(
         controller_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00
     )
-    add_test(NAME controller_tests COMMAND controller_tests)
+    add_test(NAME controller_tests
+        COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
+                -File "${CMAKE_CURRENT_SOURCE_DIR}/scripts/Test-ControllerRuntime.ps1"
+                -Executable "$<TARGET_FILE:controller_tests>")
     get_filename_component(what_openssl_prefix "${OPENSSL_INCLUDE_DIR}" DIRECTORY)
     add_test(NAME development_instance_handoff
         COMMAND powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass
@@ -614,6 +646,11 @@ if(BUILD_TESTING)
     target_link_libraries(reader_tests PRIVATE Qt6::Core)
     target_compile_definitions(reader_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     add_test(NAME reader_tests COMMAND reader_tests)
+    qt_add_executable(flux_controls_tests tests/flux_controls_tests.cpp src/modules/flux/FluxControls.cpp)
+    target_include_directories(flux_controls_tests PRIVATE src)
+    target_link_libraries(flux_controls_tests PRIVATE Qt6::Core Qt6::Test user32 advapi32 version)
+    target_compile_definitions(flux_controls_tests PRIVATE WHAT_FLUX_NATIVE_TEST WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    add_test(NAME flux_controls_tests COMMAND flux_controls_tests)
     qt_add_executable(
         update_tests tests/update_tests.cpp src/updater/UpdateManager.cpp
         src/updater/UpdateDownload.cpp src/updater/UpdateManager.h
@@ -704,8 +741,7 @@ target_link_libraries(WHAT PRIVATE what_media what_haweb what_desktop what_start
 set_target_properties(WHAT PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
 if(TARGET controller_tests)
     if(MSVC)
-        # Qt's template-heavy Debug test translation unit exceeds COFF's
-        # ordinary section limit; Release optimizes many of these sections away.
+        # Large Qt test translation units can exceed COFF's ordinary section limit.
         target_compile_options(controller_tests PRIVATE /bigobj)
     endif()
     target_link_libraries(controller_tests PRIVATE what_media what_haweb what_desktop what_startup what_optional_windows)
@@ -718,6 +754,10 @@ if(BUILD_TESTING)
     find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
     foreach(name desktop_tests desktop_border_tests desktop_grid_tests desktop_module_tests)
         qt_add_executable(${name} tests/${name}.cpp)
+        if(MSVC AND name STREQUAL "desktop_tests")
+            # The ARM64 release compiler also exceeds the standard COFF section limit.
+            target_compile_options(${name} PRIVATE /bigobj)
+        endif()
         target_link_libraries(${name} PRIVATE what_desktop Qt6::Test Qt6::Widgets Qt6::QuickControls2)
         set_target_properties(${name} PROPERTIES QT_QML_MODULE_NO_IMPORT_SCAN TRUE)
         add_test(NAME ${name} COMMAND ${name} -platform offscreen)
@@ -727,4 +767,5 @@ if(BUILD_TESTING)
         endif()
     endforeach()
     target_link_libraries(desktop_grid_tests PRIVATE Qt6::GuiPrivate)
+    target_link_libraries(desktop_module_tests PRIVATE Qt6::GuiPrivate)
 endif()

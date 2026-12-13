@@ -18,6 +18,7 @@ $files = @(
     'custom_components/what/protocol.py',
     'custom_components/what/custom_protocol.py',
     'custom_components/what/beacn_protocol.py',
+    'custom_components/what/voicemeeter_protocol.py',
     'custom_components/what/displays_protocol.py',
     'custom_components/what/dynamic_lighting.py',
     'custom_components/what/icue_protocol.py',

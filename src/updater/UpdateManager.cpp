@@ -38,6 +38,21 @@ static bool releaseAsset(const QUrl &url, const QString &tag, const QString &nam
 
 static const QString repo = "https://github.com/Chuffnugget/what-windows/releases";
 
+static void removeInactivePayload(const QDir &attempt, const QFileInfo &payload) {
+    // Share this lock with the detached installer. A crashed process releases its
+    // handle automatically. The MSIX itself stays available to Windows deployment.
+    const QFileInfo lease(attempt.filePath("installing.lock"));
+    if (lease.isSymLink() || lease.isJunction())
+        return;
+    const auto path = QDir::toNativeSeparators(lease.absoluteFilePath()).toStdWString();
+    HANDLE handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, 0, nullptr,
+                                OPEN_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE)
+        return;
+    QFile::remove(payload.absoluteFilePath());
+    CloseHandle(handle);
+}
+
 UpdateManager::UpdateManager(const QString &path, bool testing, QObject *parent)
     : QObject(parent), settings(SettingsStore::profilePath(path), SettingsStore::format()), profile(path),
       family(packageFamily()), testMode(testing) {
@@ -53,7 +68,9 @@ UpdateManager::UpdateManager(const QString &path, bool testing, QObject *parent)
     if (!testMode) {
         // Queue the first asynchronous request once startup has connected the UI.
         QTimer::singleShot(0, this, [this] {
-            if (settings.value("updates/automatic", true).toBool())
+            if (family.startsWith("WHAT.Desktop_"))
+                checkCompletedUpdate();
+            else if (settings.value("updates/automatic", true).toBool())
                 check();
         });
         connect(&automaticCheckTimer, &QTimer::timeout, this, [this] {
@@ -304,6 +321,23 @@ void UpdateManager::checkCompletedUpdate() {
     downloadWorker.submit(
         [directory, current, expectedFamily, testing = testMode]() -> QVariantMap {
             QVariantMap outcome;
+            // A crash between the download and helper launch leaves no receipt.
+            // The detached helper holds the per-attempt lease during installation.
+            const auto staleBefore = QDateTime::currentDateTimeUtc().addDays(-7);
+            const QFileInfo updates(directory);
+            if (!updates.isSymLink() && !updates.isJunction()) {
+                for (const auto &attempt : QDir(directory).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks)) {
+                    const QUuid id(attempt.fileName());
+                    if (id.isNull() || id.toString(QUuid::WithoutBraces) != attempt.fileName() || attempt.isJunction())
+                        continue;
+                    const QDir files(attempt.absoluteFilePath());
+                    const QFileInfo payload(files.filePath("update.msix"));
+                    if (payload.isFile() && !payload.isSymLink() && !payload.isJunction() &&
+                        (files.exists("error.txt") || files.exists("result.txt") ||
+                         (payload.lastModified().isValid() && payload.lastModified() < staleBefore)))
+                        removeInactivePayload(files, payload);
+                }
+            }
             if (!testing) {
                 UINT32 size = 0;
                 if (GetCurrentPackagePath(&size, nullptr) == ERROR_INSUFFICIENT_BUFFER) {
@@ -356,12 +390,14 @@ void UpdateManager::checkCompletedUpdate() {
             if (receipt.contains("failureCode")) {
                 reportInstallFailure(receipt["failureCode"].toString(), receipt["failureDetails"].toString(),
                                      receipt["version"].toString());
-                return;
+            } else {
+                completedUpdate = receipt;
+                emit changed();
+                if (!completedUpdate.isEmpty())
+                    emit updateCompleted(completedUpdate);
             }
-            completedUpdate = receipt;
-            emit changed();
-            if (!completedUpdate.isEmpty())
-                emit updateCompleted(completedUpdate);
+            if (!testMode && settings.value("updates/automatic", true).toBool())
+                check();
         });
 }
 
@@ -705,6 +741,8 @@ void UpdateManager::install(const QString &expectedVersion) {
                 status(result.error, true);
                 return;
             }
+            // We own the downloaded file until the detached helper takes responsibility.
+            auto discardPayload = qScopeGuard([&folder] { QFile::remove(folder + "/update.msix"); });
             QFile helper(":/scripts/Apply-Update.ps1");
             QFile copy(folder + "/Apply-Update.ps1");
             if (!helper.open(QIODevice::ReadOnly) || !copy.open(QIODevice::WriteOnly)) {
@@ -729,7 +767,7 @@ void UpdateManager::install(const QString &expectedVersion) {
                                    "-File", folder + "/Apply-Update.ps1", "-PackagePath",
                                    folder + "/update.msix", "-ExpectedHash", hash, "-ExpectedVersion",
                                    packageVersion(available), "-Family", family, "-ParentId",
-                                   QString::number(QCoreApplication::applicationPid())});
+                                   QString::number(QCoreApplication::applicationPid()), "-DiscardPayload"});
             // Windows revisions order betas above stable .0. Consent also covers beta-to-stable installation.
             if (QVersionNumber::compare(
                     QVersionNumber::fromString(packageVersion(available)),
@@ -746,6 +784,7 @@ void UpdateManager::install(const QString &expectedVersion) {
                 status("Could not launch the update helper.", true);
                 return;
             }
+            discardPayload.dismiss();
             process->deleteLater();
             status("Verifying Windows signature and installed publisher…");
             auto *timer = new QTimer(this);
@@ -763,6 +802,15 @@ void UpdateManager::install(const QString &expectedVersion) {
                     reportInstallFailure(reason, QString::fromUtf8(failure.read(4000)).trimmed(), available);
                     timer->deleteLater();
                 } else if (QFile::exists(folder + "/ready")) {
+                    // Saving can block on storage. Check the helper's live readiness
+                    // and expiration after the save, immediately before acknowledging.
+                    if (prepareForExit && !prepareForExit()) {
+                        timer->stop();
+                        busy = false;
+                        status("Update cancelled because the Desktop layout could not be saved.", true);
+                        timer->deleteLater();
+                        return;
+                    }
                     QFile ready(folder + "/ready");
                     if (!ready.open(QIODevice::ReadOnly)) {
                         timer->stop();

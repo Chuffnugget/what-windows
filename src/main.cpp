@@ -81,8 +81,12 @@ int main(int argc, char **argv) {
     args.addOption({"render-preview", "Save the GUI preview and exit (test mode only)", "path"});
     args.addOption({"preview-page", "Page to render: 0-3 first four pages, 4 setup, 5 startup notice, 6 Specs, 7 Modules, 8 About (test mode only)", "index", "0"});
     args.addOption({"restart-after", "Wait for the previous WHAT process to exit", "pid"});
+    args.addOption({"restart-approval", "Wait for the previous WHAT process to approve restart", "token"});
     args.addOption({"toast-activated", "Started by Windows notification activation"});
     args.process(app);
+    if (args.isSet("restart-approval") &&
+        (!args.isSet("restart-after") || !AppRestart::waitForApproval(args.value("restart-approval"))))
+        return 1;
     if (args.isSet("restart-after") && !AppRestart::waitForPrevious(args.value("restart-after").toLongLong()))
         return 1;
     QString directory = args.isSet("data-dir")
@@ -141,21 +145,26 @@ int main(int argc, char **argv) {
         QObject::connect(&controller, &Controller::activityRecorded, &app,
                          [&](QString module, QString message) { localDiagnostics.event(module, message); });
         QObject diagnosticContext;
+        QTimer diagnosticTimer;
+        diagnosticTimer.setInterval(30000);
         auto syncDiagnostics = [&] {
-            if (!localDiagnostics.setEnabled(controller.uiInfo()["diagnosticLogging"].toBool())) {
+            if (!localDiagnostics.setEnabled(controller.diagnosticLoggingEnabled())) {
                 controller.setDiagnosticLogging(false);
             }
-            if (!localDiagnostics.setDumpsEnabled(controller.uiInfo()["crashDumps"].toBool()))
+            if (!localDiagnostics.setDumpsEnabled(controller.crashDumpsEnabled()))
                 controller.setCrashDumpsEnabled(false);
+            if (controller.diagnosticLoggingEnabled()) {
+                if (!diagnosticTimer.isActive())
+                    diagnosticTimer.start();
+            } else {
+                diagnosticTimer.stop();
+            }
         };
-        QObject::connect(&controller, &Controller::uiChanged, &diagnosticContext, syncDiagnostics);
-        syncDiagnostics();
-        QTimer diagnosticTimer;
+        QObject::connect(&controller, &Controller::diagnosticSettingsChanged, &diagnosticContext, syncDiagnostics);
         QObject::connect(&diagnosticTimer, &QTimer::timeout, &app, [&] {
             QJsonObject modules;
-            for (const auto *name : {"windows", "hwinfo", "coretemp", "icue", "nvidia", "beacn", "wallpaper"})
+            for (const auto *name : {"windows", "hwinfo", "coretemp", "flux", "icue", "nvidia", "beacn", "voicemeeter", "wallpaper"})
                 modules[name] = controller.moduleEnabled(name);
-            const auto state = controller.uiInfo();
             QJsonObject versions;
             const auto beacn = controller.beacnState();
             static const QRegularExpression versionPattern("^[0-9]+(?:\\.[0-9]+){1,3}$");
@@ -165,20 +174,21 @@ int main(int argc, char **argv) {
                     versions[key] = value;
             }
             localDiagnostics.snapshot({{"modules", modules},
-                                       {"service_running", state["running"].toBool()},
-                                       {"ha_clients", state["clients"].toInt()},
+                                       {"service_running", controller.serviceListening()},
+                                       {"ha_clients", controller.connectedClientCount()},
                                        {"beacn_versions", versions}});
         });
-        diagnosticTimer.start(30000);
+        syncDiagnostics();
         UpdateManager updater(directory,
                               args.isSet("test-mode") || packageFamily().startsWith("WHAT.Development_"));
         QObject::connect(&updater, &UpdateManager::diagnostic, &controller, &Controller::log);
         auto restartArguments = app.arguments().mid(1);
         const auto executable = app.applicationFilePath(), workingDirectory = QDir::currentPath();
-        controller.restartLauncher = [executable, restartArguments, workingDirectory] {
-            return AppRestart::launch(executable, restartArguments, workingDirectory);
+        controller.restartLauncher = [executable, restartArguments, workingDirectory](const AppRestart::Handoff &handoff) {
+            return AppRestart::launch(executable, restartArguments, workingDirectory, handoff);
         };
         controller.restartBlocked = [&updater] { return updater.isBusy(); };
+        updater.prepareForExit = [desktop = controller.desktop] { return desktop->prepareForExit(); };
         QObject::connect(&updater, &UpdateManager::changed, &controller,
                          [&] { controller.setAppUpdate(updater.sharedStatus()); });
         controller.setAppUpdate(updater.sharedStatus());
@@ -202,13 +212,19 @@ int main(int argc, char **argv) {
             return startupFailure("WHAT could not load its interface. Reinstall the complete package.\n\n"
                                   + interfaceErrors.join('\n'));
         auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        auto syncMainVisibility = [&controller](QWindow::Visibility visibility) {
+            controller.setMainUiPresented(visibility != QWindow::Hidden && visibility != QWindow::Minimized);
+        };
+        QObject::connect(window, &QWindow::visibilityChanged, &controller, syncMainVisibility);
+        syncMainVisibility(window->visibility());
         controller.desktop->setMainWindow(window);
         // Confirmed shutdown must not ask the extra taskbar-icon windows to close:
         // they deliberately veto ordinary closes and activate WHAT instead. Exit
         // the event loop normally, after the dialog callback has returned; stack
         // destruction still saves settings and cleans up windows and workers.
-        QObject::connect(window, SIGNAL(windowQuitReady()), &app, SLOT(exit()), Qt::QueuedConnection);
+        QObject::connect(window, SIGNAL(windowQuitReady()), controller.desktop, SLOT(quitApplication()), Qt::QueuedConnection);
         WindowFrame frame(reinterpret_cast<HWND>(window->winId()));
+        frame.prepareForExit = updater.prepareForExit;
         frame.transitionRequested = [window](const QString &action) {
             QMetaObject::invokeMethod(window, "performWindowAction", Q_ARG(QVariant, action));
         };
@@ -327,7 +343,6 @@ int main(int argc, char **argv) {
         QObject::connect(stopMonitoring, &QAction::triggered, &controller, &Controller::stopTrayConnection);
         QObject::connect(restartMonitoring, &QAction::triggered, &controller,
                          &Controller::restartTrayConnection);
-        QObject::connect(&controller, &Controller::uiChanged, &app, updateTrayActions);
         QObject::connect(&menu, &QMenu::aboutToShow, &app, updateTrayActions);
         updateTrayActions();
         menu.addSeparator();
@@ -357,9 +372,13 @@ int main(int argc, char **argv) {
                     web->openView(action);
             }
         });
-        QObject::connect(&controller, &Controller::uiChanged, &app, [&] {
-            controller.trayManager()->setMainToolTip("WHAT\n" + controller.uiInfo()["status"].toString());
-        });
+        auto syncTray = [&] {
+            controller.trayManager()->setMainToolTip("WHAT\n" + controller.sourceStatus());
+            if (menu.isVisible())
+                updateTrayActions();
+        };
+        QObject::connect(&controller, &Controller::changed, &menu, syncTray);
+        syncTray();
         QObject::connect(&updater, &UpdateManager::updateAvailable, &app, [&](const QString &version) {
             if (args.isSet("test-mode"))
                 return;
@@ -392,7 +411,6 @@ int main(int argc, char **argv) {
         syncNoticeLogo();
         QObject::connect(&controller, &Controller::uiChanged, startupNotice.get(), syncNoticeLogo);
         if (!args.isSet("test-mode")) {
-            updater.checkCompletedUpdate();
             if (args.isSet("toast-activated") || !controller.uiInfo()["startMinimised"].toBool() ||
                 !QSystemTrayIcon::isSystemTrayAvailable())
                 open();

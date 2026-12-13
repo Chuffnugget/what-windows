@@ -14,11 +14,50 @@
 #include <QFileInfo>
 #include <QMessageBox>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QUrl>
 #include <utility>
 
 namespace {
-constexpr qsizetype catalogLimit = 9990; // Leave room for the built-in app readings in each frame.
+// Bound only the optional cache of readings no longer reported by their collector.
+constexpr qsizetype historicalCacheSize = 9990;
+
+int readingScope(const QString &source, const QString &id, const QJsonObject &row) {
+    if (source == "icue")
+        return row.value("icueAutomation").toBool() ? 4 : 5;
+    if (id.startsWith("win_opt_"))
+        return OptionalWindows::scopeForId(id);
+    if (id.startsWith("win_media_"))
+        return 7;
+    if (id.startsWith("win_display_"))
+        return 6;
+    if (id.startsWith("win_disk_"))
+        return 3;
+    if (id.startsWith("win_security_") || id.startsWith("win_events_") || id.startsWith("win_notifications_"))
+        return 2;
+    return 1;
+}
+
+bool sameReadingMetadata(const QJsonObject &before, const QJsonObject &after) {
+    // persistCatalog omits these two live fields. Walk the sorted JSON keys in
+    // place, so changing thousands of samples does not allocate metadata copies.
+    const auto skipLive = [](auto &it, auto end) {
+        while (it != end && (it.keyView() == u"value" || it.keyView() == u"available"))
+            ++it;
+    };
+    auto a = before.constBegin(), b = after.constBegin();
+    for (;;) {
+        skipLive(a, before.constEnd());
+        skipLive(b, after.constEnd());
+        if (a == before.constEnd() || b == after.constEnd())
+            return a == before.constEnd() && b == after.constEnd();
+        if (a.keyView() != b.keyView() || a.value() != b.value())
+            return false;
+        ++a;
+        ++b;
+    }
+}
+
 QString searchText(const QVariantMap &row) {
     const auto name = row.value("name").toString();
     QString text = row.value("source").toString() + " / " + row.value("group").toString() + " " + name;
@@ -51,26 +90,31 @@ bool Controller::startService() {
         emit changed();
         return true;
     }
-    const int port = qBound(1024, settings.value("port", testMode ? 18765 : 48765).toInt(), 65535);
+    const int configuredPort = settings.value("port", activePort).toInt();
+    const int port = testMode && configuredPort == 0 ? 0 : qBound(1024, configuredPort, 65535);
     if (!testMode) {
         serverStatus = "Starting secure connection…";
         server.listenAsync(QHostAddress::Any, quint16(port));
         emit changed();
         return true;
     }
-    if (!server.listen(testMode ? QHostAddress::LocalHost : QHostAddress::Any, quint16(port))) {
+    const quint16 boundPort = server.listen(QHostAddress::LocalHost, quint16(port));
+    if (!boundPort) {
         serverStatus = QString("Could not start on port %1: %2").arg(port).arg(server.errorString());
         log(serverStatus);
         emit changed();
         return false;
     }
-    activePort = port;
-    serverStatus = QString("WebSocket server listening · TLS on port %1").arg(port);
-    if (!testMode)
-        discovery.start(deviceId, quint16(port));
-    else
-        discoveryStatus = "Test mode: loopback only; discovery and startup changes disabled";
+    activePort = boundPort;
+    if (configuredPort == 0) {
+        // Publish the chosen loopback port to the isolated test profile only after bind succeeds.
+        settings.setValue("port", int(boundPort));
+        settings.sync();
+    }
+    serverStatus = QString("WebSocket server listening · TLS on port %1").arg(boundPort);
+    discoveryStatus = "Test mode: loopback only; discovery and startup changes disabled";
     publishTimer.start();
+    publishPolicy();
     log(serverStatus);
     emit changed();
     return true;
@@ -81,7 +125,12 @@ void Controller::stopService() {
     settings.setValue("service_enabled", false);
     scheduleSettingsFlush();
     publishTimer.stop();
+    snapshotTimer.stop();
+    ++snapshotEpoch;
+    snapshotTasks.clear();
+    snapshotPending = false;
     server.close();
+    server.replaceSnapshot({});
     discovery.stop();
     clientCount = 0;
     serverStatus = "WebSocket server stopped · sensors still collecting";
@@ -121,7 +170,7 @@ void Controller::selectFiltered(bool enabled) {
             selected.insert(id);
             restoreSharingScope(id);
         } else
-            selected.remove(id);
+            unshareReading(id);
     }
     persistSelection();
 }
@@ -133,12 +182,16 @@ bool Controller::moduleEnabled(const QString &module) const {
         return desktop && desktop->enabled();
     if (module == "custom")
         return customSources && customSources->enabled();
+    if (module == "voicemeeter")
+        return settings.value("modules/voicemeeter/enabled", false).toBool();
     if (module == "beacn")
         return settings.value("modules/beacn/enabled", false).toBool();
     if (module == "wallpaper")
         return settings.value("modules/wallpaper/enabled", false).toBool();
     if (module == "coretemp")
         return settings.value("modules/coretemp/enabled", false).toBool();
+    if (module == "flux")
+        return settings.value("modules/flux/enabled", false).toBool();
     if (module == "nvidia")
         return settings.value("modules/nvidia/enabled", false).toBool();
     if (module == "icue")
@@ -212,6 +265,11 @@ void Controller::setModuleEnabled(const QString &module, bool enabled) {
         customSources->setEnabled(enabled);
         return;
     }
+    if (module == "voicemeeter") {
+        saveVoicemeeter(enabled, settings.value("modules/voicemeeter/control", false).toBool(),
+                        settings.value("modules/voicemeeter/cloud", false).toBool());
+        return;
+    }
     if (module == "beacn") {
         saveBeacn(enabled, settings.value("modules/beacn/control", false).toBool(),
                   settings.value("modules/beacn/cloud", false).toBool());
@@ -221,6 +279,16 @@ void Controller::setModuleEnabled(const QString &module, bool enabled) {
         auto state = wallpaperState();
         saveWallpaper(enabled, state["control_enabled"].toBool(), state["share_path"].toBool(),
                       state["cloud"].toBool(), state["override"].toString());
+        return;
+    }
+    if (module == "flux") {
+        if (enabled == moduleEnabled("flux"))
+            return;
+        settings.setValue("modules/flux/enabled", enabled);
+        scheduleSettingsFlush();
+        configureFlux();
+        configureFluxExtended();
+        publishPolicy();
         return;
     }
     if (module == "coretemp") {
@@ -241,6 +309,8 @@ void Controller::setModuleEnabled(const QString &module, bool enabled) {
     }
     if (module == "nvidia") {
         ++nvidiaGeneration;
+        if (!enabled)
+            nvidiaJob.post([session = nvidiaSession] { session->reset(); });
         settings.setValue("modules/nvidia/enabled", enabled);
         scheduleSettingsFlush();
         nvidiaClock.invalidate();
@@ -266,7 +336,7 @@ void Controller::setModuleEnabled(const QString &module, bool enabled) {
         if (!enabled) {
             icueReset = true;
             acceptIcue({});
-            acceptIcueAutomation({});
+            resetIcueAutomation();
         } else {
             icueClock.invalidate();
             automationClock.invalidate();
@@ -288,13 +358,12 @@ void Controller::setModuleEnabled(const QString &module, bool enabled) {
         return;
     ++*commandEpoch;
     settings.setValue(module == "hwinfo" ? "sources/hwinfo" : "modules/windows/enabled", enabled);
-    if (module == "hwinfo")
+    if (module == "hwinfo") {
         latest = {};
+        updateHwinfoTimer();
+    }
     ++collectionGeneration;
-    refreshSlow = true;
-    inventorySchedule.invalidate();
-    slowSchedule.invalidate();
-    mediaSchedule.invalidate();
+    refreshWindowsJobs();
     if (module == "windows") {
         if (lighting)
             lighting->setEnabled(enabled && settings.value("modules/windows/lighting", false).toBool(),
@@ -303,6 +372,10 @@ void Controller::setModuleEnabled(const QString &module, bool enabled) {
         windowsSlowClock.invalidate();
         mediaClock.invalidate();
         inventoryClock.invalidate();
+        invalidatePowerState();
+        displayClock.invalidate();
+        displaySchedule.invalidate();
+        displayExpiry.stop();
         if (enabled && nativeWindow)
             audioMonitor.start(reinterpret_cast<HWND>(nativeWindow));
         else
@@ -347,6 +420,7 @@ void Controller::setPollingInterval(const QString &module, int milliseconds) {
     } else if (module == "hwinfo") {
         milliseconds = qBound(100, milliseconds, 10000);
         settings.setValue("hwinfo_check_ms", milliseconds);
+        hwinfoIntervalMs = milliseconds;
         hwinfoTimer.setInterval(milliseconds);
     } else
         return;
@@ -390,7 +464,7 @@ void Controller::saveSources(const QVariantMap &options) {
         if (valid.contains(it.key()))
             settings.setValue("sources/" + it.key(), it.value().toBool());
     ++collectionGeneration;
-    refreshSlow = true;
+    refreshWindowsJobs();
     scheduleSettingsFlush();
     browserPending = true;
     if (browserVisible && !browserInteracting)
@@ -408,80 +482,171 @@ void Controller::saveAudioMeterInterval(int milliseconds) {
     emit changed();
 }
 
-void Controller::sampleWindows() {
-    optionalWindows->configure(sourceOptions(), moduleEnabled("windows"), testMode,
-                               settings.value("sources/audio_level_ms", 500).toInt());
-    pollDisplays();
-    if (!moduleEnabled("windows"))
+void Controller::refreshWindowsJobs() {
+    // Only the worker accepting a job consumes its pending refresh.
+    mediaSchedule.invalidate();
+    inventorySchedule.invalidate();
+    slowSchedule.invalidate();
+}
+
+void Controller::sampleWindowsJobs() {
+    if (!moduleEnabled("windows")) {
+        windowsJobsTimer.stop();
         return;
-    if (controlPermissions()["power_plan"].toBool() && !powerJob.isRunning() &&
-        (!powerClock.isValid() || powerClock.elapsed() > 10000)) {
+    }
+    pollDisplays();
+    const bool powerEnabled = controlPermissions()["power_plan"].toBool();
+    // A stalled scan still wakes the job scheduler. Retire its previous result once.
+    if (!powerInfo.isEmpty() && powerFreshUntil.hasExpired()) {
+        powerInfo = {};
+        publish();
+    }
+    if (powerEnabled && !powerJob.isRunning() && (!powerClock.isValid() || powerClock.elapsed() >= 10000)) {
         powerClock.restart();
         powerJob.onStatus = [this](QString error) { workerStatus("Power plans", error); };
-        powerJob.submit([] { return WindowsCommands::powerState(); },
-                        [this](QJsonObject info) {
-                            powerInfo = info;
+        powerJob.submit([read = testPowerState] { return read ? read() : WindowsCommands::powerState(); },
+                        [this, deadline = QDeadlineTimer(30000, Qt::PreciseTimer)](QJsonObject info) {
+                            // Only one scan can run. Invalidation during it requests a replacement.
+                            if (!powerClock.isValid() || deadline.hasExpired() ||
+                                !controlPermissions()["power_plan"].toBool())
+                                return;
+                            powerFreshUntil = deadline;
+                            powerInfo = std::move(info);
                             publish();
                         });
     }
     const auto generation = collectionGeneration;
-    const auto eventsAtStart = eventCounter;
-    auto options = sourceOptions();
+    const auto options = sourceOptions();
     if (!mediaJob.isRunning() &&
-        (!mediaSchedule.isValid() || mediaSchedule.elapsed() >= 15000 || refreshSlow)) {
+        (!mediaSchedule.isValid() || mediaSchedule.elapsed() >= 15000)) {
         mediaSchedule.restart();
         const bool enabled = options["media"].toBool() && !testMode;
         const bool titles = options["media_titles"].toBool();
         mediaJob.onStatus = [this](QString error) { workerStatus("Media sessions", error); };
         mediaJob.submit([enabled, titles] { return enabled ? readMediaSessions(titles) : QJsonArray{}; },
-                        [this, generation](QJsonArray rows) {
+                        [this, generation, started = mediaSchedule](QJsonArray rows) {
                             if (generation != collectionGeneration) {
                                 mediaSchedule.invalidate();
                                 return;
                             }
+                            mediaClock = started;
                             mergeReadings("windows", rows, 7);
-                            mediaClock.restart();
                             publish();
                             emit changed();
                             emit sensorsChanged();
                         });
     }
-    options["refresh_slow"] = refreshSlow;
-    if (!slowJob.isRunning())
-        refreshSlow = false;
-    auto fast = options;
-    fast["_fast_only"] = true;
-    auto slow = options;
-    slow["_slow_only"] = true;
-    if ((!inventorySchedule.isValid() || inventorySchedule.elapsed() >= 10000 ||
-         options["refresh_slow"].toBool()) &&
-        !inventoryJob.isRunning()) {
+    if ((!inventorySchedule.isValid() || inventorySchedule.elapsed() >= 10000) && !inventoryJob.isRunning()) {
         inventorySchedule.restart();
         auto opts = options;
         opts["_inventory_only"] = true;
-        inventoryJob.submit([collector = inventory, opts] { return collector->collect(opts); },
-                            [this, generation](QJsonArray rows) {
-                                if (generation != collectionGeneration)
+        QJsonArray configured;
+        for (const auto &id : configuredReadingIds())
+            if (id.startsWith("win_disk_") && catalog.contains(id))
+                configured.append(QJsonObject{{"id", id}, {"group", catalog.value(id).value("group")}});
+        inventoryJob.submit([collector = inventory, opts, configured] {
+                                return collector->collect(opts, configured);
+                            },
+                            [this, generation, started = inventorySchedule](QJsonArray rows) {
+                                if (generation != collectionGeneration) {
+                                    inventorySchedule.invalidate();
                                     return;
+                                }
+                                inventoryClock = started;
                                 mergeReadings("windows", rows, 3);
-                                inventoryClock.restart();
                                 publish();
                                 emit sensorsChanged();
                             });
     }
-    auto collect = [](std::shared_ptr<WindowsCollector> collector, QJsonObject options) {
-        return collector->collect(options);
+    if ((!slowSchedule.isValid() || slowSchedule.elapsed() >= 10000) && !slowJob.isRunning()) {
+        auto slow = options;
+        slow["_slow_only"] = true;
+        slow["refresh_slow"] = !slowSchedule.isValid();
+        slowSchedule.restart();
+        slowJob.submit([collector = slowWindows, slow] { return collector->collect(slow); },
+                       [this, generation, started = slowSchedule](QJsonArray rows) {
+                           if (generation != collectionGeneration) {
+                               slowSchedule.invalidate();
+                               return;
+                           }
+                           for (auto value : rows) {
+                               const auto row = value.toObject();
+                               if (row["id"] == "win_notifications_status" &&
+                                   catalog.value("win_notifications_status")["value"] != row["value"])
+                                   log("Notifications: " + row["value"].toString());
+                           }
+                           windowsSlowClock = started;
+                           mergeReadings("windows", rows, 2);
+                           publish();
+                           emit changed();
+                           emit sensorsChanged();
+                       });
+    }
+    // Wake at the earliest source deadline. Only retry overdue busy workers once a second.
+    const auto remaining = [](const QElapsedTimer &clock, int period) {
+        const auto elapsed = clock.isValid() ? clock.elapsed() : period;
+        return elapsed >= period ? 1000 : period - int(elapsed);
     };
-    windowsJob.submit([collector = windows, fast] {
+    int next = qMin(remaining(inventorySchedule, 10000), remaining(mediaSchedule, 15000));
+    if (powerEnabled)
+        next = qMin(next, remaining(powerClock, 10000));
+    next = qMin(next, remaining(slowSchedule, 10000));
+    if (displaysEnabled())
+        next = qMin(next, remaining(displaySchedule, 10000));
+    if (!testMode || sampleTimer.isActive())
+        windowsJobsTimer.start(next);
+}
+
+void Controller::sampleWindows() {
+    auto fast = sourceOptions();
+    optionalWindows->configure(fast, moduleEnabled("windows"), testMode,
+                               settings.value("sources/audio_level_ms", 500).toInt());
+    sampleWindowsJobs();
+    sampleFastWindows(std::move(fast));
+}
+
+void Controller::sampleFastWindows(QJsonObject fast) {
+    if (!moduleEnabled("windows")) {
+        windowsRefreshPending = false;
+        return;
+    }
+    if (windowsJob.isRunning()) {
+        // Ordinary polling ticks can be skipped. A device, session or settings
+        // change invalidates the in-flight result and needs a replacement.
+        windowsRefreshPending = windowsJobGeneration != collectionGeneration;
+        return;
+    }
+    windowsRefreshPending = false;
+    const auto generation = collectionGeneration;
+    windowsJobGeneration = generation;
+    const auto eventsAtStart = eventCounter;
+    fast["_fast_only"] = true;
+    struct FastWindowsResult {
+        QJsonArray readings;
+        QString wifiIssue;
+        bool networkSnapshotComplete;
+    };
+    windowsJob.submit([collector = windows, fast, fake = testFastWindows] {
+                          if (fake)
+                              return FastWindowsResult{fake(fast), {}, false};
                           auto rows = collector->collect(fast);
-                          return std::make_pair(std::move(rows), collector->wifiIssue());
+                          return FastWindowsResult{std::move(rows), collector->wifiIssue(),
+                                                   collector->networkSnapshotComplete()};
                       },
-                      [this, generation, eventsAtStart](std::pair<QJsonArray, QString> result) {
+                      [this, generation, eventsAtStart, started = sampleStart()](FastWindowsResult result) {
                           if (generation != collectionGeneration)
                               return;
-                          auto rows = std::move(result.first);
-                          if (wifiIssue != result.second) {
-                              wifiIssue = result.second;
+                          windowsClock = started;
+                          // An expired network snapshot must not prune current adapter metadata.
+                          if (!collectionReadingFresh(started.elapsed(), 30000)) {
+                              publish();
+                              emit changed();
+                              emit sensorsChanged();
+                              return;
+                          }
+                          auto rows = std::move(result.readings);
+                          if (wifiIssue != result.wifiIssue) {
+                              wifiIssue = result.wifiIssue;
                               log(wifiIssue.isEmpty() ? "Wi-Fi access warning cleared" : wifiIssue);
                           }
                           for (qsizetype i = 0; i < rows.size(); ++i) {
@@ -493,32 +658,13 @@ void Controller::sampleWindows() {
                               windowsClock.invalidate();
                           else {
                               mergeReadings("windows", rows, 1);
-                              windowsClock.restart();
+                              if (result.networkSnapshotComplete)
+                                  pruneMissingNetworkReadings();
                           }
                           publish();
                           emit changed();
                           emit sensorsChanged();
                       });
-    if ((!slowSchedule.isValid() || slowSchedule.elapsed() >= 10000 || options["refresh_slow"].toBool()) &&
-        !slowJob.isRunning()) {
-        slowSchedule.restart();
-        slowJob.submit([collector = slowWindows, slow, collect] { return collect(collector, slow); },
-                       [this, generation](QJsonArray rows) {
-                           if (generation != collectionGeneration)
-                               return;
-                           for (auto value : rows) {
-                               const auto row = value.toObject();
-                               if (row["id"] == "win_notifications_status" &&
-                                   catalog.value("win_notifications_status")["value"] != row["value"])
-                                   log("Notifications: " + row["value"].toString());
-                           }
-                           mergeReadings("windows", rows, 2);
-                           windowsSlowClock.restart();
-                           publish();
-                           emit changed();
-                           emit sensorsChanged();
-                       });
-    }
 }
 
 void Controller::mergeReadings(const QString &source, const QJsonArray &rows, int scope) {
@@ -529,13 +675,16 @@ std::function<Controller::ReadingsUpdate(const QJsonArray &)>
 Controller::prepareReadingsUpdate(const QString &source, int scope) {
     if (catalogSourceIndexSize != catalog.size()) {
         reportedReadingIds.clear();
+        unconfirmedReadingIds.clear();
         historicalReadingIds.clear();
+        missingNetworkReadings.clear();
         for (auto it = catalog.cbegin(); it != catalog.cend(); ++it) {
             const auto &row = it.value();
+            const auto source = row.value("source").toString();
             if (row.value("available").toBool() || (!row.value("value").isNull() && row.contains("value")))
-                reportedReadingIds[row.value("source").toString()].insert(it.key());
+                reportedReadingIds[source].insert(it.key());
             else
-                historicalReadingIds.insert(it.key());
+                unconfirmedReadingIds[source][readingScope(source, it.key(), row)].insert(it.key());
         }
         catalogSourceIndexSize = catalog.size();
     }
@@ -554,17 +703,7 @@ Controller::prepareReadingsUpdate(const QString &source, int scope) {
             if (incoming.contains(id))
                 continue;
             const auto previous = catalog.value(id);
-            const int rowScope = id.startsWith("win_opt_") ? OptionalWindows::scopeForId(id)
-                                 : id.startsWith("win_media_") ? 7
-                                 : id.startsWith("win_display_") ? 6
-                                 : source == "icue" ? (previous.value("icueAutomation").toBool() ? 4 : 5)
-                                 : id.startsWith("win_disk_")
-                                     ? 3
-                                     : (id.startsWith("win_security_") || id.startsWith("win_events_") ||
-                                                id.startsWith("win_notifications_")
-                                            ? 2
-                                            : 1);
-            if (previous.value("source") == source && (scope == 0 || scope == rowScope)) {
+            if (previous.value("source") == source && (scope == 0 || scope == readingScope(source, id, previous))) {
                 update.sourceIds.remove(id);
                 update.disappeared.insert(id);
                 if (previous.value("available").toBool())
@@ -594,7 +733,7 @@ Controller::prepareReadingsUpdate(const QString &source, int scope) {
                     update.autoSelected.insert(id);
             } else if (!update.metadataChanged) {
                 const auto previous = catalog.value(id);
-                update.metadataChanged = previous.value("group") != row["group"] || previous.value("name") != row["name"];
+                update.metadataChanged = !sameReadingMetadata(previous, row);
             }
             catalog[id] = row;
             if (!update.sourceIds.contains(id)) {
@@ -608,82 +747,175 @@ Controller::prepareReadingsUpdate(const QString &source, int scope) {
     };
 }
 
-QSet<QString> Controller::reclaimCatalogSpace(const ReadingsUpdate &update) {
-    QSet<QString> evicted;
-    if (catalog.size() + update.inserted.size() <= catalogLimit)
-        return evicted;
-    QSet<QString> iconIds;
+QSet<QString> Controller::configuredReadingIds() const {
+    auto ids = selected | favourites;
+    for (auto it = publishingPolicies.constBegin(); it != publishingPolicies.constEnd(); ++it) {
+        const auto policy = it.value().toObject();
+        // A disabled network reading keeps its sharing policy in settings even
+        // after its adapter disappears and we retire its display metadata.
+        if (it.key().startsWith("win_net_") && policy.value("scope").toInt(1) == 0
+            && !policy.value("high").toBool() && policy.value("decimals").toInt(-1) == -1
+            && !policy.contains("intervalMs") && !policy.contains("maxWaitMs") && !policy.contains("threshold"))
+            continue;
+        ids.insert(it.key());
+    }
     for (const auto &item : sensorTray->entries()) {
         const auto row = item.toMap();
-        iconIds.insert(row.value("sensor", row.value("id")).toString());
+        ids.insert(row.value("sensor", row.value("id")).toString());
     }
     for (const auto &item : sensorTray->taskbarIcons()->entries())
-        iconIds.insert(item.toMap().value("sensor").toString());
-    const auto configured = [&](const QString &id) {
-        return selected.contains(id) || favourites.contains(id) || publishingPolicies.contains(id) || iconIds.contains(id);
-    };
-    qsizetype needed = 0;
-    for (const auto &id : update.inserted)
-        if (!catalog.contains(id)) ++needed;
-    for (auto it = historicalReadingIds.begin(); it != historicalReadingIds.end() && catalog.size() + needed > catalogLimit;) {
-        if (configured(*it)) {
+        ids.insert(item.toMap().value("sensor").toString());
+    ids.unite(desktop->homeAssistant()->localReadingIds());
+    for (const auto &home : settings.value("desktop/local_origins").toMap())
+        for (const auto &binding : home.toMap())
+            ids.insert(binding.toMap().value("local_reading_id").toString());
+    return ids;
+}
+
+void Controller::pruneMissingNetworkReadings() {
+    if (!networkPrunePending)
+        return;
+    networkPrunePending = false;
+    if (missingNetworkReadings.isEmpty())
+        return;
+    const auto pinned = configuredReadingIds();
+    const auto live = reportedReadingIds.value("windows");
+    const bool indexValid = catalogSourceIndexSize == catalog.size();
+    const auto previousSize = catalog.size();
+    for (auto it = missingNetworkReadings.begin(); it != missingNetworkReadings.end();) {
+        // Wi-Fi details can disappear while WLAN access is disabled on a live adapter.
+        const auto adapter = it->section('_', 0, 2);
+        if (pinned.contains(*it) || live.contains(adapter + "_connected")) {
             ++it;
             continue;
         }
-        evicted.insert(*it);
         catalog.remove(*it);
-        it = historicalReadingIds.erase(it);
+        it = missingNetworkReadings.erase(it);
     }
-    // Admit returning configured readings first if only a few slots are available.
-    // If every remaining reading is live, keep the existing live set stable.
-    for (const auto &id : update.inserted)
-        if (catalog.size() < catalogLimit && configured(id) && !catalog.contains(id))
-            catalog.insert(id, update.after.value(id));
-    return evicted;
+    if (previousSize != catalog.size()) {
+        if (indexValid)
+            catalogSourceIndexSize = catalog.size();
+        scheduleCatalogPersistence();
+    }
 }
 
 void Controller::applyReadingsUpdate(const QString &source, const ReadingsUpdate &update, int scope) {
     const bool indexValid = catalogSourceIndexSize == catalog.size();
-    auto sourceIds = update.sourceIds;
-    historicalReadingIds.unite(update.disappeared);
-    historicalReadingIds.subtract(update.appeared);
-    const auto evicted = reclaimCatalogSpace(update);
-    qsizetype rejected = 0;
-    if (!catalog.applyChanges(update.before, update.after, catalogLimit, evicted)) {
-        // Another collector can fill the remaining slots while this job runs.
-        rejected = sourceIds.removeIf([this](const QString &id) { return !catalog.contains(id); });
+    const auto &sourceIds = update.sourceIds;
+    auto disappeared = update.disappeared;
+    auto cached = unconfirmedReadingIds.find(source);
+    if (update.hasReadings && cached != unconfirmedReadingIds.end()) {
+        QSet<QString> checked;
+        if (scope == 0) {
+            for (const auto &ids : std::as_const(cached.value()))
+                checked.unite(ids);
+            unconfirmedReadingIds.erase(cached);
+        } else {
+            checked = cached->take(scope);
+            if (cached->isEmpty())
+                unconfirmedReadingIds.erase(cached);
+        }
+        disappeared.unite(checked - sourceIds);
     }
-    if (catalogRejected.value(source).value(scope) != rejected) {
-        if (rejected) catalogRejected[source][scope] = rejected;
-        else catalogRejected[source].remove(scope);
-        emit changed();
+    for (const auto &id : std::as_const(disappeared)) {
+        if (source == "windows" && id.startsWith("win_net_")) {
+            missingNetworkReadings.insert(id);
+            networkPrunePending = true;
+        } else
+            historicalReadingIds.insert(id);
+    }
+    historicalReadingIds.subtract(update.appeared);
+    if (source == "windows")
+        missingNetworkReadings.subtract(update.appeared);
+    catalog.applyChanges(update.before, update.after);
+    bool pruned = false;
+    if (!disappeared.isEmpty() && historicalReadingIds.size() > historicalCacheSize) {
+        const auto pinned = configuredReadingIds();
+        for (auto it = historicalReadingIds.begin();
+             it != historicalReadingIds.end() && historicalReadingIds.size() > historicalCacheSize;) {
+            if (pinned.contains(*it)) {
+                ++it;
+            } else {
+                catalog.remove(*it);
+                it = historicalReadingIds.erase(it);
+                pruned = true;
+            }
+        }
     }
     reportedReadingIds[source] = sourceIds;
     if (indexValid)
         catalogSourceIndexSize = catalog.size();
-    selected.unite(update.autoSelected & sourceIds);
+    // An imported or previously pruned drive can already have an explicit
+    // sharing policy. Rediscovery must not re-enable a deselected reading.
+    for (const auto &id : update.autoSelected)
+        if (sourceIds.contains(id) && !publishingPolicies.contains(id))
+            selected.insert(id);
     const QString selectionKey = source == "beacn"      ? "beacn_selection_initialized"
+                                 : source == "voicemeeter" ? "voicemeeter_selection_initialized"
                                  : source == "custom"   ? "custom_selection_initialized"
                                  : source == "coretemp" ? "coretemp_selection_initialized"
+                                 : source == "flux"     ? "flux_selection_initialized"
                                  : source == "nvidia"   ? "nvidia_selection_initialized"
                                  : source == "icue"   ? (scope == 4 ? "icue_automation_selection_initialized"
                                                                     : "icue_selection_initialized")
                                  : source == "hwinfo" ? "selection_initialized"
                                                       : "windows_selection_initialized";
     const bool initialize =
-        (source != "windows" || scope == 0 || scope == 1) && !settings.value(selectionKey, false).toBool();
+        (source != "windows" || scope == 0 || scope == 1) && !settings.value(selectionKey, false).toBool() &&
+        !settings.value("sensor_selection_restored", false).toBool();
     if (initialize && update.hasReadings) {
         selected.unite(update.recommended & sourceIds);
         settings.setValue(selectionKey, true);
         settings.setValue("selected", QStringList(selected.begin(), selected.end()));
     }
-    if (update.metadataChanged || update.inserted.size() > rejected || !evicted.isEmpty()) {
-        ++catalogMetadataRevision;
+    if (update.metadataChanged || !update.inserted.isEmpty() || pruned) {
         settings.setValue("selected", QStringList(selected.begin(), selected.end()));
-        metadataPending = true;
-        if (!metadataTimer.isActive())
-            metadataTimer.start();
+        scheduleCatalogPersistence();
     }
+}
+
+void Controller::scheduleCatalogPersistence() {
+    ++catalogMetadataRevision;
+    metadataPending = true;
+    if (!metadataTimer.isActive())
+        metadataTimer.start();
+}
+
+void Controller::restoreCatalog() {
+    QFile cache(settings.fileName() + ".catalog.jsonl");
+    QJsonArray saved;
+    bool valid = false;
+    if (cache.open(QIODevice::ReadOnly)) {
+        QSet<QString> ids;
+        const auto header = QJsonDocument::fromJson(cache.readLine()).object();
+        const auto expected = header.value("count").toInteger(-1);
+        valid = header.value("version").toInt() == 1 && expected >= 0;
+        while (valid && !cache.atEnd()) {
+            const auto row = QJsonDocument::fromJson(cache.readLine()).object();
+            const auto id = row.value("id").toString();
+            valid = !id.isEmpty() && !ids.contains(id) && saved.size() < expected;
+            if (valid) {
+                ids.insert(id);
+                saved.append(row);
+            }
+        }
+        valid = valid && cache.error() == QFileDevice::NoError && saved.size() == expected;
+        if (!valid)
+            log("Ignoring incomplete or invalid local sensor catalogue cache.");
+    }
+    if (!valid)
+        saved = QJsonDocument::fromJson(settings.value("catalog").toByteArray()).array();
+    for (const auto &value : saved) {
+        auto row = value.toObject();
+        const auto id = row.value("id").toString();
+        if (id.isEmpty())
+            continue;
+        row["value"] = QJsonValue::Null;
+        row["available"] = false;
+        catalog.insert(id, row);
+    }
+    if (settings.contains("catalog"))
+        scheduleCatalogPersistence();
 }
 
 void Controller::persistCatalog() {
@@ -695,23 +927,36 @@ void Controller::persistCatalog() {
     }
     metadataPending = false;
     const auto rows = catalog;
-    const auto path = settings.fileName();
+    const auto path = settings.fileName() + ".catalog.jsonl";
     metadataJob.submit(
         [rows, path] {
-            QJsonArray metadata;
-            for (auto row : rows) {
+            QSaveFile output(path);
+            if (!output.open(QIODevice::WriteOnly))
+                return false;
+            const auto writeRecord = [&](const QJsonObject &record) {
+                const auto line = QJsonDocument(record).toJson(QJsonDocument::Compact) + '\n';
+                return output.write(line) == line.size();
+            };
+            if (!writeRecord({{"version", 1}, {"count", rows.size()}}))
+                return false;
+            for (auto it = rows.cbegin(); it != rows.cend(); ++it) {
+                auto row = it.value();
+                row["id"] = it.key();
                 row.remove("value");
                 row.remove("available");
-                metadata.append(row);
+                if (!writeRecord(row))
+                    return false;
             }
-            QSettings output(path, SettingsStore::format());
-            output.setValue("catalog", QJsonDocument(metadata).toJson(QJsonDocument::Compact));
-            output.sync();
-            return output.status() == QSettings::NoError;
+            return output.commit();
         },
         [this](bool ok) {
             if (!ok)
                 log("Could not persist sensor catalogue");
+            else if (settings.contains("catalog")) {
+                // Keep the legacy copy until its standalone replacement is committed.
+                settings.remove("catalog");
+                scheduleSettingsFlush();
+            }
             if (metadataPending)
                 metadataTimer.start();
         });
@@ -732,23 +977,26 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
     const auto wanted = ids ? *ids : QSet<QString>{};
     const auto options = sourceOptions();
     const bool optionalEnabled = moduleEnabled("windows");
-    const auto fresh = [this](const QElapsedTimer &clock, int minimumMs) {
-        return collectionReadingFresh(clock.isValid() ? clock.elapsed() : -1, minimumMs);
+    const auto fresh = [](const QElapsedTimer &clock, int maximumMs) {
+        return clock.isValid() && clock.elapsed() < maximumMs;
     };
-    const bool windowsReady = optionalEnabled && fresh(windowsClock, 30000);
+    const bool windowsReady = optionalEnabled && windowsClock.isValid() &&
+                              collectionReadingFresh(windowsClock.elapsed(), 30000);
     const bool hwinfoReady = healthy(), hwinfoValid = latest.valid;
     const auto hwinfoStatus = latest.status;
     const bool automationReady = icueAutomationState()["connected"].toBool();
     const bool directReady = icueDirectEnabled() && icueData["connected"].toBool() && icueClock.isValid() &&
                              icueClock.elapsed() < 15000;
     const bool beacnEnabled = moduleEnabled("beacn"), beacnReady = beacnData.value("ready").toBool();
+    const bool beacnDriver = beacnData.value("connected").toBool();
     const bool coretempReady = coretempHealthy(), nvidiaReady = nvidiaHealthy();
+    const bool fluxReady = fluxConnected(), fluxExtras = fluxExtended();
+    const bool voicemeeterReady = voicemeeterHealthy();
     const bool customReady = moduleEnabled("custom");
     const bool storageReady = optionalEnabled && fresh(inventoryClock, 30000);
     const bool mediaReady = optionalEnabled && fresh(mediaClock, 45000);
     const bool slowReady = optionalEnabled && fresh(windowsSlowClock, 120000);
-    const bool displaysReady = displaysEnabled() && displayInfo["available"].toBool() &&
-                               fresh(displayClock, 30000);
+    const bool displaysReady = this->displaysReady();
     QJsonArray appReadings;
     auto add = [&](QString id, QString name, QJsonValue value, QString kind, QString unit = "") {
         if (ids && !ids->contains("app_" + id))
@@ -777,7 +1025,8 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
     add("hwinfo_healthy", "HWiNFO healthy",
         options["hwinfo"].toBool() ? QJsonValue(healthy()) : QJsonValue(QJsonValue::Null), "binary");
     add("windows_healthy", "Windows collection healthy", windowsReady, "binary");
-    add("display_on", "Console display on", displayState, "binary");
+    add("display_on", "Console display on", optionalEnabled ? displayState : QJsonValue(QJsonValue::Null),
+        "binary");
     return [=] {
         QJsonArray result;
         // Preserve the public catalogue order independently of snapshot storage pages.
@@ -799,9 +1048,17 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
             const QString source = row.value("source").toString();
             bool allowed = true;
             if (source == "beacn")
-                allowed = beacnEnabled && (id == "beacn_ready" || beacnReady);
+                allowed = beacnEnabled && (id == "beacn_ready" ||
+                                           (id == "beacn_sample_rate" ? beacnDriver : beacnReady));
+            else if (source == "voicemeeter")
+                allowed = voicemeeterReady;
             else if (source == "coretemp")
                 allowed = coretempReady;
+            else if (source == "flux") {
+                if (id.endsWith("_target") && !fluxExtras)
+                    continue;
+                allowed = id.endsWith("_target") || fluxReady;
+            }
             else if (source == "nvidia")
                 allowed = nvidiaReady;
             else if (source == "custom")
@@ -845,7 +1102,7 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
                     allowed = allowed && options["session"].toBool();
             }
             const bool available = allowed && row.value("available").toBool();
-            if (row.value("available").toBool() != available)
+            if (row.value("available") != QJsonValue(available))
                 row["available"] = available;
             if (!row.value("available").toBool()) {
                 if (!row.value("value").isNull())
@@ -999,7 +1256,7 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
     const auto favourites = this->favourites;
     const auto options = sourceOptions();
     QSet<QString> sources;
-    for (auto source : {"windows", "hwinfo", "nvidia", "coretemp", "beacn", "wallpaper", "custom"})
+    for (auto source : {"windows", "hwinfo", "nvidia", "coretemp", "flux", "beacn", "voicemeeter", "wallpaper", "custom"})
         if (moduleEnabled(source))
             sources.insert(source);
     const auto wallpaper = wallpaperState();
@@ -1011,6 +1268,7 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
         icueData["connected"].toBool() && icueClock.isValid() && icueClock.elapsed() < 15000;
     const auto automation = icueAutomationState();
     const bool displaysEnabled = this->displaysEnabled();
+    const bool displaysReady = this->displaysReady();
     const auto displayInfo = this->displayInfo;
     const bool displayBusy = (displayJob.isRunning() && !displayQuerying) || displayCommandQueued,
                displayPending = !displayRollback.isEmpty();
@@ -1158,7 +1416,7 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
                     {"monitor", m["id"].toString()},
                     {"options", options},
                     {"value", value},
-                    {"available", displayInfo["available"].toBool() && !displayBusy && !displayPending},
+                    {"available", displaysReady && !displayBusy && !displayPending},
                     {"enabled", true},
                     {"primary", m["primary"].toBool()},
                     {"desktopEnabled", m["enabled"].toBool()}});
@@ -1332,10 +1590,12 @@ QVariantList Controller::formatBrowser(QVariantList browserRows, QVariantMap fil
         QString title = meta["categoryName"].toString();
         if (title.isEmpty())
             title = it.key().startsWith("coretemp")    ? "Core Temp" + it.key().mid(8)
+                    : it.key().startsWith("flux")      ? "f.lux"
                     : it.key().startsWith("hwinfo")    ? "HWiNFO" + it.key().mid(6)
                     : it.key().startsWith("icue")      ? "iCUE" + it.key().mid(4)
                     : it.key().startsWith("nvidia")    ? "NVIDIA" + it.key().mid(6)
                     : it.key().startsWith("wallpaper") ? "Wallpaper Engine" + it.key().mid(9)
+                    : it.key().startsWith("voicemeeter") ? "Voicemeeter" + it.key().mid(11)
                     : it.key().startsWith("beacn")     ? "BEACN" + it.key().mid(5)
                     : it.key().startsWith("custom")    ? "Custom" + it.key().mid(6)
                                                        : "Windows" + it.key().mid(7);
@@ -1428,34 +1688,48 @@ void Controller::setCategoryEnabled(const QString &category, bool enabled) {
             selected.insert(id);
             restoreSharingScope(id);
         } else
-            selected.remove(id);
+            unshareReading(id);
     }
     persistSelection();
+}
+
+void Controller::updateSharingBit(const QString &id, int bit, bool enabled) {
+    auto policy = sensorPolicyForEdit(id);
+    if (bit == 4) {
+        policy["high"] = enabled;
+    } else {
+        // A displayed row can be one browser refresh behind the last click.
+        const int scope = selected.contains(id) ? policy["scope"].toInt(1) : 0;
+        const int updated = enabled ? scope | bit : scope & ~bit;
+        policy["scope"] = updated;
+        if (updated)
+            selected.insert(id);
+        else
+            selected.remove(id);
+    }
+    settings.setValue("publishing/" + id, policy.toVariantMap());
+    publishingPolicies[id] = policy;
+}
+
+void Controller::setSensorSharing(const QString &id, int bit, bool enabled) {
+    const QSet<QString> requested{id};
+    if ((bit != 1 && bit != 2 && bit != 4) ||
+        (!catalog.contains(id) && allReadings(&requested).isEmpty()))
+        return;
+    updateSharingBit(id, bit, enabled);
+    persistSelection(bit != 4);
 }
 
 void Controller::setCategoryPublishing(const QString &category, int bit, bool enabled) {
     if (bit != 1 && bit != 2 && bit != 3 && bit != 4)
         return;
-    for (const auto &id : categorySensorIds(category)) {
-        auto policy = publishingPolicies.value(id).toObject();
-        if (bit == 4)
-            policy["high"] = enabled;
-        else {
-            const int scope = selected.contains(id) ? policy["scope"].toInt(1) : 0;
-            const int updated = enabled ? scope | bit : scope & ~bit;
-            policy["scope"] = updated;
-            if (updated)
-                selected.insert(id);
-            else
-                selected.remove(id);
-        }
-        settings.setValue("publishing/" + id, policy.toVariantMap());
-        publishingPolicies[id] = policy;
-    }
-    persistSelection();
+    for (const auto &id : categorySensorIds(category))
+        updateSharingBit(id, bit, enabled);
+    persistSelection(bit != 4);
 }
 
 void Controller::setFavourite(const QString &id, bool enabled) {
+    networkPrunePending = !missingNetworkReadings.isEmpty();
     if (enabled)
         favourites.insert(id);
     else
@@ -1512,23 +1786,30 @@ void Controller::enableNativeEvents(quintptr window) {
 }
 
 bool Controller::nativeEventFilter(const QByteArray &, void *message, qintptr *) {
-    if (!moduleEnabled("windows"))
-        return false;
     const auto *msg = static_cast<MSG *>(message);
-    if (msg->message == WM_DISPLAYCHANGE || msg->message == WM_DEVICECHANGE) {
-        displayClock.invalidate();
-        pollDisplays();
-    }
-    if (msg->message == WM_POWERBROADCAST && msg->wParam == PBT_POWERSETTINGCHANGE) {
+    if (msg->message == WM_DEVICECHANGE &&
+        (msg->wParam == DBT_DEVNODES_CHANGED || msg->wParam == DBT_DEVICEARRIVAL))
+        beacnModule.devicesChanged();
+    // Registration lasts for the lifetime of the window. Windows may send its
+    // only initial state while the module is off. Keep it private until enabled.
+    if (msg->message == WM_POWERBROADCAST && msg->wParam == PBT_POWERSETTINGCHANGE && msg->lParam) {
         const auto *setting = reinterpret_cast<POWERBROADCAST_SETTING *>(msg->lParam);
         if (setting->PowerSetting == GUID_CONSOLE_DISPLAY_STATE && setting->DataLength == sizeof(DWORD)) {
             DWORD state;
             memcpy(&state, setting->Data, sizeof(state));
             displayState = state != 0;
-            publishEvent({"app_display_on"});
-            emit sensorsChanged();
+            if (moduleEnabled("windows")) {
+                publishEvent({"app_display_on"});
+                emit sensorsChanged();
+            }
         }
     }
+    if (!moduleEnabled("windows"))
+        return false;
+    if (msg->message == WM_DEVICECHANGE || msg->message == WM_WTSSESSION_CHANGE)
+        ++collectionGeneration;
+    if (msg->message == WM_DISPLAYCHANGE || msg->message == WM_DEVICECHANGE)
+        refreshDisplays();
     auto patch = [this](const QString &id, QJsonValue value) {
         if (!catalog.contains(id))
             return;
@@ -1541,10 +1822,22 @@ bool Controller::nativeEventFilter(const QByteArray &, void *message, qintptr *)
         eventVersions[id] = ++eventCounter;
     };
     if (msg->message == AudioMonitor::VolumeMessage) {
-        patch("win_audio_volume", double(msg->wParam) / 10);
-        patch("win_audio_muted", bool(msg->lParam));
-        publishEvent({"win_audio_volume", "win_audio_muted"});
-        emit sensorsChanged();
+        QJsonArray changedIds;
+        const auto updateAudio = [&](const QString &id, QJsonValue value) {
+            const auto old = catalog.value(id);
+            if (old.isEmpty())
+                return;
+            if (!old.value("available").toBool() || old.value("value") != value)
+                changedIds.append(id);
+            // Even a repeated reading must supersede an older in-flight sample.
+            patch(id, value);
+        };
+        updateAudio("win_audio_volume", double(msg->wParam) / 10);
+        updateAudio("win_audio_muted", bool(msg->lParam));
+        if (!changedIds.isEmpty()) {
+            publishEvent(changedIds);
+            emit sensorsChanged();
+        }
     }
     if (msg->message == AudioMonitor::DeviceMessage) {
         audioMonitor.refresh();
@@ -1558,9 +1851,7 @@ bool Controller::nativeEventFilter(const QByteArray &, void *message, qintptr *)
         }
     }
     if (msg->message == WM_DEVICECHANGE || msg->message == WM_WTSSESSION_CHANGE) {
-        ++collectionGeneration;
-        refreshSlow = true;
-        inventorySchedule.invalidate();
+        refreshWindowsJobs();
         sampleWindows();
     }
     return false;

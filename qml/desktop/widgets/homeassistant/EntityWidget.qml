@@ -15,7 +15,7 @@ Item {
     property bool activeOnBoard: false
     property bool inCard: false
     readonly property string entityName: displayRow.name || sourceBinding.entityName || ""
-    readonly property string homeName: displayFeed.installation.name || sourceBinding.installationName || ""
+    readonly property string homeName: displayRow.local ? qsTr("WHAT Windows · This PC") : displayFeed.installation.displayName || sourceBinding.installationName || ""
     readonly property bool editsDisplayedState: !!sourceBinding.entityId && !sourceBinding.attribute
         && sourceBinding.entityId === actionBinding.entityId && sourceBinding.installationId === actionBinding.installationId
     readonly property bool compactBody: ["controls/SliderTile.qml", "controls/SelectTile.qml", "controls/InputTile.qml",
@@ -29,12 +29,14 @@ Item {
     readonly property var actionBinding: singleEntity ? displayBinding : widgetSettings.action || ({})
     readonly property var sourceBinding: displayBinding.entityId ? displayBinding : actionBinding
     readonly property var displayRow: displayFeed.row
+    readonly property bool historyAccessible: displayFeed.online && !!displayRow.domain
+        && (hasReading || ["sensor", "number", "input_number", "counter"].includes(displayRow.domain))
     readonly property var actionRow: singleEntity ? displayRow : actionFeed.row
     readonly property bool separateTarget: !!definition.control && !!displayBinding.entityId && !!actionBinding.entityId
         && (displayBinding.installationId !== actionBinding.installationId
             || (displayBinding.registryId && actionBinding.registryId
                 ? displayBinding.registryId !== actionBinding.registryId : displayBinding.entityId !== actionBinding.entityId))
-    readonly property string actionTargetName: [actionFeed.installation.name || actionBinding.installationName || actionBinding.installationId,
+    readonly property string actionTargetName: [actionFeed.installation.displayName || actionBinding.installationName || actionBinding.installationId,
         actionRow.name || actionBinding.entityName || actionBinding.entityId].filter(Boolean).join(" · ")
     signal actionCompleted(bool ok)
     readonly property var entityCapabilities: {
@@ -60,6 +62,7 @@ Item {
     readonly property string bodyPath: {
         if (automaticLight) return "controls/LightTile.qml";
         if (definition.kind === "HaLight") return "controls/DeviceTile.qml";
+        if (controlledFieldChanged) return "controls/ButtonTile.qml";
         if (!automaticEntity) return definition.body || "";
         if (!displayRow.entity_id) return "";
         if (entityCapabilities.length) return "controls/EntityControls.qml";
@@ -75,11 +78,17 @@ Item {
             ? Number(value).toLocaleString(Qt.locale(), "f", digits) : Bindings.readable(value);
         return reading + (displayRow.unit && !sourceBinding.attribute ? " " + displayRow.unit : "");
     }
-    readonly property bool hasReading: displayFeed.online && displayRow.available !== false
+    readonly property bool hasReading: (displayFeed.online || displayRow.local === true) && displayRow.available !== false
         && value !== undefined && value !== null && typeof value !== "object"
         && !["", "unknown", "unavailable", "NaN"].includes(String(value).trim())
+    readonly property bool tooManyTemplates: !singleEntity && !!bridge
+        && Object.values(actionBinding.data || {}).filter(Templates.expression).length > bridge.maximumActionTemplates
+    readonly property var revisedAction: !singleEntity ? Bindings.revisedAction(actionRow, actionBinding, Templates.expression, definition) : null
+    readonly property bool controlledFieldChanged: !!revisedAction && Bindings.fieldChanged(revisedAction, actionBinding, definition.filter)
     readonly property string actionStatus: {
+        if (tooManyTemplates) return qsTr("Use at most %1 action templates. Other fields can use literal values.").arg(bridge.maximumActionTemplates)
         if (!definition.control) return "";
+        if (reviewing && inputConflict) return inputConflict;
         if (singleEntity) {
             if (actionBinding.reviewRequired && (automaticLight || entityCapabilities.length))
                 return automaticLight ? qsTr("Select this light again to enable controls on this imported widget.")
@@ -95,20 +104,51 @@ Item {
         if (!actionRow.actions?.length && actionRow.capabilities?.length) return qsTr("View only");
         if (!actionBinding.service) return qsTr("Choose an action in widget properties.");
         if (!descriptor.id) return qsTr("This action is unavailable in this home.");
+        if (reviewing && !valid)
+            return qsTr("Check the action inputs. A value is missing or invalid.");
+        if (revisedAction && !reviewing && !pending && !feedback) return qsTr("Action inputs changed. Review them before running.");
         return "";
     }
     readonly property bool canAct: activeOnBoard && board && !board.editing && (singleEntity ? displayFeed.online : actionFeed.online)
-        && !!actionBinding.installationId && !actionBinding.reviewRequired
+        && !!actionBinding.installationId && !actionBinding.reviewRequired && !tooManyTemplates
         && (singleEntity ? actionRow.available === true && !!actionRow.actions?.length && (!automaticLight || hasReading) : !!descriptor.id) && !pending
         && actionRow.available !== false
-    readonly property var descriptor: (actionRow.actions || []).find(action => Bindings.matchesAction(action, actionBinding)) || ({})
-    readonly property var primaryField: (descriptor.fields || []).find(field => field.name === actionBinding.field) || Bindings.actionField(definition.filter, descriptor) || ({})
+    readonly property var descriptor: revisedAction || (actionRow.actions || []).find(action => Bindings.matchesAction(action, actionBinding)) || ({})
+    readonly property var primaryField: controlledFieldChanged ? ({}) : (descriptor.fields || []).find(field => field.name === actionBinding.field) || Bindings.actionField(definition.filter, descriptor) || ({})
     readonly property string actionContext: JSON.stringify([Bindings.key(actionBinding), actionBinding.service || "", actionBinding.variant || "", actionBinding.field || "", actionBinding.reviewRequired || false])
     property string renderedContext: ""
     property string pending: ""
+    readonly property bool retainOffscreen: !!pending || reviewing || !!bodyLoader.item?.hasDraft
     readonly property var lightIntent: confirmations.light
     property string actionFeedback: ""
     property bool actionFailed: false
+    // The live row and its editors disappear while hidden. Only keep unsubmitted,
+    // non-secret fields in this widget's in-memory session, never in the layout.
+    property var inputDrafts: ({})
+    property var submittedInput: null
+    function editInput(key, action, name, value) {
+        const field = (action.fields || []).find(entry => entry.name === name);
+        if (!canAct || !field || Bindings.secret(field)) return;
+        const draft = Object.assign({}, inputDrafts[key], {[name]: value});
+        inputDrafts = Object.assign({}, inputDrafts, {[key]: draft});
+    }
+    onActionCompleted: ok => {
+        if (ok && submittedInput && inputDrafts[submittedInput.key] === submittedInput.draft) {
+            const next = Object.assign({}, inputDrafts);
+            delete next[submittedInput.key];
+            inputDrafts = next;
+        }
+        submittedInput = null;
+    }
+    readonly property var sessionState: !pending && (actionFeedback || Object.keys(inputDrafts).length)
+        ? {context: actionContext, feedback: actionFeedback, failed: actionFailed, drafts: inputDrafts} : null
+    function restoreSessionState(saved) {
+        if (saved?.context === actionContext && !pending) {
+            actionFeedback = saved.feedback;
+            actionFailed = saved.failed;
+            inputDrafts = saved.drafts || {};
+        }
+    }
     readonly property bool failed: actionFailed || confirmations.overdue
     readonly property string feedback: !actionFailed && confirmations.overdue
         ? (automaticLight ? qsTr("Light hasn’t confirmed the change. Showing its reported state.")
@@ -118,27 +158,38 @@ Item {
     property bool showOptionalFields: false
     property bool reviewing: false
     property var shownAction: ({})
-    readonly property var missingFields: (shownAction.fields || []).filter(field => showOptionalFields || Bindings.secret(field) || (field.required && requested[field.name] === undefined))
-    readonly property bool valid: (shownAction.fields || []).every(field => {
-        if (!field.required) return true;
-        const value = staged[field.name];
-        if (value === undefined || value === null) return false;
-        if (value !== "") return true;
-        return field.name === "value" && !Bindings.secret(field) && Number(field.min_length || 0) === 0
-                && ["text.set_value", "input_text.set_value"].includes(shownAction.id);
+    readonly property var missingFields: (shownAction.fields || []).filter(field => showOptionalFields || Bindings.secret(field) || (field.required && Bindings.actionValue(requested, field.name) === undefined))
+    readonly property string inputConflict: Bindings.actionConflict(shownAction.id, staged)
+    readonly property bool valid: !inputConflict && (shownAction.fields || []).every(field => {
+        const value = Bindings.actionValue(staged, field.name);
+        if (value === undefined) return !field.required;
+        return savedTemplate(field, value) || Bindings.validActionValue(field, value, shownAction.id);
     })
     function resetInput() {
         reviewing = false;
         showOptionalFields = false;
         staged = {}; requested = {}; shownAction = {};
     }
+    function savedTemplate(field, value) {
+        return !Bindings.secret(field) && Templates.expression(value)
+            && Bindings.actionValue(requested, field.name) === value && Bindings.actionValue(actionBinding.data, field.name) === value;
+    }
     function syncRenderedContext() { renderedContext = actionContext; }
     onActionContextChanged: {
+        inputDrafts = {}; submittedInput = null;
         resetInput(); confirmations.clear(); pending = ""; actionFeedback = ""; actionFailed = false;
         if (automaticEntity) Qt.callLater(syncRenderedContext);
     }
     Component.onCompleted: syncRenderedContext()
     onCanActChanged: if (!canAct) resetInput()
+    onActionRowChanged: {
+        if (!reviewing) return;
+        const current = grantedEntityAction(shownAction);
+        if (current && JSON.stringify(current) === JSON.stringify(shownAction)) return;
+        resetInput();
+        actionFailed = true;
+        actionFeedback = qsTr("Action inputs changed. Open the action again to review them.");
+    }
     function grantedEntityAction(action) {
         if (!action?.id) return null;
         return (actionRow.actions || []).find(candidate => candidate.id === action.id
@@ -166,15 +217,26 @@ Item {
     }
     function run(action, values, configure) {
         if (!canAct || !action || !action.id || !(actionRow.actions || []).some(current => current.id === action.id)) return;
-        const defaults = !singleEntity && Bindings.matchesAction(action, actionBinding) ? actionBinding.data || {} : {};
-        const data = {};
+        const defaults = revisedAction && action.id === revisedAction.id
+            ? Bindings.actionDefaults(revisedAction, actionBinding, Templates.expression)
+            : !singleEntity && Bindings.matchesAction(action, actionBinding) ? actionBinding.data || {} : {};
+        const data = Bindings.actionData();
         for (const field of action.fields || []) {
-            if (!Bindings.secret(field) && defaults[field.name] !== undefined) data[field.name] = defaults[field.name];
-            if (!Bindings.secret(field) && values && values[field.name] !== undefined) data[field.name] = values[field.name];
+            if (Bindings.secret(field)) continue;
+            const live = Bindings.actionValue(values, field.name);
+            const value = live === undefined ? Bindings.actionValue(defaults, field.name) : live;
+            if (value !== undefined) data[field.name] = value;
         }
-        showOptionalFields = configure === true;
-        requested = data; staged = Object.assign({}, data); shownAction = action;
-        if (action.confirm || missingFields.length) {
+        requested = data; staged = Bindings.actionData(data); shownAction = action;
+        // A live input can become invalid without a change to the saved defaults.
+        // Keep it editable, including when the affected field is optional.
+        const invalidInput = !valid && (action.fields || []).some(field => data[field.name] !== undefined
+            && !savedTemplate(field, data[field.name]) && !Bindings.validActionValue(field, data[field.name], action.id));
+        // Show both bounds when either is missing, so a later conflict can be
+        // corrected on either side without reopening the saved action.
+        showOptionalFields = configure === true || !!revisedAction || invalidInput || !!inputConflict
+            || (action.id === "climate.set_temperature_range" && !valid);
+        if (action.confirm || missingFields.length || revisedAction || invalidInput || inputConflict) {
             reviewing = true;
             return;
         }
@@ -194,10 +256,10 @@ Item {
             : definition.filter === "slider" ? [primaryField.name]
             : current.id === "climate.set_temperature" ? ["temperature"] : [];
         const data = staged;
-        const templates = {}, literal = Object.assign({}, data);
+        const templates = Bindings.actionData(), literal = Bindings.actionData(data);
         for (const field of current.fields || []) {
             const key = field.name;
-            if (!Bindings.secret(field) && Templates.expression(data[key]) && actionBinding.data?.[key] === data[key]) {
+            if (savedTemplate(field, data[key])) {
                 templates[key] = data[key];
                 delete literal[key];
             }
@@ -230,9 +292,9 @@ Item {
         const binding = sourceBinding;
         if (!binding.entityId) return automaticLight ? qsTr("Choose a light in widget properties.") : qsTr("Choose an entity in widget properties.");
         if (!binding.installationId) return qsTr("Choose an installation in widget properties.");
-        if (!displayFeed.online) {
+        if (!displayFeed.online && !displayRow.local) {
             const site = displayFeed.installation;
-            const label = site.name || binding.installationName || qsTr("Installation");
+            const label = site.displayName || binding.installationName || qsTr("Installation");
             if (site.connected && !site.supported) return qsTr("%1 · Desktop sharing unavailable").arg(label);
             const stamp = Number(site.lastSeenMs || 0);
             return qsTr("%1 is offline").arg(label) + (stamp ? qsTr(" · Last seen %1").arg(Qt.formatDateTime(new Date(stamp), "yyyy-MM-dd hh:mm")) : "");
@@ -240,7 +302,7 @@ Item {
         if (displayFeed.limitReached || actionFeed.limitReached) {
             const feed = displayFeed.limitReached ? displayFeed : actionFeed;
             return qsTr("Live subscriptions are full on %1. Updates resume when capacity is available.")
-                    .arg(feed.installation.name || qsTr("this installation"));
+                    .arg(feed.installation.displayName || qsTr("this installation"));
         }
         if (!displayRow.entity_id) return displayRow.message || (displayRow.available === false ? qsTr("Entity unavailable or no longer shared.") : qsTr("Waiting for entity…"));
         if (hasReading) return "";
@@ -309,12 +371,16 @@ Item {
             onLoaded: item.tile = tile
         }
         Loader {
+            id: bodyLoader
             objectName: "desktopEntityBody"
             Layout.fillWidth: true
             Layout.fillHeight: !tile.compactBody
             Layout.alignment: Qt.AlignTop
-            active: !!tile.bodyPath && !tile.reviewing && (!tile.automaticEntity || tile.renderedContext === tile.actionContext)
-            visible: active && !!tile.sourceBinding.entityId
+            // Keep a named input's draft through review and rejection. Secret
+            // fields must still be discarded when leaving the input form.
+            active: !!tile.bodyPath && (!tile.reviewing || (tile.bodyPath === "controls/InputTile.qml" && !Bindings.secret(tile.primaryField)))
+                && (!tile.automaticEntity || tile.renderedContext === tile.actionContext)
+            visible: active && !tile.reviewing && !!tile.sourceBinding.entityId
             source: active ? Qt.resolvedUrl(tile.bodyPath) : ""
             onLoaded: item.tile = tile
         }
@@ -338,11 +404,17 @@ Item {
                     text: tile.actionTargetName
                 }
                 ActionFields {
+                    objectName: "desktopActionReviewFields"
                     Layout.fillWidth: true
                     live: true
                     fields: tile.missingFields
                     values: tile.staged
-                    onChanged: (name, value) => { if (!tile.reviewing) return; const data = Object.assign({}, tile.staged); data[name] = value; tile.staged = data; }
+                    onChanged: (name, value) => {
+                        if (!tile.reviewing) return;
+                        const data = Bindings.actionData(tile.staged);
+                        if (value === undefined) delete data[name]; else data[name] = value;
+                        tile.staged = data;
+                    }
                 }
                 RowLayout {
                     ActionButton { text: tile.shownAction.label || qsTr("Confirm"); primary: true; enabled: tile.canAct && tile.valid; onClicked: tile.submit() }

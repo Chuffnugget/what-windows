@@ -50,7 +50,7 @@ ColumnLayout {
     PanelLabel { Layout.fillWidth: true; color: Theme.ink; text: editor.lightsOnly ? qsTr("Light entity") : qsTr("Home Assistant entity") }
     PanelLabel {
         Layout.fillWidth: true
-        text: editor.display.entityId ? [editor.display.installationName || editor.display.sourceName, editor.display.entityId].filter(Boolean).join(" · ")
+        text: editor.display.entityId ? [Bindings.homeLabel(backendManager.homeAssistant, editor.display), editor.display.entityId].filter(Boolean).join(" · ")
                                      : editor.lightsOnly ? qsTr("Choose a light from Home Assistant.") : qsTr("Choose an entity from Home Assistant.")
     }
     PanelLabel {

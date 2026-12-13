@@ -223,16 +223,69 @@ QJsonArray eventRows(bool details) {
 }
 } // namespace
 
-void WindowsCollector::restoreVolumes(const QJsonArray &catalog) {
+QSet<QString> WindowsCollector::restoreVolumes(const QJsonArray &catalog) {
+    QSet<QString> configured;
     for (const auto &value : catalog) {
         const auto row = value.toObject();
-        auto id = row["id"].toString();
-        if (id.startsWith("win_disk_") && id.endsWith("_connected"))
-            volumes[id.mid(4, id.size() - 14)] = {{"group", row["group"]}};
+        const auto readingId = row["id"].toString();
+        if (!readingId.startsWith("win_disk_"))
+            continue;
+        const auto id = readingId.section('_', 1, 2);
+        configured.insert(id);
+        if (!volumes.contains(id))
+            volumes[id] = {{"group", row["group"]}};
     }
+    return configured;
 }
 
-QJsonArray WindowsCollector::collect(const QJsonObject &options) {
+QJsonArray WindowsCollector::disconnectedVolumes(const QSet<QString> &present,
+                                                const QSet<QString> &configured, qint64 now) {
+    QJsonArray rows;
+    for (auto it = volumes.begin(); it != volumes.end();) {
+        if (present.contains(it.key())) {
+            it.value().remove("missing_since");
+        } else {
+            const auto since = it.value().value("missing_since").toInteger(now);
+            if (!configured.contains(it.key()) && now - since >= 24 * 60 * 60) {
+                it = volumes.erase(it);
+                continue;
+            }
+            it.value()["missing_since"] = since;
+            rows.append(reading(it.key() + "_connected", it.value()["group"].toString(),
+                                "Connected", false, "binary"));
+        }
+        ++it;
+    }
+    return rows;
+}
+
+QString WindowsCollector::networkAdapterId(const MIB_IF_ROW2 &row) {
+    // NDIS filter layers can have their own GUIDs for every underlying adapter.
+    // Keep real interfaces, including disconnected NICs and virtual switches/VPNs.
+    if (row.InterfaceAndOperStatusFlags.FilterInterface || row.InterfaceAndOperStatusFlags.EndPointInterface ||
+        row.Type == IF_TYPE_SOFTWARE_LOOPBACK || row.OperStatus == IfOperStatusNotPresent ||
+        IsEqualGUID(row.InterfaceGuid, GUID{}))
+        return {};
+    wchar_t guid[40]{};
+    if (!StringFromGUID2(row.InterfaceGuid, guid, 40))
+        return {};
+    return "net_" + stable(QString::fromWCharArray(guid));
+}
+
+std::optional<QPair<double, double>> WindowsCollector::networkRates(const QString &id,
+                                                                   const NetworkSample &sample) {
+    const auto previous = networkSamples.value(id);
+    networkSamples[id] = sample;
+    if (!previous.up || !sample.up || sample.timestamp <= previous.timestamp ||
+        sample.received < previous.received || sample.sent < previous.sent)
+        return {};
+    const double perSecond = 1000.0 / double(sample.timestamp - previous.timestamp);
+    return QPair<double, double>{double(sample.received - previous.received) * perSecond,
+                                 double(sample.sent - previous.sent) * perSecond};
+}
+
+QJsonArray WindowsCollector::collect(const QJsonObject &options, const QJsonArray &configuredVolumes) {
+    haveNetworkSnapshot = false;
     const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const auto cleanup = qScopeGuard([com] {
         if (SUCCEEDED(com))
@@ -282,27 +335,28 @@ QJsonArray WindowsCollector::collect(const QJsonObject &options) {
                     : QJsonValue(QJsonValue::Null),
                 "number", "%", true);
         }
-        for (auto it = volumes.cbegin(); it != volumes.cend(); ++it)
-            if (!present.contains(it.key()))
-                add(it.key() + "_connected", it.value()["group"].toString(), "Connected", false, "binary");
+        const auto configured = restoreVolumes(configuredVolumes);
+        const auto disconnected = disconnectedVolumes(present, configured, QDateTime::currentSecsSinceEpoch());
+        for (const auto &row : disconnected)
+            rows.append(row);
     }
     if (options["_inventory_only"].toBool())
         return rows;
     if (!options["_slow_only"].toBool()) {
         const auto now = QDateTime::currentDateTime();
-        const auto uptime = GetTickCount64() / 1000;
+        const auto uptimeMs = GetTickCount64();
         add("time", "System / Time", "System time", now.toUTC().toString(Qt::ISODateWithMs), "timestamp");
         add("timezone", "System / Time", "Time zone", QString::fromUtf8(QTimeZone::systemTimeZoneId()),
             "text");
         add("utc_offset", "System / Time", "UTC offset", now.offsetFromUtc(), "number", "s");
-        add("uptime", "System / Time", "Uptime (includes sleep)", double(uptime), "number", "s", true);
+        add("uptime", "System / Time", "Uptime (includes sleep)", double(uptimeMs / 1000), "number", "s", true);
         ULONGLONG awake = 0;
         add("awake_uptime", "System / Time", "Awake uptime",
             QueryUnbiasedInterruptTime(&awake) ? QJsonValue(double(awake) / 1e7)
                                                : QJsonValue(QJsonValue::Null),
             "number", "s");
         add("last_boot", "System / Time", "Last kernel boot (Fast Startup may preserve it)",
-            now.addSecs(-qint64(uptime)).toUTC().toString(Qt::ISODate), "timestamp", "", true);
+            bootTimestamp(now, uptimeMs), "timestamp", "", true);
         QSettings os("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
                      QSettings::NativeFormat);
         add("os_name", "System / Windows", "Operating system", QSysInfo::prettyProductName(), "text");
@@ -435,11 +489,12 @@ QJsonArray WindowsCollector::collect(const QJsonObject &options) {
                 ? QJsonValue(bool(power.BatteryFlag & 8))
                 : QJsonValue(QJsonValue::Null),
             "binary");
-        auto elapsed = networkClock.isValid() ? networkClock.restart() : 0;
-        if (!networkClock.isValid())
-            networkClock.start();
         PMIB_IF_TABLE2 table = nullptr;
         if (GetIfTable2(&table) == NO_ERROR) {
+            haveNetworkSnapshot = true;
+            if (!networkClock.isValid())
+                networkClock.start();
+            const auto sampledAt = networkClock.elapsed();
             // interfaceFromIndex() rescans every adapter on Windows. Take one
             // address snapshot per poll, so VPN/adapter count does not multiply
             // that work. Rebuild it next poll to pick up changed or removed IPs.
@@ -449,38 +504,36 @@ QJsonArray WindowsCollector::collect(const QJsonObject &options) {
                 for (const auto &entry : network.addressEntries())
                     ips << entry.ip().toString();
             }
+            QSet<QString> present;
             for (ULONG i = 0; i < table->NumEntries; ++i) {
                 const auto &iface = table->Table[i];
-                if (iface.Type == IF_TYPE_SOFTWARE_LOOPBACK || iface.Type == IF_TYPE_TUNNEL)
+                const auto id = networkAdapterId(iface);
+                if (id.isEmpty())
                     continue;
-                wchar_t guid[40]{};
-                StringFromGUID2(iface.InterfaceGuid, guid, 40);
-                auto id = "net_" + stable(QString::fromWCharArray(guid));
+                present.insert(id);
                 auto group = "Network / " + QString::fromWCharArray(iface.Alias);
                 bool up = iface.OperStatus == IfOperStatusUp;
                 add(id + "_connected", group, "Connected", up, "binary");
                 add(id + "_link", group, "Link speed",
                     up ? QJsonValue(double(iface.TransmitLinkSpeed)) : QJsonValue(QJsonValue::Null), "number",
                     "bit/s");
-                auto previous = networkBytes.value(id);
-                bool rateOk = elapsed > 0 && networkBytes.contains(id) && iface.InOctets >= previous.first &&
-                              iface.OutOctets >= previous.second && up;
+                const auto rates = networkRates(id, {iface.InOctets, iface.OutOctets, sampledAt, up});
                 add(id + "_download", group, "Download rate",
-                    rateOk ? QJsonValue(double(iface.InOctets - previous.first) * 1000 / elapsed)
-                           : QJsonValue(QJsonValue::Null),
+                    rates ? QJsonValue(rates->first) : QJsonValue(QJsonValue::Null),
                     "number", "B/s");
                 add(id + "_upload", group, "Upload rate",
-                    rateOk ? QJsonValue(double(iface.OutOctets - previous.second) * 1000 / elapsed)
-                           : QJsonValue(QJsonValue::Null),
+                    rates ? QJsonValue(rates->second) : QJsonValue(QJsonValue::Null),
                     "number", "B/s");
                 add(id + "_received", group, "Bytes received since adapter reset", double(iface.InOctets),
                     "number", "B");
                 add(id + "_sent", group, "Bytes sent since adapter reset", double(iface.OutOctets), "number",
                     "B");
-                networkBytes[id] = {iface.InOctets, iface.OutOctets};
                 const auto ips = addresses.value(int(iface.InterfaceIndex));
                 add(id + "_ip", group, "IP addresses", ips.join(", ").left(255), "text");
             }
+            networkSamples.removeIf([&present](QMap<QString, NetworkSample>::iterator it) {
+                return !present.contains(it.key());
+            });
             FreeMibTable(table);
         }
         wifiAccessIssue.clear();

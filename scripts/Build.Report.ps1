@@ -60,6 +60,7 @@ function Write-BuildReport($Report, [string]$Failure) {
     $finished = [DateTime]::UtcNow
     $diagnostics = [ordered]@{}
     $testTotals = [ordered]@{}
+    $testRuns = @{}
     $logs = [Collections.Generic.List[object]]::new()
     $logs.Add(@{ path=$Report.log; stage='Prerequisites' })
     $seenLogs = @{}
@@ -79,6 +80,11 @@ function Write-BuildReport($Report, [string]$Failure) {
             if ($line -match '^Running (.+)\. Full log: (.+)$') {
                 $testName = $Matches[1]
                 $logs.Add(@{ path=$Matches[2]; stage=$stage })
+                $runKey = "$stage / $testName"
+                $testRuns[$runKey]++
+                if ($testRuns[$runKey] -gt 1) {
+                    $testName += " (run $($testRuns[$runKey]), $([IO.Path]::GetFileName($Matches[2])))"
+                }
                 continue
             }
             if ($index -eq 0 -and $line -match '^Totals:') { $testTotals["$stage / $testName"] = $line }

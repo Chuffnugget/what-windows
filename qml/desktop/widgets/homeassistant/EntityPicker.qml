@@ -243,7 +243,7 @@ ColumnLayout {
             Layout.preferredWidth: 1
             Accessible.name: qsTr("Home Assistant installation")
             model: picker.installations
-            textRole: "name"
+            textRole: "displayName"
             currentIndex: picker.installations.findIndex(entry => entry.id === picker.installationId)
             displayText: currentIndex < 0 ? qsTr("Choose an installation") : currentText
             onActivated: index => picker.selectedInstallationId = picker.installations[index].id
@@ -280,9 +280,9 @@ ColumnLayout {
         visible: text.length > 0
         text: !picker.installations.length ? qsTr("Pair a Home Assistant installation in WHAT Settings.")
               : !picker.installation.id ? qsTr("Choose a configured installation.")
-              : !picker.installation.enabled ? qsTr("%1 is disabled in WHAT Settings.").arg(picker.installation.name)
-              : !picker.installation.connected ? qsTr("%1 is offline.").arg(picker.installation.name)
-              : !picker.installation.supported ? qsTr("%1 is connected. Waiting for Desktop sharing. If this persists, update the WHAT integration on this installation and restart Home Assistant.").arg(picker.installation.name)
+              : !picker.installation.enabled ? qsTr("%1 is disabled in WHAT Settings.").arg(picker.installation.displayName)
+              : !picker.installation.connected ? qsTr("%1 is offline.").arg(picker.installation.displayName)
+              : !picker.installation.supported ? qsTr("%1 is connected. Waiting for Desktop sharing. If this persists, update the WHAT integration on this installation and restart Home Assistant.").arg(picker.installation.displayName)
               : picker.busy ? qsTr("Searching…") : picker.errorMessage ? picker.errorMessage
               : !picker.rows.length ? picker.emptyMessage()
               : qsTr("%1–%2 of %3 entities").arg(picker.offset + 1).arg(picker.offset + picker.rows.length).arg(picker.total)

@@ -1,5 +1,6 @@
 #include "app/UiMotion.h"
 #include "ConfigurationFile.h"
+#include "comms/SensorDelivery.h"
 #include "DesktopIconOptions.h"
 #include "modules/desktop/DesktopArchive.h"
 #include <QUuid>
@@ -15,6 +16,7 @@
 #include <QTemporaryDir>
 #include <QFileInfo>
 #include <QUrl>
+#include <algorithm>
 #include <cmath>
 
 namespace ConfigurationFile {
@@ -56,6 +58,12 @@ const QSet<QString> booleanKeys = {"start_minimised",
                                    "sources/bluetooth_le",
 
                                    "modules/coretemp/enabled",
+                                   "modules/flux/enabled",
+                                   "modules/flux/heartbeat",
+                                   "modules/flux/extended",
+                                   "modules/flux/local_control",
+                                   "modules/flux/ha_control",
+                                   "modules/flux/cloud_control",
                                    "modules/nvidia/enabled",
                                    "modules/haweb/enabled",
                                    "modules/desktop/enabled",
@@ -71,6 +79,9 @@ const QSet<QString> booleanKeys = {"start_minimised",
                                    "modules/windows/lighting",
                                    "modules/windows/lighting_cloud",
                                    "modules/beacn/enabled",
+                                   "modules/voicemeeter/enabled",
+                                   "modules/voicemeeter/control",
+                                   "modules/voicemeeter/cloud",
                                    "modules/beacn/control",
                                    "modules/beacn/cloud",
                                    "modules/wallpaper/enabled",
@@ -96,6 +107,7 @@ const QMap<QString, QPair<double, double>> ranges = {{"sources/audio_level_ms", 
                                                      {"publishingNormalMs", {100, 60000}},
                                                      {"publishingHighMs", {50, 60000}},
                                                      {"modules/coretemp/poll_ms", {500, 60000}},
+                                                     {"modules/flux/port", {1024, 65535}},
                                                      {"modules/nvidia/poll_ms", {500, 60000}},
                                                      {"modules/haweb/scale", {50, 200}},
                                                      {"ui/sidebar_width", {180, 360}},
@@ -114,6 +126,8 @@ const QMap<QString, QPair<double, double>> ranges = {{"sources/audio_level_ms", 
                                                      {"ui/timing/logoPause", {0, 5000}},
                                                      {"ui/timing/toast", {500, 30000}}};
 
+constexpr int maximumSensorIdLength = 512;
+
 bool string(const QJsonValue &value, int maximum = 512) {
     return value.isString() && value.toString().size() <= maximum && !value.toString().contains(QChar(0));
 }
@@ -124,6 +138,8 @@ bool number(const QJsonValue &value, double minimum, double maximum, bool intege
 }
 
 bool valid(const QString &key, const QJsonValue &value) {
+    if (key == "publishingPreset")
+        return DeliveryRates::validPreset(value.toString());
     if (key == "connections/default_installation") {
         static const QRegularExpression installationId("^[a-f0-9]{32}$");
         return value.isString() && installationId.match(value.toString()).hasMatch();
@@ -196,17 +212,24 @@ bool valid(const QString &key, const QJsonValue &value) {
         return true;
     }
     if (key == "selected" || key == "favourites" || key == "collapsed") {
-        if (!value.isArray() || value.toArray().size() > 10000)
+        if (!value.isArray())
             return false;
         for (auto entry : value.toArray())
-            if (!string(entry))
+            if (!string(entry, maximumSensorIdLength))
                 return false;
         return true;
     }
-    if (key.startsWith("publishing/") && key.size() > 11 && key.size() <= 522) {
+    constexpr auto prefix = QLatin1StringView("publishing/");
+    if (key.startsWith(prefix) && key.size() > prefix.size() &&
+        key.size() <= prefix.size() + maximumSensorIdLength) {
         const auto policy = value.toObject();
-        return value.isObject() && policy.size() == 3 && number(policy["scope"], 0, 3) &&
-               policy["high"].isBool() && number(policy["decimals"], -1, 6);
+        const int extras = policy.contains("intervalMs") + policy.contains("threshold") + policy.contains("maxWaitMs");
+        return value.isObject() && policy.size() == 3 + extras && number(policy["scope"], 0, 3) &&
+               policy["high"].isBool() && number(policy["decimals"], -1, 6) &&
+               (!policy.contains("intervalMs") || number(policy["intervalMs"], 50, 3600000)) &&
+               (!policy.contains("threshold") || number(policy["threshold"], 0, 1e12, false)) &&
+               (!policy.contains("maxWaitMs") || policy["maxWaitMs"] == QJsonValue(0) ||
+                number(policy["maxWaitMs"], 50, 3600000));
     }
     if (key == "mqtt/options") {
         if (!value.isObject())
@@ -264,12 +287,25 @@ bool permission(const QString &key) {
            key == "service_enabled" || key == "connections/installations";
 }
 
-QJsonObject snapshot(QSettings &settings, QString *error) {
+// A selected reading without a policy is Local on the source PC. Carry that
+// meaning through a merge, even when the destination has an old Cloud policy.
+static void completeSelectionPolicies(QJsonObject &values) {
+    const QJsonObject local{{"scope", 1}, {"high", false}, {"decimals", -1}};
+    for (const auto &id : values.value("selected").toArray()) {
+        const auto key = "publishing/" + id.toString();
+        if (!values.contains(key) && valid(key, local))
+            values.insert(key, local);
+    }
+}
+
+static QJsonObject snapshotForDesktop(QSettings &settings, const QString &desktopPath, QString &error,
+                                      bool keepExistingDesktop = false) {
+    error.clear();
     settings.sync();
     QJsonObject values;
     for (const auto &key : settings.allKeys()) {
         // Allowlist before reading: never serialize identities, tokens, private keys or sensor caches.
-        if (!booleanKeys.contains(key) && !ranges.contains(key) && key != "license" &&
+        if (!booleanKeys.contains(key) && !ranges.contains(key) && key != "license" && key != "publishingPreset" &&
             key != "modules/haweb/url" && key != "modules/haweb/mode" && key != "modules/haweb/hotkey" && key != "modules/haweb/options" &&
             key != "ui/window_mode" && key != "ui/theme" && key != "ui/transition_style" && key != "ui/module_order" && key != "browser/source" &&
             key != "remote/url" && key != "selected" && key != "favourites" && key != "colours/recent" &&
@@ -281,6 +317,14 @@ QJsonObject snapshot(QSettings &settings, QString *error) {
             value = settings.value(key).toBool();
         if (ranges.contains(key))
             value = settings.value(key).toDouble();
+        // Older bulk edits stored only the flags they changed.
+        if (key.startsWith("publishing/") && value.isObject()) {
+            auto policy = value.toObject();
+            if (!policy.contains("scope")) policy["scope"] = 1;
+            if (!policy.contains("high")) policy["high"] = false;
+            if (!policy.contains("decimals")) policy["decimals"] = -1;
+            value = policy;
+        }
         if (key == "selected" || key == "favourites" || key == "colours/recent" ||
             key == "colours/favourites" || key == "ui/module_order")
             value = QJsonArray::fromStringList(settings.value(key).toStringList());
@@ -300,11 +344,23 @@ QJsonObject snapshot(QSettings &settings, QString *error) {
         if (valid(key, value))
             values[key] = value;
     }
-    QString desktopError;
-    const auto desktop = DesktopArchive::capture(QFileInfo(settings.fileName()).absolutePath() + "/desktop", desktopError);
-    if (error) *error = desktopError;
-    if (!desktopError.isEmpty()) return {};
+    completeSelectionPolicies(values);
+    const auto desktop = DesktopArchive::capture(desktopPath, error);
+    // Include readable, retained profiles in the merged size check. A broken
+    // existing profile must not block an unrelated settings-only import.
+    if (keepExistingDesktop && !error.isEmpty()) {
+        error.clear();
+        return values;
+    }
+    if (!error.isEmpty()) return {};
     if (!desktop.isEmpty()) values["desktop/profiles"] = desktop;
+    return values;
+}
+
+QJsonObject snapshot(QSettings &settings, QString *error) {
+    QString message;
+    const auto values = snapshotForDesktop(settings, QFileInfo(settings.fileName()).absolutePath() + "/desktop", message);
+    if (error) *error = message;
     return values;
 }
 
@@ -375,19 +431,19 @@ Result decode(const QByteArray &data) {
         // Older exports included machine-local MQTT certificate paths.
         result.values[key] = key == "connections/installations"
             ? QJsonValue(InstallationConfig::portableInstallations(valueArray[0].toArray())) : valueArray[0];
-        if (result.values.size() > 11000)
-            return fail("Too many settings.");
     }
     if (!settings || result.values.isEmpty())
         return fail("No supported configuration settings found.");
+    completeSelectionPolicies(result.values); // Older backups omitted defaults.
     return result;
 }
 
 Result read(const QString &path) {
     QFile file(path);
-    if (!file.open(QIODevice::ReadOnly))
-        return {{}, file.errorString()};
-    const auto data = file.read(maximumBytes + 1);
+    QByteArray data;
+    const auto error = readComplete(file, data);
+    if (!error.isEmpty())
+        return {{}, error};
     auto result = decode(data);
     if (result.error.isEmpty()) {
         result.preview = QString::fromUtf8(data.left(64 * 1024));
@@ -399,8 +455,9 @@ Result read(const QString &path) {
 }
 
 QString write(const QString &path, const QByteArray &data) {
-    if (data.size() > maximumBytes)
-        return "Configuration is larger than 32 MiB.";
+    const auto result = decode(data);
+    if (!result.error.isEmpty())
+        return result.error;
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(data) != data.size() || !file.commit())
         return file.errorString();
@@ -427,7 +484,8 @@ QString applyPending(QSettings &settings) {
         for (const auto &key : settings.allKeys())
             merged.setValue(key, settings.value(key));
         for (auto it = result.values.begin(); it != result.values.end(); ++it) {
-            if (it.key() == "collapsed" || it.key() == "browser/query" || it.key() == "desktop/profiles")
+            if (it.key() == "collapsed" || it.key() == "browser/query" || it.key() == "desktop/profiles" ||
+                it.key() == "connections/default_installation")
                 continue;
             if (it.key() == "tray/main")
                 merged.setValue(it.key(), QJsonDocument(it.value().toObject()).toJson(QJsonDocument::Compact));
@@ -442,9 +500,6 @@ QString applyPending(QSettings &settings) {
                 merged.setValue(it.key(), it.value().toVariant());
         }
         if (result.values.contains("connections/installations")) {
-            // Older backups use the first installation as their default.
-            if (!result.values.contains("connections/default_installation"))
-                merged.remove("connections/default_installation");
             auto entries = merged.value("connections/installations").toList();
             QSet<QString> importedIds;
             for (auto &entry : entries) {
@@ -468,10 +523,24 @@ QString applyPending(QSettings &settings) {
             }
             merged.endGroup();
         }
-        if (result.values.contains("selected")) {
-            merged.setValue("selection_initialized", true);
-            merged.setValue("windows_selection_initialized", true);
+        const QString defaultKey = QStringLiteral("connections/default_installation");
+        const QString homesKey = QStringLiteral("connections/installations");
+        if (result.values.contains(defaultKey) || result.values.contains(homesKey)) {
+            const auto homes = merged.value(homesKey).toList();
+            const auto includes = [&homes](const QString &id) {
+                return !id.isEmpty() && std::any_of(homes.cbegin(), homes.cend(), [&id](const QVariant &home) {
+                    return home.toMap().value("id").toString() == id;
+                });
+            };
+            const auto preferred = result.values.value(defaultKey).toString();
+            if (includes(preferred))
+                merged.setValue(defaultKey, preferred);
+            else if (result.values.contains(homesKey) &&
+                     (preferred.isEmpty() || !includes(merged.value(defaultKey).toString())))
+                merged.remove(defaultKey); // Older full backups default to their first home.
         }
+        if (result.values.contains("selected"))
+            merged.setValue("sensor_selection_restored", true);
         if (result.values.contains("remote/enabled"))
             merged.setValue("remote/enabled", false);
         if (result.values.contains("remote/url")) {
@@ -486,6 +555,14 @@ QString applyPending(QSettings &settings) {
             merged.remove("mqtt/password");
             merged.setValue("mqtt/preferred", false);
             merged.setValue("mqtt/paused", true);
+        }
+        if (result.values.contains("publishingPreset") && result.values["publishingPreset"] != "custom") {
+            const auto rates = DeliveryRates::forPreset(result.values["publishingPreset"].toString());
+            merged.setValue("publishingNormalMs", rates.normalMs);
+            merged.setValue("publishingHighMs", rates.highMs);
+        } else if (!result.values.contains("publishingPreset") &&
+                   (result.values.contains("publishingHighMs") || result.values.contains("publishingNormalMs"))) {
+            merged.setValue("publishingPreset", "custom");
         }
         if (merged.value("publishingHighMs", 100).toInt() > merged.value("publishingNormalMs", 1000).toInt())
             merged.setValue("publishingHighMs", merged.value("publishingNormalMs", 1000));
@@ -502,21 +579,36 @@ QString applyPending(QSettings &settings) {
         const auto error = DesktopArchive::prepare(stagedDesktop, result.values["desktop/profiles"].toObject());
         if (!error.isEmpty()) return error;
     }
+    {
+        QSettings staged(temporaryPath, settings.format());
+        QString error;
+        const auto portable = snapshotForDesktop(staged, restoreDesktop ? stagedDesktop : desktopPath, error,
+                                                 !restoreDesktop);
+        if (error.isEmpty() && encode(portable).size() > maximumBytes)
+            error = "Configuration is larger than 32 MiB.";
+        if (!error.isEmpty())
+            return "Configuration import rejected: " + error;
+    }
+    // Local settings may include caches larger than the portable export budget.
+    // Verify both inputs before committing a backup or swapping Desktop folders.
+    QFile replacement(temporaryPath);
+    QByteArray bytes;
+    if (const auto error = readComplete(replacement, bytes, QByteArray::maxSize()); !error.isEmpty())
+        return error;
+    replacement.close();
+    if (bytes.isEmpty())
+        return "The prepared configuration is empty.";
     QFile original(settings.fileName());
     if (original.exists()) {
-        if (!original.open(QIODevice::ReadOnly))
-            return original.errorString();
+        QByteArray currentBytes;
+        if (const auto error = readComplete(original, currentBytes, QByteArray::maxSize()); !error.isEmpty())
+            return error;
         QSaveFile backup(settings.fileName() + ".before-import");
-        const auto currentBytes = original.readAll();
         if (!backup.open(QIODevice::WriteOnly) || backup.write(currentBytes) != currentBytes.size() ||
             !backup.commit())
             return "Could not back up current settings: " + backup.errorString();
         original.close();
     }
-    QFile replacement(temporaryPath);
-    if (!replacement.open(QIODevice::ReadOnly))
-        return replacement.errorString();
-    // The local profile may contain caches larger than the portable export limit.
     // Keep the previous Desktop directory alongside the settings rollback copy.
     // Only fixed, locally derived paths participate in this transaction.
     const auto desktopBackup = desktopPath + ".before-import-" + QUuid::createUuid().toString(QUuid::Id128);
@@ -531,7 +623,6 @@ QString applyPending(QSettings &settings) {
         }
     }
     QSaveFile destination(settings.fileName());
-    const auto bytes = replacement.readAll();
     if (!destination.open(QIODevice::WriteOnly) || destination.write(bytes) != bytes.size() ||
         !destination.commit()) {
         if (restoreDesktop) {

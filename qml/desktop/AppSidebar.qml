@@ -6,6 +6,7 @@ Rectangle {
     id: sidebar
     objectName: "workspaceSidebar"
     required property var board
+    signal closeDesktopRequested()
     implicitWidth: 52
     color: Theme.sidebarBackground
     radius: 0
@@ -26,6 +27,7 @@ Rectangle {
     Column {
         id: topGroup
         objectName: "sidebarAddGroup"
+        enabled: sidebar.board.profileReady
         anchors.top: parent.top
         anchors.topMargin: 8
         anchors.horizontalCenter: parent.horizontalCenter
@@ -127,6 +129,7 @@ Rectangle {
         RailButton {
             height: sidebar.height < 600 ? 30 : 36
             objectName: "sidebarProfilesButton"
+            enabled: backendManager.configurationReadable
             glyph: "profiles"
             text: qsTr("Profiles")
             checked: sidebar.board.inspectorOpen && sidebar.board.inspectorPage === "profiles"
@@ -135,6 +138,7 @@ Rectangle {
         RailButton {
             height: sidebar.height < 600 ? 30 : 36
             objectName: "sidebarInspectorButton"
+            enabled: sidebar.board.profileReady
             glyph: "inspector"
             text: qsTr("Widget inspector · Ctrl+I")
             checked: sidebar.board.inspectorOpen && sidebar.board.inspectorPage === "widget"
@@ -143,10 +147,18 @@ Rectangle {
         RailButton {
             height: sidebar.height < 600 ? 30 : 36
             objectName: "sidebarSettingsButton"
+            enabled: sidebar.board.profileReady
             glyph: "settings"
             text: qsTr("Settings")
             checked: sidebar.board.inspectorOpen && sidebar.board.inspectorPage === "settings"
             onClicked: sidebar.togglePanel("settings")
+        }
+        RailButton {
+            objectName: "sidebarCloseDesktopButton"
+            height: sidebar.height < 600 ? 30 : 36
+            glyph: "close"
+            text: qsTr("Close WHAT Desktop")
+            onClicked: sidebar.closeDesktopRequested()
         }
     }
 }

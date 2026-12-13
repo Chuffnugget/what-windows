@@ -178,7 +178,7 @@ void Controller::acceptBeacn(const QVariantMap &state) {
     };
     add("ready", "Connection", "BEACN connected", ready, "binary", "", true);
     add("sample_rate", "Connection", "Sample rate", state.value("sample_rate"), "number", "Hz",
-        state.value("connected").toBool());
+        state.value("connected").toBool() && state.value("sample_rate").toUInt() > 0);
     for (auto v : state.value("channels").toList()) {
         const auto c = v.toMap();
         const auto id = QString::number(c.value("id").toInt());

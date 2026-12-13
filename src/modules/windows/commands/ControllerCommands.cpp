@@ -3,6 +3,7 @@
 #include "modules/windows/commands/ShellCommand.h"
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QLocale>
 #include <QUuid>
 #include <QRegularExpression>
 
@@ -21,6 +22,8 @@ void Controller::setControlPermission(const QString &permission, bool enabled) {
         return;
     ++*commandEpoch;
     settings.setValue("controls/" + permission, enabled);
+    if (permission == "power_plan")
+        invalidatePowerState();
     if (announcements)
         announcements->setPermitted(controlPermissions()["announcements"].toBool());
     if (richNotifications)
@@ -28,8 +31,7 @@ void Controller::setControlPermission(const QString &permission, bool enabled) {
     if (permission == "media" && enabled) {
         settings.setValue("sources/media", true);
         ++collectionGeneration;
-        refreshSlow = true;
-        slowSchedule.invalidate();
+        refreshWindowsJobs();
     }
     scheduleSettingsFlush();
     log(QString("Remote %1 commands %2").arg(permission, enabled ? "enabled" : "disabled"));
@@ -65,7 +67,7 @@ QJsonObject Controller::controlState() const {
             {"notifications_enabled", notifications},
             {"input_enabled", input},
             {"values", values},
-            {"power", permissions["power_plan"].toBool() ? powerInfo : QJsonObject{}}};
+            {"power", permissions["power_plan"].toBool() && !powerFreshUntil.hasExpired() ? powerInfo : QJsonObject{}}};
 }
 
 void Controller::handleCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy) {
@@ -88,7 +90,15 @@ void Controller::handleCommand(const QString &session, const QJsonObject &comman
         return;
     }
     if (command["action"] == "dynamic_lighting") {
-        handleDynamicLightingCommand(session, command);
+        handleDynamicLightingCommand(session, command, startBy);
+        return;
+    }
+    if (command["action"] == "voicemeeter") {
+        handleVoicemeeterCommand(session, command, startBy);
+        return;
+    }
+    if (command["action"] == "flux") {
+        handleFluxCommand(session, command, startBy);
         return;
     }
     if (command["action"] == "beacn") {
@@ -230,18 +240,33 @@ void Controller::handleCommand(const QString &session, const QJsonObject &comman
                 if (!lease->load() || epoch->load() != generation || launchBy.hasExpired())
                     return QString("Command cancelled");
             }
-            return WindowsCommands::execute(action, args);
+            return WindowsCommands::execute(action, args, [=] {
+                return !lease->load() || epoch->load() != generation || launchBy.hasExpired();
+            });
         },
         [this, session, id, action, disruptive](QString error) {
             appendCommandStream(action + (error.isEmpty() ? " completed\n" : " failed: " + error + "\n"));
             log("Remote command " + action + (error.isEmpty() ? " completed" : " failed: " + error));
             if (!disruptive)
                 server.replyCommand(session, id, error.isEmpty(), error.isEmpty() ? "Completed" : error);
-            refreshSlow = true;
-            slowSchedule.invalidate();
-            powerClock.invalidate();
-            sampleWindows();
+            if (error.isEmpty())
+                refreshAfterWindowsCommand(action);
         });
+}
+
+void Controller::refreshAfterWindowsCommand(const QString &action) {
+    // Volume, mute, lock and screen state already have native notifications.
+    // Coalesce bursts without advancing inventory or slow-source deadlines.
+    const auto permission = WindowsCommands::permission(action);
+    if (permission == "power_plan") {
+        invalidatePowerState();
+        publish();
+    } else if (permission == "media" && !action.startsWith("volume") && action != "mute")
+        mediaSchedule.invalidate();
+    else
+        return;
+    if (!windowsJobsTimer.isActive() || windowsJobsTimer.remainingTime() > 150)
+        windowsJobsTimer.start(150);
 }
 
 void Controller::appendCommandStream(const QString &text) {
@@ -281,9 +306,27 @@ void Controller::previewEntityCleanup(const QString &installation) {
     sendEntityCleanup("preview");
 }
 
+void Controller::expireDisconnectedCleanup() {
+    if (entityCleanupSession.isEmpty() || server.installationForSession(entityCleanupSession) == entityCleanupInstallation)
+        return;
+    const bool removing = entityCleanupRequest.value("operation") == "remove";
+    entityCleanupRequest = {};
+    entityCleanupToken.clear();
+    entityCleanupSession.clear();
+    entityCleanupPreviewClock.invalidate();
+    entityCleanupState = {{"message", removing
+        ? tr("The connection changed during cleanup. Check Home Assistant before requesting another preview.")
+        : tr("The connection changed. Request a fresh preview before removing entities.")}};
+    emit changed();
+    if (removing)
+        publish();
+}
+
 void Controller::confirmEntityCleanup() {
-    if (entityCleanupState.value("busy").toBool() || entityCleanupToken.isEmpty() ||
-        !entityCleanupPreviewClock.isValid() || entityCleanupPreviewClock.elapsed() > 110000) {
+    expireDisconnectedCleanup();
+    if (entityCleanupState.value("busy").toBool())
+        return;
+    if (entityCleanupToken.isEmpty() || !entityCleanupPreviewClock.isValid() || entityCleanupPreviewClock.elapsed() > 110000) {
         entityCleanupState = {{"message", "Request a fresh preview before removing entities."}};
         emit changed();
         return;
@@ -292,6 +335,16 @@ void Controller::confirmEntityCleanup() {
 }
 
 void Controller::sendEntityCleanup(const QString &operation) {
+    if (selected.size() > PublishingPolicy::maximumWireReadings) {
+        entityCleanupToken.clear();
+        entityCleanupSession.clear();
+        entityCleanupPreviewClock.invalidate();
+        entityCleanupState = {{"message", tr("Entity cleanup needs the complete selection. Reduce the number of "
+                                             "selected readings to %1 and preview again.")
+                                              .arg(QLocale().toString(PublishingPolicy::maximumWireReadings))}};
+        emit changed();
+        return;
+    }
     const auto state = installationStates.value(entityCleanupInstallation);
     const auto scope = state.value("scope").toString();
     if (entityCleanupInstallation.isEmpty() || state.value("clients").toInt() == 0 ||
@@ -315,6 +368,8 @@ void Controller::sendEntityCleanup(const QString &operation) {
             return;
         entityCleanupRequest = {};
         entityCleanupToken.clear();
+        entityCleanupSession.clear();
+        entityCleanupPreviewClock.invalidate();
         entityCleanupState = {
             {"message",
              "No reply from Home Assistant. Use the updated integration with local sharing. If removal was requested, check Home Assistant before retrying."}};
@@ -361,6 +416,8 @@ void Controller::handleEntityCleanupResult(const QString &session, const QJsonOb
             QString("%1 stale or unshared entities can be removed. First 20:").arg(count);
     } else {
         entityCleanupToken.clear();
+        entityCleanupSession.clear();
+        entityCleanupPreviewClock.invalidate();
         entityCleanupState["message"] =
             status == "removed"
                 ? QString("Removed %1 stale or unshared entities.").arg(count)

@@ -10,6 +10,7 @@
 #include <functional>
 class BeacnBackend;
 class BeacnWorker;
+class QTimer;
 struct BeacnDelivery;
 
 // GUI-thread facade. The worker owns the backend and serializes all native BEACN calls.
@@ -20,6 +21,7 @@ public:
     ~BeacnModule() override;
     // Invalidate earlier work immediately, then queue the new configuration on the worker.
     void configure(bool enabled, const QString &exe, const QString &dll);
+    void devicesChanged();
 
     bool busy() const {
         return pending;
@@ -37,6 +39,7 @@ signals:
 private:
     friend class BeacnWorker;
     friend class ControllerTests;
+    static QVariantMap readState(const BeacnBackend *backend);
     QThread *thread;
     BeacnWorker *worker;
     std::shared_ptr<BeacnDelivery> delivery;
@@ -44,4 +47,6 @@ private:
     bool pending = false;
     bool enabled = false, stale = false; // Main-thread health watchdog.
     QElapsedTimer lastSnapshot;
+    QElapsedTimer lastDeviceNotice;
+    QTimer *deferredDeviceNotice = nullptr;
 };

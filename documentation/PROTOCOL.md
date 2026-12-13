@@ -11,6 +11,22 @@ its own subscriptions, in-flight requests and route lifetime. Route changes disc
 old results and refresh state. An action with a lost acknowledgement is never retried
 automatically.
 
+When a widget changes its subscription, WHAT keeps accepting updates under the
+previous ID until Home Assistant acknowledges the replacement. It retries a
+timed-out subscription with backoff.
+
+Large initial subscriptions span several frames. The first frame is a
+`desktop_result` and subsequent chunks are `desktop_states` with the same ID.
+The integration sends `snapshot_complete: true` on the last chunk, including
+single-frame replies. WHAT retains readings between chunks. Older integrations
+omit the marker and send an explicit unavailable row for revoked entities.
+
+For readings published by this paired PC, Home Assistant can return `local_pc`
+and `local_reading_id` after checking the entity registry and this PC's access.
+Once a local sample is available, WHAT can send `prefer_local: true` for that
+binding. Home Assistant still reports changes in identity or access. WHAT requests
+remote values again if the local source stops or a widget needs HA attributes.
+
 Home Assistant checks the grants belonging to the paired PC for every operation.
 Entity bindings use the Home Assistant registry ID when available. A saved action
 references an administrator-defined preset with fixed targets and arguments. Both
@@ -27,7 +43,7 @@ when an older integration omits the filter choices.
 
 ## Transports and timing
 
-The v2 entity protocol below remains shared by direct and MQTT transports. MQTT adds an authenticated outer envelope and per-session topics; it does not create MQTT Discovery entities. The internal `_publishing`, `_normal_ms`, `_fast_ms` and `_event_ids` fields exist only between the GUI and the network worker and are removed before serialization. Scope filtering and rounding happen before per-peer delta comparison. See [MQTT protocol and setup](MQTT.md).
+Direct and MQTT transports share the v2 entity protocol below. MQTT adds an authenticated outer envelope and per-session topics without creating MQTT Discovery entities. WHAT removes the internal `_publishing`, `_default_scope`, `_delivery_preset`, `_normal_ms`, `_fast_ms` and `_event_ids` fields before serialization. Scope filtering and rounding happen before per-peer delta comparison. See [MQTT protocol and setup](MQTT.md).
 
 Peers negotiate `command_deadline_v1` in auth/hello. Commands then carry
 `deadline_ms`, relative to this authenticated session, instead of a Unix expiry.
@@ -61,7 +77,10 @@ require the applicable WHAT permissions.
 
 Authenticate within five seconds:
 `{"type":"auth","protocol":2,"token":"<64 hex characters>"}`.
-The server sends `hello` (protocol, device_id, name, app_version), then a full snapshot. Changed readings are pushed promptly; the configured
+The server sends `hello` (protocol, device_id, name, app_version), then a full snapshot.
+WHAT filters numeric changes using the PC's publishing preset and per-sensor
+overrides before comparing each connection's state. Events for the affected
+sensor and changes in availability go through immediately. The configured
 1 to 300 second interval is a heartbeat. Maximum eight clients.
 
 Snapshot fields:
@@ -75,7 +94,8 @@ Snapshot fields:
 
 Each selected reading has `id`, `source` (windows/hwinfo), `group`, `name`, `unit`,
 legacy integer `type`, `kind` (number/text/binary/timestamp), `available`, `value`,
-and optional `state_class` (empty/measurement/total_increasing).
+and optional `state_class` (empty/measurement/total/total_increasing).
+Reading IDs contain 1 to 512 characters in snapshots, selections and delta removals.
 Numbers must be finite; binary values are JSON booleans; strings are at most 255
 characters. Timestamps are ISO 8601 with a timezone. Unavailable values MUST be
 null. Non-numeric readings have empty units/state classes. Additional UI metadata
@@ -87,6 +107,10 @@ valid. Wrong types, invalid timestamps, NaN, duplicate IDs and identity changes
 are rejected. Changing an established reading's kind/unit makes it unavailable
 to avoid corrupting its history. Full snapshot payloads are complete replacements.
 Unselected/missing readings become unavailable, never zero.
+
+HWiNFO temperature readings can include the boolean `temperature_delta`. When
+true, the reading measures a difference, such as the distance to TjMAX. For
+example, a margin of 20 °C converts to 36 °F.
 
 HWiNFO IDs remain three 8-digit hexadecimal components: sensor ID, instance and
 reading ID. Windows IDs have win_ prefixes; volume and adapter identities use
@@ -120,7 +144,7 @@ the labels shown in Home Assistant are unchanged.
 
 HA advertises `ui_feedback_v1: true` in auth; WHAT confirms it in hello. Only
 negotiated peers receive `ui_probe` frames. Each has a random 32-character hex
-`id` and a `keys` array containing at most 16 source identifiers (256 characters
+`id` and a `keys` array containing at most 16 source identifiers (512 characters
 each). An empty array is a connection check. WHAT sends a probe every five
 seconds and keeps at most one outstanding probe per peer. If a telemetry write
 is still pending, the due probe sends when it drains instead of waiting for the
@@ -149,6 +173,27 @@ or newly selected rows, and `removed` containing IDs no longer shared. Other
 envelope fields retain their snapshot meanings; `publish_seconds` is the heartbeat.
 A heartbeat can be a delta with empty sensors/removed arrays.
 
+Clients may also offer `"metadata_delta_v1": true` in auth. Once hello confirms both
+capabilities, a delta can omit unchanged `selected_sensor_ids` and `voicemeeter`.
+An included field replaces its previous value, including an empty selection. A
+full snapshot clears any previously shared fields it omits. Each authenticated
+connection keeps its own baseline, including MQTT sessions.
+
+Local discovery is independent of the wire budget. The sender admits up to
+10,000 selected readings per peer in stable catalogue order after applying
+module and local/cloud permissions. If more readings qualify, later readings
+can take a slot when an earlier reading is deselected. When the saved selection
+exceeds 10,000 IDs WHAT omits both `selected_sensor_ids` and `entity_cleanup`.
+It sends the complete selection again as soon as it fits. A partial list must
+never be used to decide which entities to remove.
+
+Clients can independently offer `"flux_delta_v1": true` with `delta_v1`.
+Once hello confirms both flags, an omitted `flux` field on a delta retains the
+previous f.lux controls. A permission or availability change sends a replacement
+object. Turning Extended Controls off sends a full snapshot without `flux`,
+which clears the grant. Clients without this capability receive the current
+object on every emitted frame while Extended Controls are on.
+
 HA validates each frame before applying it. Missing baselines, gaps, malformed
 rows, invalid removals and an accumulated catalog above 10,000 readings cause a
 disconnect and a fresh authenticated connection/full snapshot. Reconnect does not
@@ -169,6 +214,21 @@ once per minute while clients are receiving data; no sensor values are logged.
 Protocol 2 snapshots/deltas may carry a `displays` object: boolean `enabled`, `available`, `control_enabled`, `busy`, `pending`; string `status`, `active_layout`; `monitors` (at most 32) and `layouts` (at most 32). Monitor IDs are 24-character lowercase hex hashes of device paths. Monitor rows contain name, connected/enabled/primary booleans, group ID, mode (`extended`, `mirrored`, `disconnected`), integer x/y/width/height/rotation, and numeric refresh in Hz. Layout options contain UUID id, name and available. The server keeps full saved layouts private.
 
 Command action `display`, args `operation` plus relevant strings: `extend`, `disconnect`, `primary` take `monitor`; `mirror` takes `monitor` and `source`; `restore` takes `layout_id`; `keep` and `revert` need no additional fields. Named save/delete are local GUI only. All remote display commands require the Displays submodule and separate display permission, checked before execution with the authenticated session lease. No shell expansion or arbitrary native configuration payloads are accepted. Manual changes require Keep within 20 seconds; exact saved-layout restores do not. Ordinary command responses acknowledge readback; use subsequent metadata for actual state.
+
+## Voicemeeter
+
+Selected mixer readings, including signal levels in dBFS, use the normal sensor
+stream. When the PC permits mixer control for a connection, the `voicemeeter`
+snapshot also includes the available strips and buses. Each channel has an ID,
+a name, gain in dB, mute state and an optional list of supported controls.
+The installed mixer edition determines which controls appear.
+
+Direct and MQTT connections use the same `voicemeeter` command. Supply the
+channel ID, a parameter (`gain`, `mute`, or an advertised control ID), and its
+typed value. For example, `{"channel":"strip_0","parameter":"solo","value":true}`
+enables solo on a strip that supports it. A subsequent snapshot or delta reports
+the mixer state. Raw SDK parameters, scripts, MIDI, device selection and audio
+callbacks are available through Mixer tools on the PC.
 
 ## Windows notifications
 
@@ -282,7 +342,9 @@ receive the ongoing stream yet. After draining outstanding command replies, Home
 Assistant sends `transport_activate` with a fresh 32-character hex `id` and the
 profile `revision`. WHAT checks that the candidate matches the current selection,
 revokes the old peers and their command leases, and replies with a `command_result`.
-Home Assistant then adopts the candidate. Commands are never replayed.
+Home Assistant then adopts the candidate and saves the verified startup route.
+It continues reading the current stream until activation succeeds. Failed offers
+preserve completed updates and the existing receive deadline. Commands are never replayed.
 
 Failed validation or a changed revision leaves the current stream active. After
 30 seconds without activation, WHAT restores its previous transport selection and

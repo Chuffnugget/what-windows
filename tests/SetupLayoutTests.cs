@@ -137,8 +137,8 @@ internal static class SetupLayoutTests {
 
     static void CheckPrompts(float scale, string output) {
         string suffix = "-" + (int)(scale * 100);
-        const string update = "WHAT 0.0.1.15 is already installed.\r\n\r\n"
-            + "Update using version 0.0.1.16? Your settings and sensor selections will be kept. "
+        const string update = "WHAT 0.0.1-beta.15 is already installed.\r\n\r\n"
+            + "Update using version 0.0.1-beta.16? Your settings and sensor selections will be kept. "
             + "No uninstall or profile reset will be performed.\r\n\r\n"
             + "Current installation: C:\\Program Files\\WindowsApps\\WHAT.Desktop_0.0.1.15_x64__z2ppg34bp4p5w";
         using (var form = new Form()) {
@@ -356,6 +356,8 @@ internal static class SetupLayoutTests {
             CheckPackageArchitecture();
             CheckLogRetention();
             CheckPlatformRequirements();
+            if (SetupWindow.DisplayVersion("1.2.3.0") != "1.2.3" || SetupWindow.DisplayVersion("1.2.3.12") != "1.2.3-beta.12")
+                throw new Exception("Setup must show the product version in the confirmation.");
             using (var process = Process.Start(SetupProgram.PowerShellStartInfo(
                 "Write-Progress -Activity 'Fixture'; Write-Output 'fixture output'; [Console]::Error.WriteLine('fixture failure'); exit 7", args[0]))) {
                 var stdout = process.StandardOutput.ReadToEndAsync();

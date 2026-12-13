@@ -14,6 +14,7 @@
 #include <QQuickItem>
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include <QtGui/qscreen_platform.h>
 #endif
 
 WhatDesktop::WhatDesktop(QSettings &settings, const QString &directory, bool testing, QObject *parent)
@@ -22,6 +23,20 @@ WhatDesktop::WhatDesktop(QSettings &settings, const QString &directory, bool tes
     qApp->installEventFilter(this);
     qApp->installNativeEventFilter(this);
     connect(qApp, &QCoreApplication::aboutToQuit, this, &WhatDesktop::shutdown);
+    if (auto *app = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
+        for (auto *screen : app->screens())
+            watchScreen(screen);
+        connect(app, &QGuiApplication::screenAdded, this, [this](QScreen *screen) {
+            watchScreen(screen);
+            refreshMonitors();
+        });
+        connect(app, &QGuiApplication::screenRemoved, this, [this](QScreen *screen) {
+            monitorIds_.remove(screen);
+            if (window_ && window_->screen() == screen) placeOnMonitor();
+            refreshMonitors();
+        });
+        connect(app, &QGuiApplication::primaryScreenChanged, this, &WhatDesktop::refreshMonitors);
+    }
     if (!testing_)
         QTimer::singleShot(0, this, [this] {
             if (enabled() && openOnStart() && !shuttingDown_)
@@ -35,6 +50,125 @@ bool WhatDesktop::openOnStart() const { return settings_.value("modules/desktop/
 bool WhatDesktop::windowed() const { return settings_.value("modules/desktop/windowed", false).toBool(); }
 bool WhatDesktop::running() const { return !window_.isNull(); }
 QQuickWindow *WhatDesktop::window() const { return window_.data(); }
+
+void WhatDesktop::watchScreen(QScreen *screen) {
+    connect(screen, &QScreen::availableGeometryChanged, this, &WhatDesktop::refreshMonitors);
+    connect(screen, &QScreen::geometryChanged, this, &WhatDesktop::refreshMonitors);
+}
+
+QString WhatDesktop::monitorId(QScreen *screen) const {
+    const auto cached = monitorIds_.constFind(screen);
+    if (cached != monitorIds_.cend()) return cached.value();
+    QString id = "screen:" + screen->name();
+#ifdef Q_OS_WIN
+    // DISPLAY numbers and Qt's suffixes for identical models can change when a screen is unplugged.
+    if (auto *native = screen->nativeInterface<QNativeInterface::QWindowsScreen>()) {
+        MONITORINFOEXW info{};
+        info.cbSize = sizeof(info);
+        DISPLAY_DEVICEW device{};
+        device.cb = sizeof(device);
+        if (GetMonitorInfoW(native->handle(), &info)
+            && EnumDisplayDevicesW(info.szDevice, 0, &device, EDD_GET_DEVICE_INTERFACE_NAME)
+            && device.DeviceID[0])
+            id = QString::fromWCharArray(device.DeviceID).toCaseFolded();
+    }
+#endif
+    monitorIds_.insert(screen, id);
+    return id;
+}
+
+QScreen *WhatDesktop::screenForId(const QString &id) const {
+    if (!id.isEmpty()) {
+        for (auto *screen : QGuiApplication::screens())
+            if (monitorId(screen) == id) return screen;
+    }
+    return nullptr;
+}
+
+QString WhatDesktop::monitor() const { return settings_.value("modules/desktop/monitor").toString(); }
+
+QVariantList WhatDesktop::monitors() const {
+    QVariantList result{QVariantMap{{"id", ""}, {"label", tr("Follow primary monitor")}}};
+    const auto saved = monitor();
+    bool connected = saved.isEmpty();
+    for (auto *screen : QGuiApplication::screens()) {
+        const auto id = monitorId(screen);
+        connected |= id == saved;
+        auto name = screen->name();
+        if (name.isEmpty()) name = tr("Monitor");
+        if (screen == QGuiApplication::primaryScreen()) name = tr("%1 (primary)").arg(name);
+        result.append(QVariantMap{{"id", id}, {"label", name}});
+    }
+    if (!connected)
+        result.append(QVariantMap{{"id", saved}, {"label", tr("%1 (disconnected)").arg(
+            settings_.value("modules/desktop/monitor_name", tr("Monitor")).toString())}});
+    return result;
+}
+
+void WhatDesktop::setMonitor(const QString &id) {
+    if (id == monitor()) return;
+    auto *screen = screenForId(id);
+    if (!id.isEmpty() && !screen) return;
+    settings_.setValue("modules/desktop/monitor", id);
+    if (screen) settings_.setValue("modules/desktop/monitor_name", screen->name());
+    else settings_.remove("modules/desktop/monitor_name");
+    placeOnMonitor(true);
+    emit monitorsChanged();
+}
+
+void WhatDesktop::refreshMonitors() {
+    emit monitorsChanged();
+    // Qt also relocates windows during screen removal. Apply the preference after that move.
+    QTimer::singleShot(0, this, [this] { placeOnMonitor(); });
+}
+
+void WhatDesktop::saveWindowGeometry() {
+    const auto bounds = window_->geometry();
+    settings_.setValue("modules/desktop/window_geometry",
+                       QVariantList{bounds.x(), bounds.y(), bounds.width(), bounds.height()});
+}
+
+QRect WhatDesktop::savedWindowGeometry() const {
+    const auto value = settings_.value("modules/desktop/window_geometry");
+    const auto parts = value.toList();
+    const auto bounds = parts.size() == 4
+        ? QRect(parts[0].toInt(), parts[1].toInt(), parts[2].toInt(), parts[3].toInt())
+        : value.toRect();
+    return bounds.isValid() ? bounds : QRect(0, 0, 1280, 800);
+}
+
+void WhatDesktop::placeOnMonitor(bool force, QRect bounds) {
+    if (!window_) return;
+    auto *screen = screenForId(monitor());
+    if (!screen) screen = QGuiApplication::primaryScreen();
+    if (!screen || !screen->availableGeometry().isValid()) return;
+    const auto area = screen->availableGeometry();
+    if (!force && placedScreen_ == screen && placedArea_ == area) return;
+    if (window_->visibility() == QWindow::Minimized) {
+        placedScreen_.clear(); // Apply when restored, without opening a minimised canvas.
+        return;
+    }
+    placedScreen_ = screen;
+    placedArea_ = area;
+    if (!bounds.isValid() && windowed_) bounds = window_->geometry();
+    const bool visible = window_->isVisible();
+    window_->setScreen(screen);
+    if (visible && !window_->isVisible()) window_->show();
+    const QRect usable = windowed_ ? area.marginsRemoved(window_->frameMargins()) : area;
+    if (!usable.isValid()) return;
+    const QSize minimum = QSize(780, 520).boundedTo(usable.size());
+    window_->setMinimumSize(minimum);
+    if (!windowed_) {
+        window_->setGeometry(usable);
+        return;
+    }
+    if (!bounds.isValid()) bounds.setSize(QSize(1280, 800));
+    bounds.setSize(bounds.size().expandedTo(minimum).boundedTo(usable.size()));
+    if (!usable.intersects(bounds)) bounds.moveCenter(usable.center());
+    bounds.moveLeft(qBound(usable.left(), bounds.left(), usable.right() - bounds.width() + 1));
+    bounds.moveTop(qBound(usable.top(), bounds.top(), usable.bottom() - bounds.height() + 1));
+    window_->setGeometry(bounds);
+}
 
 DesktopIconLibrary *WhatDesktop::iconLibrary() {
     if (!iconLibrary_) iconLibrary_ = new DesktopIconLibrary(this);
@@ -128,6 +262,10 @@ bool WhatDesktop::showCanvas(bool asWindow, bool activate) {
         connect(window_, &QWindow::yChanged, this, &WhatDesktop::updateMainWindowGlow);
         connect(window_, &QWindow::screenChanged, this, &WhatDesktop::updateMainWindowGlow);
         connect(window_, &QWindow::visibleChanged, this, &WhatDesktop::updateMainWindowGlow);
+        connect(window_, &QWindow::visibilityChanged, this, [this](QWindow::Visibility visibility) {
+            if (visibility == QWindow::Windowed)
+                QTimer::singleShot(0, this, [this] { placeOnMonitor(); });
+        });
         connect(window_, &QWindow::activeChanged, this, &WhatDesktop::updateMainWindowGlow);
         updateMainWindowGlow();
         placement_ = std::make_unique<DesktopWindowPlacement>();
@@ -139,25 +277,22 @@ bool WhatDesktop::showCanvas(bool asWindow, bool activate) {
             connect(board, SIGNAL(widgetLimitReached(QString)), this, SLOT(reportError(QString)));
         reportError(backend_->lastError());
     }
+    if (windowed_ && !asWindow && window_->visibility() == QWindow::Windowed)
+        saveWindowGeometry();
     windowed_ = asWindow;
+    const auto bounds = savedWindowGeometry();
+    placeOnMonitor(true, bounds);
     if (testing_) {
-        window_->setFlags(Qt::Tool);
-        window_->resize(1280, 800);
-        window_->show();
+        window_->setFlags(asWindow ? Qt::WindowFlags(Qt::Tool | Qt::WindowTitleHint)
+                                   : Qt::WindowFlags(Qt::Tool | Qt::FramelessWindowHint));
+        placement_->showCanvas(activate);
     } else if (asWindow) {
-        auto bounds = settings_.value("modules/desktop/window_geometry").toRect();
-        auto *screen = window_->screen() ? window_->screen() : QGuiApplication::primaryScreen();
-        const auto available = screen->availableGeometry();
-        if (!bounds.isValid() || !available.intersects(bounds))
-            bounds = QRect(available.topLeft(), QSize(qMin(1280, available.width()), qMin(800, available.height())));
-        bounds.setSize(bounds.size().boundedTo(available.size()).expandedTo(QSize(780, 520)));
-        bounds.moveLeft(qBound(available.left(), bounds.left(), qMax(available.left(), available.right() - bounds.width() + 1)));
-        bounds.moveTop(qBound(available.top(), bounds.top(), qMax(available.top(), available.bottom() - bounds.height() + 1)));
-        placement_->showNormal();
-        window_->setGeometry(bounds);
+        placement_->showNormal(activate);
     } else {
-        placement_->stickyFullscreen();
+        placement_->stickyFullscreen(activate);
     }
+    // Native frame margins become available after the decorated window is shown.
+    placeOnMonitor(true, bounds);
     if (activate) placement_->bringToFront();
     emit stateChanged();
     return true;
@@ -191,13 +326,27 @@ bool WhatDesktop::flush() {
     }
     return true;
 }
+bool WhatDesktop::prepareForExit() {
+    // aboutToQuit is too late to cancel a voluntary exit. Keep the live board
+    // and its pending snapshot available for repair and retry.
+    if (flush()) return true;
+    if (window_) {
+        window_->setProperty("exitBlocked", true);
+        window_->setProperty("saveError", lastError());
+        placement_->bringToFront();
+    }
+    return false;
+}
+void WhatDesktop::quitApplication() {
+    if (prepareForExit()) QCoreApplication::exit(0);
+}
 void WhatDesktop::shutdown() {
     if (shuttingDown_) return;
     shuttingDown_ = true;
     if (window_) {
         flush();
         if (windowed_ && window_->visibility() != QWindow::Minimized)
-            settings_.setValue("modules/desktop/window_geometry", window_->geometry());
+            saveWindowGeometry();
         // Remove desktop hooks before hiding/destroying the native window.
         placement_.reset();
         window_->setPersistentSceneGraph(false);

@@ -2,6 +2,7 @@
 #include <QObject>
 #include <QAbstractNativeEventFilter>
 #include <QPointer>
+#include <QRect>
 #include <QSettings>
 #include "DesktopHomeAssistant.h"
 #include "DesktopIconLibrary.h"
@@ -11,6 +12,7 @@ class DesktopBackend;
 class DesktopWindowPlacement;
 class QQmlApplicationEngine;
 class QQuickWindow;
+class QScreen;
 
 // One optional canvas, owned by WHAT. No separate app identity, startup entry,
 // mandatory tray icon or process; its QML engine and profile writer exist only while open.
@@ -19,6 +21,8 @@ class WhatDesktop final : public QObject, public QAbstractNativeEventFilter {
     Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY configurationChanged)
     Q_PROPERTY(bool openOnStart READ openOnStart WRITE setOpenOnStart NOTIFY configurationChanged)
     Q_PROPERTY(bool windowed READ windowed WRITE setWindowed NOTIFY configurationChanged)
+    Q_PROPERTY(QVariantList monitors READ monitors NOTIFY monitorsChanged)
+    Q_PROPERTY(QString monitor READ monitor WRITE setMonitor NOTIFY monitorsChanged)
     Q_PROPERTY(bool running READ running NOTIFY stateChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY stateChanged)
     Q_PROPERTY(QString profileDirectory READ profileDirectory CONSTANT)
@@ -30,6 +34,9 @@ public:
     bool enabled() const;
     bool openOnStart() const;
     bool windowed() const;
+    QVariantList monitors() const;
+    QString monitor() const;
+    void setMonitor(const QString &id);
     bool running() const;
     QString lastError() const { return error_; }
     QString profileDirectory() const { return directory_; }
@@ -48,10 +55,14 @@ public:
     void performIconAction(const QString &action);
     Q_INVOKABLE void close();
     bool flush();
+    bool prepareForExit();
     void shutdown();
+public slots:
+    void quitApplication();
 signals:
     void configurationChanged();
     void stateChanged();
+    void monitorsChanged();
     void diagnostic(const QString &message);
 private slots:
     void finishClose() { shutdown(); }
@@ -61,6 +72,16 @@ private:
     bool nativeEventFilter(const QByteArray &type, void *message, qintptr *result) override;
     bool glowUpdateQueued_ = false;
     void updateMainWindowGlow();
+    void watchScreen(QScreen *screen);
+    QString monitorId(QScreen *screen) const;
+    QScreen *screenForId(const QString &id) const;
+    void refreshMonitors();
+    void placeOnMonitor(bool force = false, QRect bounds = {});
+    void saveWindowGeometry();
+    QRect savedWindowGeometry() const;
+    mutable QHash<QScreen *, QString> monitorIds_;
+    QPointer<QScreen> placedScreen_;
+    QRect placedArea_;
     bool showCanvas(bool asWindow, bool activate);
     QPointer<QQuickWindow> mainWindow_;
     QSettings &settings_;

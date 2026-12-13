@@ -1,4 +1,5 @@
 #include "Announcements.h"
+#include <QSemaphore>
 #include <QUrl>
 #include <QVariantList>
 #include <windows.h>
@@ -9,7 +10,6 @@
 #include <winrt/Windows.Media.SpeechSynthesis.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <cmath>
-#include <chrono>
 
 namespace {
 using namespace winrt;
@@ -35,6 +35,22 @@ QString qtText(const hstring &value) {
     return QString::fromWCharArray(value.data(), int(value.size()));
 }
 } // namespace
+
+QString Announcements::waitForSpeech(const std::function<void(std::function<void()>)> &onCompleted,
+                                     const std::function<bool()> &cancelled, QDeadlineTimer deadline) {
+    // WinRT permits one Completed assignment. Only the semaphore can outlive
+    // this wait if an OS voice provider finishes after cancellation.
+    const auto done = std::make_shared<QSemaphore>();
+    onCompleted([done] { done->release(); });
+    while (!cancelled()) {
+        const auto remaining = deadline.remainingTime();
+        if (remaining <= 0)
+            return "Windows speech synthesis timed out";
+        if (done->tryAcquire(1, int(qMin<qint64>(100, remaining))))
+            return cancelled() ? QStringLiteral("Speech synthesis cancelled") : QString{};
+    }
+    return "Speech synthesis cancelled";
+}
 
 struct Announcements::Native {
     MediaPlayer player{nullptr};
@@ -135,10 +151,33 @@ struct Announcements::Native {
                               QString(" failed (0x%1)").arg(quint32(error.code().value), 8, 16, QChar('0'))}};
     }
 
-    QString run(const QString &action, const QJsonObject &args, const std::function<bool()> &cancelled) try {
+    QString run(const QString &action, const QJsonObject &args, const std::function<bool()> &cancelled,
+                bool testMode = false, const std::function<void()> &testInitialization = {}) try {
         if (cancelled())
             return "Announcement cancelled before playback";
-        initialize();
+        if (!testMode)
+            initialize();
+        else if (testInitialization)
+            testInitialization();
+        // A voice provider may have blocked long enough to lose the lease.
+        if (cancelled())
+            return "Announcement cancelled after initialization";
+        if (testMode)
+            return {};
+        const auto play = [&](const MediaSource &source) -> QString {
+            if (cancelled())
+                return "Announcement cancelled before changing source";
+            player.Source(source);
+            const auto volume = args["volume"].toDouble(player.Volume());
+            if (cancelled())
+                return "Announcement cancelled before adjusting volume";
+            player.Volume(volume);
+            if (cancelled())
+                return "Announcement cancelled before playback";
+            player.Play();
+            stopped = false;
+            return {};
+        };
         if (action == "speak" || action == "play_audio") {
             events->ended.store(false);
             events->failure.store(0);
@@ -163,32 +202,22 @@ struct Announcements::Native {
             auto operation = speech.SynthesizeTextToStreamAsync(nativeText(args["message"].toString()));
             // Speech synthesis can stall in an OS voice provider. Keep cancellation
             // and shutdown bounded, while the GUI continues rendering normally.
-            for (int attempt = 0; attempt < 100; ++attempt) {
-                if (cancelled()) {
-                    operation.Cancel();
-                    return "Speech synthesis cancelled";
-                }
-                if (operation.wait_for(std::chrono::milliseconds(100)) !=
-                    Windows::Foundation::AsyncStatus::Started)
-                    break;
-            }
-            if (operation.Status() == Windows::Foundation::AsyncStatus::Started) {
+            const auto error = waitForSpeech(
+                [&operation](std::function<void()> done) {
+                    operation.Completed([done = std::move(done)](const auto &, auto) { done(); });
+                },
+                cancelled, QDeadlineTimer(10000, Qt::PreciseTimer));
+            if (!error.isEmpty()) {
                 operation.Cancel();
-                return "Windows speech synthesis timed out";
+                return error;
             }
             const auto stream = operation.GetResults();
             if (cancelled())
                 return "Speech synthesis cancelled";
-            player.Source(MediaSource::CreateFromStream(stream, stream.ContentType()));
-            player.Volume(args["volume"].toDouble(player.Volume()));
-            stopped = false;
-            player.Play();
+            return play(MediaSource::CreateFromStream(stream, stream.ContentType()));
         } else if (action == "play_audio") {
-            player.Source(
+            return play(
                 MediaSource::CreateFromUri(Windows::Foundation::Uri(nativeText(args["url"].toString()))));
-            player.Volume(args["volume"].toDouble(player.Volume()));
-            stopped = false;
-            player.Play();
         } else {
             const auto operation = args["operation"].toString();
             if (operation == "stop") {
@@ -317,13 +346,14 @@ void Announcements::execute(QString action, QJsonObject args, QString request,
             emit completed(request, false, "Windows could not prepare speech or audio");
     };
     worker.submit(
-        [state = native, action, args, connection, token = epoch, generation, testMode = testing, startBy] {
+        [state = native, action, args, connection, token = epoch, generation, testMode = testing,
+         testInit = testInitialization, startBy] {
             const auto cancelled = [=] {
                 return startBy.hasExpired() || token->load() != generation || (connection && !connection->load());
             };
             if (cancelled())
                 return QString("Announcement cancelled");
-            return testMode ? QString() : state->run(action, args, cancelled);
+            return state->run(action, args, cancelled, testMode, testInit);
         },
         [this, request](const QString &error) {
             emit completed(request, error.isEmpty(), error.isEmpty() ? "Playback requested" : error);

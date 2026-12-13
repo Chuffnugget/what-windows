@@ -4,6 +4,7 @@
 #include <QtEndian>
 #include <cmath>
 #include <cstring>
+#include <utility>
 #include <windows.h>
 #include <tlhelp32.h>
 
@@ -36,8 +37,8 @@ QString extendedText(const char *record, quint32 stride, quint32 offset, quint32
 }
 
 bool section(quint32 offset, quint32 stride, quint32 count, quint32 minimum, quint64 size) {
-    return offset >= 44 && stride >= minimum && count <= 10000 &&
-           quint64(offset) + quint64(stride) * count <= size;
+    const quint64 end = qMin(size, MaxMap);
+    return offset >= 44 && offset <= end && stride >= minimum && count <= (end - offset) / stride;
 }
 
 HwinfoSnapshot error(const QString &s, const QString &details = {}) {
@@ -137,8 +138,7 @@ HwinfoSnapshot HwinfoReader::parse(const QByteArray &bytes) {
         const quint64 bits = u64(r + 284);
         double value;
         std::memcpy(&value, &bits, sizeof(value));
-        result.readings.append(
-            QJsonObject{{"id", QString("%1_%2_%3")
+        QJsonObject row{{"id", QString("%1_%2_%3")
                                    .arg(sensorId, 8, 16, QLatin1Char('0'))
                                    .arg(instance, 8, 16, QLatin1Char('0'))
                                    .arg(readingId, 8, 16, QLatin1Char('0'))},
@@ -146,7 +146,12 @@ HwinfoSnapshot HwinfoReader::parse(const QByteArray &bytes) {
                         {"name", label},
                         {"unit", unit},
                         {"type", int(u32(r))},
-                        {"value", std::isfinite(value) ? QJsonValue(value) : QJsonValue()}});
+                        {"value", std::isfinite(value) ? QJsonValue(value) : QJsonValue()}};
+        if (u32(r) == 1) {
+            // The original HWiNFO label survives user renames and translated display labels.
+            row["temperature_delta"] = str(r + 12, 128).endsWith("Distance to TjMAX", Qt::CaseInsensitive);
+        }
+        result.readings.append(row);
     }
     result.valid = result.pollTime > 0;
     result.status =
@@ -190,14 +195,24 @@ QString HwinfoReader::missingMemoryStatus() const {
 }
 
 HwinfoSnapshot HwinfoReader::read(bool testMode) const {
-    const auto fail = [this](const QString &status, const QString &details) {
+    if (testMode)
+        return readTestMapping(L"Local\\WHAT_TEST_SM2", L"Local\\WHAT_TEST_MUTEX");
+    return readMapping(L"Global\\HWiNFO_SENS_SM2", L"Global\\HWiNFO_SM2_MUTEX", false);
+}
+
+HwinfoSnapshot HwinfoReader::readTestMapping(const wchar_t *mappingName, const wchar_t *mutexName) const {
+    return readMapping(mappingName, mutexName, true);
+}
+
+HwinfoSnapshot HwinfoReader::readMapping(const wchar_t *mappingName, const wchar_t *mutexName, bool testMode) const {
+    const auto fail = [this](const QString &status, const QString &details, bool mappingUnavailable = false) {
         // A later busy read must not resurrect samples from a lost connection.
         previousBytes.clear();
         previousSnapshot = {};
-        return error(status, details);
+        auto snapshot = error(status, details);
+        snapshot.mappingUnavailable = mappingUnavailable;
+        return snapshot;
     };
-    const auto mappingName = testMode ? L"Local\\WHAT_TEST_SM2" : L"Global\\HWiNFO_SENS_SM2";
-    const auto mutexName = testMode ? L"Local\\WHAT_TEST_MUTEX" : L"Global\\HWiNFO_SM2_MUTEX";
     HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, mappingName);
     if (!mapping) {
         const DWORD code = GetLastError();
@@ -206,10 +221,10 @@ HwinfoSnapshot HwinfoReader::read(bool testMode) const {
         if (code == ERROR_ACCESS_DENIED)
             return fail(
                 "Windows denied access to HWiNFO shared memory. Check that WHAT and HWiNFO run under the same Windows user and permission level.",
-                details);
+                details, true);
         if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND)
-            return fail(testMode ? MissingMemory : missingMemoryStatus(), details);
-        return fail("Cannot open HWiNFO shared memory. See Diagnostics for the Windows error.", details);
+            return fail(testMode ? MissingMemory : missingMemoryStatus(), details, true);
+        return fail("Cannot open HWiNFO shared memory. See Diagnostics for the Windows error.", details, true);
     }
     processCheckAge.invalidate();
     HANDLE mutex = OpenMutexW(SYNCHRONIZE | MUTEX_MODIFY_STATE, FALSE, mutexName);
@@ -245,20 +260,21 @@ HwinfoSnapshot HwinfoReader::read(bool testMode) const {
     QString copyStatus, copyDetails;
     if (view) {
         MEMORY_BASIC_INFORMATION info{};
+        qsizetype lengthToRead = 0;
         if (!VirtualQuery(view, &info, sizeof(info))) {
             copyStatus = "Cannot inspect HWiNFO shared memory safely. See Diagnostics for the Windows error.";
             copyDetails = windowsError("VirtualQuery", GetLastError());
         } else if (info.RegionSize < 44) {
-            bytes = QByteArray(view, qsizetype(info.RegionSize));
+            lengthToRead = qsizetype(info.RegionSize);
         } else if (std::memcmp(view, "HWiS", 4) || (u32(view + 4) != 1 && u32(view + 4) != 2)) {
             // A stopped publisher or unknown format need not have usable offsets.
-            bytes = QByteArray(view, 44);
+            lengthToRead = 44;
         } else {
             const quint64 sensorEnd = quint64(u32(view + 20)) + quint64(u32(view + 24)) * u32(view + 28);
             const quint64 readingEnd = quint64(u32(view + 32)) + quint64(u32(view + 36)) * u32(view + 40);
             const quint64 length = qMax(quint64(48), qMax(sensorEnd, readingEnd));
             if (length <= MaxMap && length <= info.RegionSize)
-                bytes = QByteArray(view, qsizetype(length));
+                lengthToRead = qsizetype(length);
             else {
                 copyStatus =
                     "HWiNFO shared memory contains invalid sensor data. Restart HWiNFO; check for updates if this continues.";
@@ -268,6 +284,11 @@ HwinfoSnapshot HwinfoReader::read(bool testMode) const {
                                   .arg(MaxMap);
             }
         }
+        // Some publishers update values more than once per timestamp. Compare the
+        // full view under the mutex, but allocate a snapshot only when it changes.
+        if (lengthToRead > 0 && (lengthToRead != previousBytes.size() ||
+                std::memcmp(view, previousBytes.constData(), size_t(lengthToRead)) != 0))
+            bytes = QByteArray(view, lengthToRead);
         UnmapViewOfFile(view);
     } else {
         const DWORD code = GetLastError();
@@ -282,9 +303,9 @@ HwinfoSnapshot HwinfoReader::read(bool testMode) const {
     CloseHandle(mapping);
     if (!copyStatus.isEmpty())
         return fail(copyStatus, copyDetails);
-    if (bytes != previousBytes || previousBytes.isEmpty()) {
+    if (!bytes.isEmpty()) {
         previousSnapshot = parse(bytes);
-        previousBytes = bytes;
+        previousBytes = std::move(bytes);
     }
     return previousSnapshot;
 }

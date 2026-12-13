@@ -143,7 +143,6 @@ void MqttBridge::stop() {
         reportTraffic();
         debug("stopping broker client; pending writes discarded");
     }
-    ++generation;
     retry.stop();
     announce.stop();
     online = false;
@@ -153,6 +152,9 @@ void MqttBridge::stop() {
         MQTTAsync_destroy(&client);
         client = nullptr;
     }
+    // Destroy can invoke failure callbacks for unfinished operations. Invalidate
+    // their queued deliveries before the owning thread can start another client.
+    ++generation;
     outgoing = 0;
 }
 
@@ -511,6 +513,13 @@ void MqttBridge::receive(QString topic, QByteArray payload, bool retained) {
     }
     if (sid != session || sequence <= received) {
         reject("wrong session or replayed sequence");
+        return;
+    }
+    if (sequence != received + 1) {
+        // Even a ping after a gap may follow a lost Desktop state update.
+        // A new authenticated session establishes a fresh subscription baseline.
+        reject("sequence gap; replacing session");
+        peer->close();
         return;
     }
     received = sequence;

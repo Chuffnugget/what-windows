@@ -2,7 +2,6 @@
 #include <QJsonArray>
 #include <QCryptographicHash>
 #include <QDir>
-#include <QScopeGuard>
 #include <windows.h>
 #include <shlobj.h>
 #include <algorithm>
@@ -12,7 +11,11 @@ static QString errorText(const Api &a, int rc) {
     return a.error ? QString::fromUtf8(a.error(rc)).left(256) : QString("NVML error %1").arg(rc);
 }
 
-QJsonObject collect(const Api &a) {
+QJsonObject collect(const Api &a, bool *driverLost) {
+    const auto checkDriver = [driverLost](int code) {
+        if (driverLost && (code == 1 || code == 9 || code == 15 || code == 16))
+            *driverLost = true; // NVML uninitialised, driver unloaded, GPU lost or reset required.
+    };
     QJsonArray rows, devices;
     QStringList errors;
     if (!a.count || !a.handle || !a.uuid || !a.name)
@@ -25,21 +28,30 @@ QJsonObject collect(const Api &a) {
                 {"status", "GPU enumeration failed: " + errorText(a, rc)},
                 {"readings", rows}};
     char driver[128]{};
-    if (a.driver && a.driver(driver, sizeof(driver)) != 0)
-        driver[0] = 0;
+    if (a.driver) {
+        rc = a.driver(driver, sizeof(driver));
+        checkDriver(rc);
+        if (rc)
+            driver[0] = 0;
+    }
     for (unsigned i = 0; i < std::min(count, 64u); ++i) {
         Device gpu = nullptr;
         rc = a.handle(i, &gpu);
+        checkDriver(rc);
         if (rc || !gpu) {
             errors << QString("GPU %1: handle unavailable (%2)").arg(i).arg(rc);
             continue;
         }
         char uuid[128]{}, name[128]{};
-        if (a.uuid(gpu, uuid, sizeof(uuid)) != 0 || !uuid[0]) {
+        rc = a.uuid(gpu, uuid, sizeof(uuid));
+        checkDriver(rc);
+        if (rc || !uuid[0]) {
             errors << QString("GPU %1: stable UUID unavailable").arg(i);
             continue;
         }
-        if (a.name(gpu, name, sizeof(name)) != 0)
+        rc = a.name(gpu, name, sizeof(name));
+        checkDriver(rc);
+        if (rc)
             strcpy_s(name, "NVIDIA GPU");
         uuid[127] = 0;
         name[127] = 0;
@@ -52,6 +64,7 @@ QJsonObject collect(const Api &a) {
         int supported = 0;
         auto add = [&](QString suffix, QString label, QJsonValue value, QString unit, int result,
                        bool recommended = false) {
+            checkDriver(result);
             // Unsupported is not zero. Keep a discovered row unavailable on temporary failures.
             if (result == 3 || result == 13) {
                 unsupported.append(label);
@@ -138,7 +151,7 @@ QJsonObject collect(const Api &a) {
             {"readings", rows}};
 }
 
-QJsonObject read() {
+static Driver loadDriver() {
     // Absolute driver paths only; never search the current directory or PATH.
     wchar_t system[MAX_PATH]{};
     GetSystemDirectoryW(system, MAX_PATH);
@@ -159,18 +172,13 @@ QJsonObject read() {
         }
     }
     if (!library)
-        return {{"connected", false},
-                {"status",
-                 "NVIDIA driver NVML library unavailable; install or update the NVIDIA graphics driver"},
-                {"readings", QJsonArray{}}};
-    auto unload = qScopeGuard([&] { FreeLibrary(library); });
-    auto init = reinterpret_cast<int (*)()>(GetProcAddress(library, "nvmlInit_v2"));
-    auto shutdown = reinterpret_cast<int (*)()>(GetProcAddress(library, "nvmlShutdown"));
-    if (!init || !shutdown)
-        return {{"connected", false},
-                {"status", "NVML initialization functions missing"},
-                {"readings", QJsonArray{}}};
-    Api api;
+        return {};
+    Driver driver;
+    driver.path = loaded;
+    driver.unload = [library] { FreeLibrary(library); };
+    driver.init = reinterpret_cast<int (*)()>(GetProcAddress(library, "nvmlInit_v2"));
+    driver.shutdown = reinterpret_cast<int (*)()>(GetProcAddress(library, "nvmlShutdown"));
+    auto &api = driver.api;
 #define RESOLVE(field, symbol)                                                                               \
     api.field = reinterpret_cast<decltype(api.field)>(GetProcAddress(library, symbol))
     RESOLVE(count, "nvmlDeviceGetCount_v2");
@@ -189,14 +197,61 @@ QJsonObject read() {
     RESOLVE(decoder, "nvmlDeviceGetDecoderUtilization");
     RESOLVE(error, "nvmlErrorString");
 #undef RESOLVE
-    const int rc = init();
-    if (rc)
-        return {{"connected", false},
-                {"status", "NVML initialization failed: " + errorText(api, rc)},
-                {"readings", QJsonArray{}}};
-    auto finish = qScopeGuard([&] { shutdown(); });
-    auto result = collect(api);
-    result["library"] = loaded;
+    return driver;
+}
+
+Session::Session() : Session(&Nvidia::loadDriver) {}
+Session::~Session() { reset(); }
+
+void Session::reset() {
+    if (initialized)
+        driver.shutdown();
+    if (driver.unload)
+        driver.unload();
+    initialized = false;
+    driver = {};
+    retry.invalidate();
+    lastRecovery.invalidate();
+    lastFailure = {};
+}
+
+QJsonObject Session::read() {
+    if (retry.isValid() && retry.elapsed() < 15000)
+        return lastFailure;
+    QJsonObject result;
+    if (!initialized) {
+        driver = loadDriver();
+        QString error;
+        if (!driver.unload)
+            error = "NVIDIA driver NVML library unavailable; install or update the NVIDIA graphics driver";
+        else if (!driver.init || !driver.shutdown)
+            error = "NVML initialization functions missing";
+        else if (const int rc = driver.init())
+            error = "NVML initialization failed: " + errorText(driver.api, rc);
+        else
+            initialized = true;
+        if (!error.isEmpty())
+            result = {{"connected", false}, {"status", error}, {"readings", QJsonArray{}}};
+    }
+    bool driverLost = false;
+    if (initialized) {
+        result = collect(driver.api, &driverLost);
+        result["library"] = driver.path;
+    }
+    if (!result["connected"].toBool()) {
+        reset();
+        lastFailure = result;
+        retry.start();
+    } else if (driverLost && (!lastRecovery.isValid() || lastRecovery.elapsed() >= 15000)) {
+        // A lost GPU should not freeze the readings from another healthy GPU.
+        reset();
+        lastRecovery.start();
+    }
     return result;
+}
+
+QJsonObject read() {
+    Session session;
+    return session.read();
 }
 } // namespace Nvidia

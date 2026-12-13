@@ -10,9 +10,9 @@ ColumnLayout {
     property bool active: visible
     required property var controller
     readonly property var status: controller.info
-    // Reserve room for all three headers and the open section's tools and hint.
+    // Reserve room for the four headers and the open section's tools and hint.
     readonly property real readingHeight: Math.max(180, sectionsScroll.height
-        - Theme.sectionHeight * 3 - Theme.controlHeight - Theme.spaceXl * 3 - 40)
+        - Theme.sectionHeight * 4 - Theme.controlHeight - Theme.spaceXl * 3 - 40)
     readonly property bool liveUpdates: active && liveSection.expanded && !pauseDiagnostics.checked
     onLiveUpdatesChanged: controller.setDiagnosticsVisible(liveUpdates)
     Component.onCompleted: controller.setDiagnosticsVisible(liveUpdates)
@@ -25,7 +25,7 @@ ColumnLayout {
         Layout.fillWidth: true
 
         HintLabel {
-            text: "Open a section to inspect activity, connection details or local logging settings."
+            text: "Inspect activity, connection details, sensor publishing or local logging settings."
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
         }
@@ -35,7 +35,7 @@ ColumnLayout {
             ToolTip.text: "Build a redacted report with module versions, connection state, sensor inventory and recent activity. Review it before sharing. Nothing is uploaded."
             onClicked: {
                 diagnosticsPage.reportRequested();
-                controller.prepareDiagnosticReport();
+                diagnosticsPage.controller.prepareDiagnosticReport();
             }
         }
     }
@@ -66,8 +66,9 @@ ColumnLayout {
                 title: "Activity Log"
                 detail: "Recent events from WHAT and its modules. Last 500 entries."
                 expanded: true
-                onExpandedChanged: if (expanded && liveSection && loggingSection) {
+                onExpandedChanged: if (expanded && liveSection && publishingSection && loggingSection) {
                     liveSection.expanded = false;
+                    publishingSection.expanded = false;
                     loggingSection.expanded = false;
                 }
 
@@ -89,7 +90,7 @@ ColumnLayout {
                         text: "Copy Log"
                         ToolTip.text: "Copy the log exactly as displayed, including local paths and device labels."
                         onClicked: {
-                            controller.copyLogSnapshot(activityLog.displayedText);
+                            diagnosticsPage.controller.copyLogSnapshot(activityLog.displayedText);
                             diagnosticsPage.notification("Log snapshot copied");
                         }
                     }
@@ -98,7 +99,7 @@ ColumnLayout {
                         objectName: "saveActivityLog"
                         text: "Save Log…"
                         ToolTip.text: "Save the displayed activity log to a text file on your PC."
-                        onClicked: controller.saveLogSnapshot(activityLog.displayedText)
+                        onClicked: diagnosticsPage.controller.saveLogSnapshot(activityLog.displayedText)
                     }
                 }
 
@@ -114,7 +115,7 @@ ColumnLayout {
                         anchors.margins: Theme.spaceM
                         updatesEnabled: diagnosticsPage.active && activitySection.expanded
                         paused: pauseActivity.checked
-                        sourceText: controller.logs
+                        sourceText: diagnosticsPage.controller.logs
                         followTail: true
                     }
                 }
@@ -134,6 +135,7 @@ ColumnLayout {
                 detail: "Module versions, connection state, permissions and sensor collection."
                 onExpandedChanged: if (expanded) {
                     activitySection.expanded = false;
+                    publishingSection.expanded = false;
                     loggingSection.expanded = false;
                 }
 
@@ -153,13 +155,13 @@ ColumnLayout {
                     ActionButton {
                         text: "Read Now"
                         ToolTip.text: "Request fresh sensor data and an updated diagnostics snapshot. Installed software version checks are cached for up to a minute."
-                        onClicked: controller.refreshDiagnostics()
+                        onClicked: diagnosticsPage.controller.refreshDiagnostics()
                     }
 
                     ActionButton {
                         text: "Copy Diagnostics"
                         ToolTip.text: "Copy the displayed snapshot, including local paths and device labels. Use Prepare Bug Report for a redacted copy."
-                        onClicked: controller.copyLogSnapshot(liveDiagnostics.displayedText)
+                        onClicked: diagnosticsPage.controller.copyLogSnapshot(liveDiagnostics.displayedText)
                     }
                 }
 
@@ -177,7 +179,7 @@ ColumnLayout {
                         paused: pauseDiagnostics.checked
                         // Reading controller.diagnostics starts a collection job, so only
                         // bind it while the section is on screen.
-                        sourceText: updatesEnabled ? controller.diagnostics : ""
+                        sourceText: updatesEnabled ? diagnosticsPage.controller.diagnostics : ""
                     }
                 }
 
@@ -185,6 +187,25 @@ ColumnLayout {
                     text: "Selecting text freezes this view until the selection is cleared."
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
+                }
+            }
+
+            SettingsSection {
+                id: publishingSection
+
+                objectName: "publishingDiagnosticsSection"
+                title: "Sensor Publishing"
+                detail: "Changes sent to Home Assistant over the last minute, by installation, module and sensor."
+                onExpandedChanged: if (expanded) {
+                    activitySection.expanded = false;
+                    liveSection.expanded = false;
+                    loggingSection.expanded = false;
+                }
+
+                PublishingStats {
+                    Layout.fillWidth: true
+                    controller: diagnosticsPage.controller
+                    active: diagnosticsPage.active && publishingSection.expanded
                 }
             }
 
@@ -197,6 +218,7 @@ ColumnLayout {
                 onExpandedChanged: if (expanded) {
                     activitySection.expanded = false;
                     liveSection.expanded = false;
+                    publishingSection.expanded = false;
                 }
 
                 OptionCheckBox {
@@ -204,7 +226,7 @@ ColumnLayout {
                     text: "Save Diagnostic and Crash Logs Locally"
                     checked: diagnosticsPage.status.diagnosticLogging === true
                     ToolTip.text: "Write activity and crash reports to this PC. Turning this off stops new logs but keeps existing files."
-                    onClicked: controller.setDiagnosticLogging(checked)
+                    onClicked: diagnosticsPage.controller.setDiagnosticLogging(checked)
                 }
 
                 OptionCheckBox {
@@ -213,7 +235,7 @@ ColumnLayout {
                     checked: diagnosticsPage.status.crashDumps === true
                     enabled: diagnosticsPage.status.diagnosticLogging === true
                     ToolTip.text: "Save process memory after a native crash. Dumps can contain tokens and other private data."
-                    onClicked: controller.setCrashDumpsEnabled(checked)
+                    onClicked: diagnosticsPage.controller.setCrashDumpsEnabled(checked)
                 }
 
                 HintLabel {
@@ -225,7 +247,7 @@ ColumnLayout {
                 ActionButton {
                     text: "Open Log Folder"
                     ToolTip.text: "Open the local folder containing activity logs and any saved crash reports."
-                    onClicked: controller.openDiagnosticFolder()
+                    onClicked: diagnosticsPage.controller.openDiagnosticFolder()
                 }
             }
         }

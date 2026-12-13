@@ -79,7 +79,7 @@ GridLayout {
                 wrapMode: Text.Wrap
                 textFormat: Text.PlainText
                 text: preview.item?.actionRow?.actions?.length && browser.selected
-                      ? qsTr("Controls operate the device in %1.").arg(browser.selected.installation.name) : ""
+                      ? qsTr("Controls operate the device in %1.").arg(browser.selected.installation.displayName) : ""
                 visible: !!text
             }
             Loader {

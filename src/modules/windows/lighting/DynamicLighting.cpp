@@ -94,17 +94,7 @@ void DynamicLighting::setEnabled(bool value, bool testing) {
             const int end = buffer.indexOf('\n');
             const auto reply = QJsonDocument::fromJson(buffer.left(end)).object();
             buffer.remove(0, end + 1);
-            if (pending.isEmpty() || reply["request"].toString() != pending)
-                continue;
-            const auto previous = data;
-            if (reply["ok"].toBool() && reply["devices"].isArray())
-                data["devices"] = reply["devices"];
-            else if (!completion)
-                data["devices"] = QJsonArray{};
-            data["status"] = reply["status"].toString().left(512);
-            finish(reply["ok"].toBool(), data["status"].toString());
-            if (data != previous)
-                emit changed();
+            handleReply(reply);
         }
     });
     connect(process, &QProcess::errorOccurred, this, [this](QProcess::ProcessError) {
@@ -129,16 +119,60 @@ void DynamicLighting::setEnabled(bool value, bool testing) {
     process->start(helper, {"--lighting-server"});
 }
 
+void DynamicLighting::handleReply(const QJsonObject &reply) {
+    if (pending.isEmpty() || reply["request"].toString() != pending)
+        return;
+    if (reply["ready"].toBool()) {
+        // A single command owns the pipe. Only its first matching ready frame
+        // can consume the approval. The final response still owns completion.
+        if (!pendingApproval)
+            return;
+        const bool allowed = pendingApproval();
+        pendingApproval = {};
+        if (process->write(allowed ? "Y" : "N", 1) != 1)
+            stop(); // EOF cancels the helper's wait without desynchronising the pipe.
+        return;
+    }
+    const auto previous = data;
+    if (reply["ok"].toBool() && reply["devices"].isArray())
+        data["devices"] = reply["devices"];
+    else if (!completion)
+        data["devices"] = QJsonArray{};
+    else if (const auto id = reply["unknown_device"].toString(); !id.isEmpty()) {
+        // A failed set has no full snapshot. Clear only the affected readback
+        // immediately, even if Windows restores control before the next poll.
+        auto devices = data["devices"].toArray();
+        for (qsizetype i = 0; i < devices.size(); ++i) {
+            auto device = devices.at(i).toObject();
+            if (device["id"] != id)
+                continue;
+            device["rgb"] = QJsonValue::Null;
+            device["brightness"] = QJsonValue::Null;
+            if (reply["unavailable"].toBool())
+                device["available"] = false;
+            devices[i] = device;
+            data["devices"] = devices;
+            break;
+        }
+    }
+    data["status"] = reply["status"].toString().left(512);
+    finish(reply["ok"].toBool(), data["status"].toString());
+    if (data != previous)
+        emit changed();
+}
+
 void DynamicLighting::finish(bool ok, const QString &message) {
     deadline.stop();
     pending.clear();
+    pendingApproval = {};
     auto callback = std::move(completion);
     completion = {};
     if (callback)
         callback(ok, message);
 }
 
-void DynamicLighting::send(QJsonObject request, std::function<void(bool, QString)> done) {
+void DynamicLighting::send(QJsonObject request, std::function<void(bool, QString)> done,
+                           std::function<bool()> approve) {
     if (!enabled || !process || process->state() != QProcess::Running || !pending.isEmpty()) {
         if (done)
             done(false, "Lighting is unavailable or busy. Try again.");
@@ -146,6 +180,11 @@ void DynamicLighting::send(QJsonObject request, std::function<void(bool, QString
     }
     pending = QUuid::createUuid().toString(QUuid::WithoutBraces);
     request["request"] = pending;
+    // A previous helper version must reject remote writes instead of applying
+    // them without checking back after the Windows availability query.
+    if (approve)
+        request["operation"] = "guarded_set";
+    pendingApproval = std::move(approve);
     completion = std::move(done);
     const auto bytes = QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n';
     if (process->write(bytes) != bytes.size()) {
@@ -180,11 +219,12 @@ QString DynamicLighting::validate(const QJsonObject &command) {
     return {};
 }
 
-void DynamicLighting::apply(QJsonObject command, std::function<void(bool, QString)> done) {
+void DynamicLighting::apply(QJsonObject command, std::function<void(bool, QString)> done,
+                            std::function<bool()> approve) {
     const auto error = validate(command);
     if (!error.isEmpty()) {
         done(false, error);
         return;
     }
-    send(command, std::move(done));
+    send(command, std::move(done), std::move(approve));
 }

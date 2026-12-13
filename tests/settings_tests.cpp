@@ -149,6 +149,41 @@ private slots:
         QCOMPARE(contents(ini + ".migrated"), original);
     }
 
+    void validPrefixRequiresCompleteSettingsRead() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("settings.yaml");
+        const QByteArray prefix = "format: WHAT settings\nversion: 1\nsettings:\n  device_id: kept\n";
+        const QByteArray tail = "  selected: [cpu, gpu]\n  updates/automatic: false\n";
+        write(path, prefix);
+        struct ShortFile : QFile {
+            using QFile::QFile;
+            qint64 missing = 0;
+            qint64 size() const override { return QFile::size() + missing; }
+        };
+        QSettings::SettingsMap values{{"existing", true}};
+        ShortFile partial(path);
+        partial.missing = tail.size();
+        QVERIFY(partial.open(QIODevice::ReadOnly));
+        QVERIFY(!SettingsStore::readSettings(partial, values));
+        QCOMPARE(values.size(), 1);
+        QVERIFY(values.value("existing").toBool());
+        partial.close();
+
+        // The same prefix is valid when it really is the entire file.
+        QFile complete(path);
+        QVERIFY(complete.open(QIODevice::ReadOnly));
+        QVERIFY(SettingsStore::readSettings(complete, values));
+        QCOMPARE(values.size(), 1);
+        QCOMPARE(values.value("device_id").toString(), QString("kept"));
+        complete.close();
+
+        write(path, prefix + tail);
+        QSettings restored(SettingsStore::profilePath(dir.path()), SettingsStore::format());
+        QCOMPARE(restored.status(), QSettings::NoError);
+        QCOMPARE(restored.value("selected").toStringList(), (QStringList{"cpu", "gpu"}));
+        QCOMPARE(restored.value("updates/automatic", true).toBool(), false);
+    }
+
     void invalidYamlIsNeverReplaced_data() {
         QTest::addColumn<QByteArray>("yaml");
         const QByteArray header = "format: WHAT settings\nversion: 1\nsettings:\n";
@@ -157,6 +192,7 @@ private slots:
         QTest::newRow("duplicate") << header + "  port: 48765\n  port: 48766\n";
         QTest::newRow("wrong-version") << QByteArray("format: WHAT settings\nversion: 2\nsettings: {}\n");
         QTest::newRow("invalid-utf8") << header + QByteArray("  name: \xff\n");
+        QTest::newRow("incomplete-utf8") << header + QByteArray("  name: valid\xe2\x82");
         QTest::newRow("binary") << header + "  token: !!binary 'not-base64!'\n";
         QTest::newRow("cycle") << header + "  loop: &loop [*loop]\n";
         QTest::newRow("tag") << header + "  object: !!python/object:evil {}\n";

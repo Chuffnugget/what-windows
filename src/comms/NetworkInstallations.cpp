@@ -30,7 +30,7 @@ void NetworkService::setInstallations(QJsonArray definitions) {
         const auto id = options["id"].toString();
         // Editing a route must leave the current route alive during handover.
         // Identity and permission changes still revoke commands synchronously.
-        for (const auto *key : {"name", "type", "url", "endpoint", "mqtt", "addresses"})
+        for (const auto *key : {"name", "type", "url", "endpoint", "mqtt"})
             options.remove(key);
         next.insert(id, options);
         if (!installationGuards.contains(id) || installationDefinitions.value(id) != options) {
@@ -55,6 +55,21 @@ void NetworkService::setInstallations(QJsonArray definitions) {
     installationDefinitions = next;
     QMetaObject::invokeMethod(worker, [target = worker, definitions, guards = installationGuards] {
         target->setInstallations(definitions, guards);
+    });
+}
+
+void NetworkService::setDirectHost(const QString &address) {
+    QMetaObject::invokeMethod(worker, [target = worker, address] {
+        if (target->directHost == address)
+            return;
+        target->directHost = address;
+        // Existing routes advertise the change without reconnecting; new routes read the same host.
+        for (auto *child : target->installations) {
+            // A candidate may already be acknowledging the current handover revision.
+            if (child->installationOptions["type"] == child->activeInstallationTransport)
+                child->transportRevision = QUuid::createUuid().toString(QUuid::Id128);
+            child->publish();
+        }
     });
 }
 
@@ -107,6 +122,7 @@ void NetworkWorker::setInstallations(QJsonArray definitions,
         connect(child, &NetworkWorker::desktopRoute, this, &NetworkWorker::desktopRoute);
         connect(child, &NetworkWorker::desktopMessage, this, &NetworkWorker::desktopMessage);
         connect(child, &NetworkWorker::commandRequested, this, &NetworkWorker::commandRequested);
+        connect(child, &NetworkWorker::commandSessionEnded, this, &NetworkWorker::commandSessionEnded);
         connect(child, &NetworkWorker::installationTransportFailed, this,
                 &NetworkWorker::installationTransportFailed);
         connect(child, &NetworkWorker::transmitted, this, &NetworkWorker::transmitted);
@@ -297,13 +313,16 @@ void NetworkWorker::acceptInstallation(QWebSocket *socket) {
                         QJsonDocument::fromJson(message.toUtf8()).object()["token"].toString().toLatin1();
                     for (auto *child : installations) {
                         const auto expected = child->token.toLatin1();
-                        if (child->stopped || !child->installationAlive->load() || expected.isEmpty() ||
-                            provided.size() != expected.size() ||
+                        if (expected.isEmpty() || provided.size() != expected.size() ||
                             CRYPTO_memcmp(provided.data(), expected.data(), expected.size()) != 0)
                             continue;
-                        // Each installation can have its own local connection and outbound route.
-                        if (child->clients.size() >= 4)
-                            break;
+                        // A matching credential remains valid while the installation is
+                        // paused or full. Only a rejected token should trigger HA reauth.
+                        if (child->stopped || !child->installationAlive->load() || child->clients.size() >= 4) {
+                            socket->close(QWebSocketProtocol::CloseCodeGoingAway,
+                                          "Installation temporarily unavailable");
+                            return;
+                        }
                         disconnect(*connection);
                         disconnect(*disconnected);
                         pendingPairings.removeOne(socket);
@@ -312,7 +331,7 @@ void NetworkWorker::acceptInstallation(QWebSocket *socket) {
                         return;
                     }
                     socket->close(QWebSocketProtocol::CloseCodePolicyViolated,
-                                  "Installation disabled or pairing token rejected");
+                                   "Pairing token rejected");
                 });
 }
 
@@ -340,20 +359,40 @@ QJsonObject NetworkWorker::installationSnapshot(QJsonObject value) const {
     value["connection_options"] =
         QJsonObject{{"remote_enabled", !installationOptions["endpoint"].toString().isEmpty()},
                     {"mqtt_enabled", !installationOptions["mqtt"].toObject()["host"].toString().isEmpty()}};
-    if (!installationOptions["controls"].toBool(true)) {
-        for (const auto *key : {"app", "beacn", "wallpaper", "custom", "icue", "icue_automation", "displays",
+    const bool controlsAllowed = installationOptions["controls"].toBool(true);
+    if (value.contains("announcements")) {
+        auto announcements = value["announcements"].toObject();
+        const bool enabled = controlsAllowed && announcements["enabled"].toBool();
+        announcements["enabled"] = enabled;
+        value["announcements"] = announcements;
+        if (value.contains("controls")) {
+            auto controls = value["controls"].toObject();
+            controls["announcements_enabled"] = enabled;
+            value["controls"] = controls;
+        }
+    }
+    if (!controlsAllowed) {
+        for (const auto *key : {"app", "beacn", "voicemeeter", "wallpaper", "custom", "icue", "icue_automation", "displays",
                                 "dynamic_lighting"}) {
             if (!value.contains(key))
                 continue;
             auto module = value[key].toObject();
             module["control_enabled"] = false;
+            if (QLatin1StringView(key) == QLatin1StringView("voicemeeter")) module.remove("channels");
             value[key] = module;
+        }
+        if (value.contains("flux")) {
+            auto flux = value["flux"].toObject();
+            flux["control_enabled"] = false;
+            flux["actions"] = QJsonArray{};
+            value["flux"] = flux;
         }
         auto controls = value["controls"].toObject();
         auto permissions = controls["permissions"].toObject();
         for (auto it = permissions.begin(); it != permissions.end(); ++it)
             it.value() = false;
         controls["permissions"] = permissions;
+        controls["values"] = QJsonObject{};
         controls["notifications_enabled"] = false;
         controls["announcements_enabled"] = false;
         controls["shell_enabled"] = false;
@@ -375,8 +414,7 @@ bool NetworkWorker::isActiveInstallationPeer(WirePeer *peer) const {
 
 QJsonObject NetworkWorker::installationConnectionConfig(WirePeer *peer) const {
     const auto *owner = qobject_cast<NetworkWorker *>(parent());
-    const auto addresses = installationOptions["addresses"].toArray();
-    auto address = addresses.isEmpty() ? QString() : addresses.first().toString();
+    auto address = owner->directHost;
     if (peer->socket && !peer->cloud)
         address = peer->socket->localAddress().toString();
     return {{"revision", transportRevision},

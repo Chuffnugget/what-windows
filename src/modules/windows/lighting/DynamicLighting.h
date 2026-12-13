@@ -13,7 +13,8 @@ public:
     ~DynamicLighting() override;
     void setEnabled(bool enabled, bool testing = false);
     void refresh();
-    void apply(QJsonObject command, std::function<void(bool, QString)> done);
+    void apply(QJsonObject command, std::function<void(bool, QString)> done,
+               std::function<bool()> approve = {});
 
     QJsonObject state() const {
         return data;
@@ -25,7 +26,9 @@ signals:
 
 private:
     friend class ControllerTests;
-    void send(QJsonObject request, std::function<void(bool, QString)> done = {});
+    void send(QJsonObject request, std::function<void(bool, QString)> done = {},
+              std::function<bool()> approve = {});
+    void handleReply(const QJsonObject &reply);
     void finish(bool ok, const QString &message);
     void stop(bool shuttingDown = false);
     QProcess *process = nullptr;
@@ -35,4 +38,5 @@ private:
     QString pending;
     bool enabled = false;
     std::function<void(bool, QString)> completion;
+    std::function<bool()> pendingApproval;
 };

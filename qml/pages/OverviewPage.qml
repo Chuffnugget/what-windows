@@ -306,7 +306,8 @@ DragScrollView {
 
                         Label {
                             textFormat: Text.PlainText
-                            text: overviewScroll.status.selected + " / " + overviewScroll.status.total + " sensors shared"
+                            text: overviewScroll.status.selected + " / " + overviewScroll.status.total
+                                + (overviewScroll.status.sharingLimitNotice ? " sensors selected" : " sensors shared")
                             color: Theme.ink
                             font.weight: Font.DemiBold
                         }
@@ -321,6 +322,13 @@ DragScrollView {
                         text: "Choose Sensors"
                         onClicked: overviewScroll.navigationRequested(1)
                     }
+                }
+
+                HintLabel {
+                    Layout.fillWidth: true
+                    visible: text.length > 0
+                    text: overviewScroll.status.sharingLimitNotice || ""
+                    wrapMode: Text.Wrap
                 }
 
                 Repeater {
@@ -338,7 +346,7 @@ DragScrollView {
                         }
                         Label {
                             textFormat: Text.PlainText
-                            text: modelData.name
+                            text: modelData.displayName
                             color: Theme.ink
                             Layout.preferredWidth: 180
                             elide: Text.ElideRight
@@ -404,10 +412,12 @@ DragScrollView {
                 // Health and order changes update existing rows rather than recreating them.
                 model: [
                     { key: "beacn", label: "BEACN", detail: "Audio mixing and app controls" },
+                    { key: "voicemeeter", label: "Voicemeeter", detail: "Input strips and output buses" },
                     { key: "wallpaper", label: "Wallpaper Engine", detail: "Wallpapers, playlists and profiles" },
                     { key: "windows", label: "Windows", detail: "System readings and enabled Windows controls" },
                     { key: "custom", label: "Custom", detail: "Configured sensors and saved commands" },
                     { key: "coretemp", label: "Core Temp", detail: "Processor temperatures and readings" },
+                    { key: "flux", label: "f.lux", detail: qsTr("Colour temperature and relative brightness") },
                     { key: "hwinfo", label: "HWiNFO", detail: "Hardware readings from shared memory" },
                     { key: "icue", label: "Corsair iCUE", detail: "RGB SDK and Automation connections" },
                     { key: "nvidia", label: "NVIDIA", detail: "GPU readings from the NVIDIA driver" },
@@ -421,9 +431,9 @@ DragScrollView {
                     required property var modelData
                     readonly property string moduleKey: modelData.key
                     readonly property string heading: modelData.label
-                    readonly property string issue: ModuleStatus.issue(controller, modelData.key)
-                    readonly property string connectionText: ModuleStatus.connectionText(controller, modelData.key)
-                    readonly property color statusColour: ModuleStatus.statusColour(controller, modelData.key, Theme)
+                    readonly property string issue: overviewScroll.active ? ModuleStatus.issue(controller, moduleKey) : ""
+                    readonly property string connectionText: overviewScroll.active ? ModuleStatus.connectionText(controller, moduleKey) : ""
+                    readonly property color statusColour: overviewScroll.active ? ModuleStatus.statusColour(controller, moduleKey, Theme) : Theme.muted
                     objectName: "overview-" + modelData.key
                     Layout.fillWidth: true
                     Layout.row: overviewReorder.order.indexOf(moduleKey)

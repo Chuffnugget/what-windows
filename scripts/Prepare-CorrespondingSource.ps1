@@ -7,7 +7,7 @@ $minor=($version.Split('.')[0..1] -join '.')
 $cache=Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dependencies/qt-source'
 New-Item -ItemType Directory -Path $cache,$Destination -Force | Out-Null
 $hashes=[ordered]@{}
-foreach($module in @('qtbase','qtdeclarative','qtsvg','qtwebsockets')) {
+foreach($module in @('qtbase','qtdeclarative','qtimageformats','qtsvg','qtwebsockets')) {
     $name="$module-everywhere-src-$version.tar.xz"
     $url="https://download.qt.io/archive/qt/$minor/$version/submodules/$name"
     $checksum=(Invoke-WebRequest -Uri "$url.sha256" -UseBasicParsing).Content

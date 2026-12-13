@@ -82,7 +82,7 @@ void Controller::setUiTheme(const QString &name) {
 namespace {
 QStringList normaliseModuleOrder(const QStringList &saved) {
     const QStringList defaults{"beacn", "wallpaper", "icue", "nvidia", "coretemp",
-                               "hwinfo", "custom", "windows", "haweb", "desktop"};
+                               "hwinfo", "custom", "windows", "haweb", "desktop", "voicemeeter", "flux"};
     QStringList order;
     for (const auto &key : saved)
         if (defaults.contains(key) && !order.contains(key))
@@ -187,9 +187,12 @@ void Controller::setAppControlEnabled(bool enabled) {
 }
 
 void Controller::setDiagnosticLogging(bool enabled) {
+    if (diagnosticLoggingEnabled() == enabled)
+        return;
     settings.setValue("diagnostics/logging", enabled);
     server.setDiagnostics(enabled);
     scheduleSettingsFlush();
+    emit diagnosticSettingsChanged();
     publish();
 }
 
@@ -236,6 +239,10 @@ void Controller::handleAppCommand(const QString &session, const QJsonObject &com
             reject("WHAT cannot restart while another app operation is running");
             return;
         }
+        if (!desktop->prepareForExit()) {
+            reject("WHAT cannot restart because the Desktop layout could not be saved");
+            return;
+        }
         if (testMode) {
             server.replyCommand(session, id, true, "Restart accepted (test mode; no process was restarted)");
             return;
@@ -243,6 +250,7 @@ void Controller::handleAppCommand(const QString &session, const QJsonObject &com
         appRestartPending = true;
         const auto generation = commandEpoch->load();
         const auto launch = restartLauncher;
+        const auto handoff = std::make_shared<AppRestart::Handoff>();
         // Launch off the GUI thread. The replacement waits for this process to exit,
         // so settings, the profile lock and worker shutdown finish before it starts.
         appJob.onStatus = [this, session, id](const QString &error) {
@@ -251,23 +259,28 @@ void Controller::handleAppCommand(const QString &session, const QJsonObject &com
                 server.replyCommand(session, id, false, error);
             }
         };
-        auto launchIfCurrent = [launch, lease, epoch = commandEpoch, generation, startBy] {
+        auto launchIfCurrent = [launch, handoff, lease, epoch = commandEpoch, generation, startBy] {
             if (startBy.hasExpired() || !lease->load() || epoch->load() != generation)
                 return QString("Restart cancelled before launch");
-            return launch();
+            return launch(*handoff);
         };
-        appJob.submit(launchIfCurrent, [this, session, id, lease, generation](const QString &error) {
+        const auto restartCurrent = [this, lease, generation, deadline = QDeadlineTimer(AppRestart::handoffTimeoutMs)] {
+            return lease->load() && commandEpoch->load() == generation && !deadline.hasExpired();
+        };
+        appJob.submit(launchIfCurrent, [this, session, id, restartCurrent, handoff](const QString &error) {
             appJob.onStatus = {};
-            if (!error.isEmpty() || !lease->load() || commandEpoch->load() != generation) {
+            if (!error.isEmpty() || !restartCurrent()) {
                 appRestartPending = false;
                 server.replyCommand(session, id, false, error.isEmpty() ? "Restart cancelled" : error);
                 return;
             }
-            server.replyCommand(session, id, true, "WHAT is restarting");
+            server.replyCommand(session, id, true, "Restart accepted. WHAT will restart after the final save.");
             // Allow the network worker to send the acknowledgement before shutdown.
-            QTimer::singleShot(250, this, [this, lease, generation] {
-                if (lease->load() && commandEpoch->load() == generation &&
-                    (!restartBlocked || !restartBlocked()))
+            QTimer::singleShot(250, this, [this, restartCurrent, handoff] {
+                // The client may disconnect or the replacement may time out
+                // while the final Desktop changes are being written.
+                if (restartCurrent() && (!restartBlocked || !restartBlocked()) &&
+                    desktop->prepareForExit() && restartCurrent() && handoff->approve())
                     // An approved restart must not be vetoed by taskbar-icon windows.
                     QCoreApplication::exit(0);
                 else

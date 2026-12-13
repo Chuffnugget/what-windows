@@ -1,5 +1,6 @@
 #include "DesktopArchive.h"
 #include "DesktopLayoutYaml.h"
+#include "app/ConfigurationFile.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -9,7 +10,6 @@
 #include <QSaveFile>
 #include <QSettings>
 #include <QSet>
-#include <cmath>
 
 namespace {
 struct WidgetCatalogue {
@@ -40,7 +40,17 @@ bool validBindings(const QJsonObject &settings) {
         for (const auto *field : {"installationId", "installationName", "sourceSlot", "sourceName",
                                   "entityId", "registryId", "service", "variant", "field", "attribute"}) {
             const auto v = binding.value(field);
-            if (!v.isUndefined() && (!v.isString() || v.toString().size() > 512)) return false;
+            if (!v.isUndefined() && !v.isString()) return false;
+            if (v.toString().size() > 512) {
+                // HA scripts expose up to 24 variable names, each up to 64
+                // characters. The stored variant joins them with commas.
+                static const QRegularExpression scriptVariant(
+                    QStringLiteral("\\A[A-Za-z_][A-Za-z_0-9]{0,63}(?:,[A-Za-z_][A-Za-z_0-9]{0,63}){0,23}\\z"));
+                const auto service = binding["service"].toString();
+                if (QLatin1StringView(key) != "action" || QLatin1StringView(field) != "variant" ||
+                    !service.startsWith("script.") || service != binding["entityId"].toString() ||
+                    !scriptVariant.match(v.toString()).hasMatch()) return false;
+            }
             if (QLatin1StringView(field) != "installationName" && QLatin1StringView(field) != "sourceName"
                 && (v.toString().contains("{{") || v.toString().contains("{%") || v.toString().contains("{#")))
                 return false;
@@ -78,10 +88,11 @@ bool validProfile(const QJsonObject &p) {
         if (!DesktopArchive::validWidgetBindings(kind, widget["settings"].toObject())) return false;
         if (widget.contains("state")) state[id] = widget["state"];
         ids.insert(id);
-        for (const auto *key : {"posX", "posY", "w", "h"}) {
-            const auto v = widget.value(key);
-            if (!v.isUndefined() && (!v.isDouble() || !std::isfinite(v.toDouble()) || std::abs(v.toDouble()) > 10000000)) return false;
-        }
+        // Legacy archives contain model roles. Validate their conversion with
+        // the same size, position and title rules used to reopen local layouts.
+        QString error;
+        DesktopLayoutYaml::decodeWidget(DesktopLayoutYaml::widgetDocument(widget), error, true);
+        if (!error.isEmpty()) return false;
     }
     if (state.size() > DesktopArchive::maximumWidgets) return false;
     for (auto it = state.begin(); it != state.end(); ++it) {
@@ -89,7 +100,9 @@ bool validProfile(const QJsonObject &p) {
         if (!ids.contains(it.key()) || !value["collapsed"].isBool() || !value["expandedHeight"].isDouble() ||
             value["expandedHeight"].toDouble() < 0 || value["expandedHeight"].toDouble() > 1600) return false;
     }
-    return QJsonDocument(p).toJson(QJsonDocument::Compact).size() <= 4 * 1024 * 1024;
+    // Size depends on the destination. Portable export removes private action
+    // arguments, while a full backup preserves them for local restoration.
+    return true;
 }
 
 // Share layouts using file-local installation slots. Identically named houses still get
@@ -147,11 +160,12 @@ QJsonObject portableBindings(QJsonObject profile) {
 }
 QJsonObject readObject(const QString &path, QString &error) {
     QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) { error = file.errorString(); return {}; }
+    QByteArray bytes;
+    error = ConfigurationFile::readComplete(file, bytes, DesktopArchive::maximumBytes);
+    if (!error.isEmpty()) return {};
     QJsonParseError parse;
-    const auto bytes = file.read(DesktopArchive::maximumBytes + 1);
     const auto document = QJsonDocument::fromJson(bytes, &parse);
-    if (bytes.size() > DesktopArchive::maximumBytes || !document.isObject() || parse.error != QJsonParseError::NoError) {
+    if (!document.isObject() || parse.error != QJsonParseError::NoError) {
         error = "Invalid or oversized Desktop profile: " + path; return {};
     }
     return document.object();
@@ -168,7 +182,7 @@ QJsonObject loadLayout(const QDir &profiles, const QString &name, QSettings &sta
         error = QString("Invalid Desktop profile name: %1").arg(name);
         return {};
     }
-    auto profile = DesktopLayoutYaml::decodeProfile(DesktopLayoutYaml::read(profiles.filePath(name + ".yaml"), error), error);
+    auto profile = DesktopLayoutYaml::readLocalProfile(profiles.filePath(name + ".yaml"), error);
     if (!error.isEmpty()) return {};
     if (!DesktopArchive::supportedProfileVersion(profile)) {
         error = QString("Desktop profile '%1' has an unsupported version.").arg(name);
@@ -294,12 +308,15 @@ QJsonObject DesktopArchive::captureProfile(const QString &directory, const QStri
 bool DesktopArchive::valid(const QJsonObject &bundle) {
     if (bundle["version"].toInt() != 1 || !bundle["profiles"].isArray()) return false;
     const auto profiles = bundle["profiles"].toArray();
-    if (profiles.size() > 256 || QJsonDocument(bundle).toJson(QJsonDocument::Compact).size() > maximumBytes) return false;
+    // Match local profile creation. The configuration byte budget bounds the
+    // collection, and each layout must still fit the individual YAML reader.
+    if (QJsonDocument(bundle).toJson(QJsonDocument::Compact).size() > ConfigurationFile::maximumBytes) return false;
     QSet<QString> names;
     for (const auto &value : profiles) {
         const auto p = value.toObject();
         const auto name = p["profile"].toObject()["name"].toString().toLower();
-        if (!validProfile(p) || names.contains(name)) return false;
+        if (!validProfile(p) || names.contains(name) ||
+            DesktopLayoutYaml::encode(DesktopLayoutYaml::profileDocument(p)).size() > maximumBytes) return false;
         names.insert(name);
     }
     return names.contains(bundle["current"].toString().toLower()) && names.contains(bundle["default"].toString().toLower());
@@ -316,9 +333,17 @@ QJsonObject DesktopArchive::capture(const QString &directory, QString &error) {
     state.sync();
     if (state.status() != QSettings::NoError) { error = "Could not read Desktop widget state."; return {}; }
     QJsonArray all;
+    qint64 remaining = ConfigurationFile::maximumBytes;
     for (const auto &name : profiles.entryList({"*.yaml"}, QDir::Files, QDir::Name)) {
         const auto profile = loadLayout(profiles, QFileInfo(name).completeBaseName(), state, error);
         if (!error.isEmpty()) return {};
+        // Stop retaining profiles as soon as the configuration cannot fit.
+        // ConfigurationFile checks the complete encoded file, including other settings.
+        remaining -= QJsonDocument(profile).toJson(QJsonDocument::Compact).size();
+        if (remaining < 0) {
+            error = "The combined Desktop profiles exceed the 32 MiB configuration limit. Export profiles separately or reduce their size.";
+            return {};
+        }
         all.append(profile);
     }
     if (all.isEmpty()) return {};

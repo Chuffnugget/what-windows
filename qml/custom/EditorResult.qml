@@ -20,7 +20,7 @@ ColumnLayout {
         visible: text.length > 0
         wrapMode: Text.WrapAnywhere
         color: Theme.warning
-        text: preview.error || preview.result.error || ""
+        text: preview.error || preview.result.error || preview.result.output_warning || ""
         textFormat: Text.PlainText
     }
 

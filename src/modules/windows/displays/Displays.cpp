@@ -437,7 +437,21 @@ QJsonObject Displays::edit(const QJsonObject &state, const QJsonObject &args) {
     return error.isEmpty() ? QJsonObject{{"layout", next}} : fail(error);
 }
 
-QString Displays::apply(const QJsonArray &wanted, bool validateOnly) {
+QString Displays::validateAndApply(const std::function<bool()> &cancelled,
+                                   const std::function<QString(bool)> &configure) {
+    // Topology discovery and driver validation can each outlast the request.
+    // Check its lease and deadline again immediately before changing the desktop.
+    if (cancelled())
+        return "Display command cancelled";
+    const auto error = configure(true);
+    if (!error.isEmpty())
+        return error;
+    if (cancelled())
+        return "Display command cancelled";
+    return configure(false);
+}
+
+QString Displays::apply(const QJsonArray &wanted, const std::function<bool()> &cancelled) {
     auto error = validateLayout(wanted);
     if (!error.isEmpty())
         return error;
@@ -530,15 +544,12 @@ QString Displays::apply(const QJsonArray &wanted, bool validateOnly) {
         paths.push_back(p);
     }
     const UINT32 flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
-    auto rc = SetDisplayConfig(UINT32(paths.size()), paths.data(), UINT32(modes.size()), modes.data(),
-                               flags | SDC_VALIDATE);
-    if (rc != ERROR_SUCCESS)
-        return failure("Validating display layout", rc);
-    if (validateOnly)
-        return {};
-    rc = SetDisplayConfig(UINT32(paths.size()), paths.data(), UINT32(modes.size()), modes.data(),
-                          flags | SDC_APPLY);
-    return rc == ERROR_SUCCESS ? QString() : failure("Applying display layout", rc);
+    return validateAndApply(cancelled, [&](bool validateOnly) {
+        const auto rc = SetDisplayConfig(UINT32(paths.size()), paths.data(), UINT32(modes.size()), modes.data(),
+                                         flags | (validateOnly ? SDC_VALIDATE : SDC_APPLY));
+        return rc == ERROR_SUCCESS ? QString()
+                                   : failure(validateOnly ? "Validating display layout" : "Applying display layout", rc);
+    });
 }
 
 bool Displays::matches(const QJsonArray &wanted, const QJsonArray &actual) {

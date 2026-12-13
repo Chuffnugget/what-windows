@@ -23,11 +23,8 @@ ColumnLayout {
         }
     }
     readonly property var status: controller.info
-    readonly property string publishingHelp: "Normal: " + (status.publishingNormalMs || 1000)
-        + " ms (" + (status.publishingNormalMs || 1000) / 1000 + " s). Fast: "
-        + (status.publishingHighMs || 100) + " ms (" + (status.publishingHighMs || 100) / 1000 + " s)."
-        + " Enable Fast to use the shorter interval; leave it off for Normal. Change these rates in Settings."
-        + " These intervals control changed readings sent to Home Assistant, not source sampling or connection checks."
+    readonly property string publishingHelp: qsTr("Fast uses a %1 ms interval for numeric readings and skips automatic minimum changes. Expand a sensor for its effective settings. Local sampling stays the same")
+        .arg(status.publishingHighMs)
     property bool ready: false
     // One scroll follower for the expanded editor, shared by recycled rows.
     property ExpansionScroll expansionScroll: ExpansionScroll {
@@ -101,8 +98,10 @@ ColumnLayout {
         wallpaperFilter.checked = status.browserSource === "all"
             || status.browserSource.split(",").indexOf("wallpaper") >= 0;
         beacnFilter.checked = status.browserSource === "all" || status.browserSource.split(",").indexOf("beacn") >= 0;
+        voicemeeterFilter.checked = status.browserSource === "all" || status.browserSource.split(",").indexOf("voicemeeter") >= 0;
         coretempFilter.checked = status.browserSource === "all"
             || status.browserSource.split(",").indexOf("coretemp") >= 0;
+        fluxFilter.checked = status.browserSource === "all" || status.browserSource.split(",").indexOf("flux") >= 0;
         hwinfoFilter.checked = status.browserSource === "all" || status.browserSource.split(",").indexOf("hwinfo") >= 0;
         windowsFilter.checked = status.browserSource === "all"
             || status.browserSource.split(",").indexOf("windows") >= 0;
@@ -124,8 +123,12 @@ ColumnLayout {
             sources.push("wallpaper");
         if (beacnFilter.checked)
             sources.push("beacn");
+        if (voicemeeterFilter.checked)
+            sources.push("voicemeeter");
         if (coretempFilter.checked)
             sources.push("coretemp");
+        if (fluxFilter.checked)
+            sources.push("flux");
         if (hwinfoFilter.checked)
             sources.push("hwinfo");
         if (windowsFilter.checked)
@@ -136,7 +139,7 @@ ColumnLayout {
             sources.push("nvidia");
         if (customFilter.checked)
             sources.push("custom");
-        const source = sources.length === 8 ? "all" : sources.length ? sources.join(",") : "none";
+        const source = sources.length === 10 ? "all" : sources.length ? sources.join(",") : "none";
         const changed = search.text !== status.browserQuery
             || source !== status.browserSource
             || (sharingFilter.currentIndex === 1) !== status.browserSelected
@@ -192,7 +195,9 @@ ColumnLayout {
         const module = ({
                 hwinfo: "HWiNFO",
                 coretemp: "Core Temp",
+                flux: "f.lux",
                 beacn: "BEACN",
+                voicemeeter: "Voicemeeter",
                 windows: "Windows",
                 icue: "iCUE",
                 nvidia: "NVIDIA",
@@ -217,6 +222,10 @@ ColumnLayout {
                 unit: ""
             };
         if (row.kind === "number") {
+            if (row.source === "flux" && row.unit === "K")
+                return { value: Number(row.value).toFixed(0), unit: row.unit };
+            if (row.source === "flux" && row.id === "flux_unit_fade")
+                return { value: String(row.value).replace(".", Qt.locale().decimalPoint), unit: "" };
             // Temperatures use one decimal. Other whole readings stay compact.
             const temperature = ["C", "°C", "F", "°F", "K"].includes(row.unit);
             const rounded = Number(Number(row.value).toFixed(temperature ? 1 : 2));
@@ -401,6 +410,18 @@ ColumnLayout {
         }
 
         BrowserButton {
+            id: fluxFilter
+
+            objectName: "fluxFilter"
+            visible: sensorsPage.status.fluxEnabled
+            text: "f.lux"
+            checkable: true
+            checked: true
+            help: qsTr("Show or hide colour temperature and relative brightness from f.lux.")
+            onClicked: sensorsPage.applyFilters()
+        }
+
+        BrowserButton {
             id: nvidiaFilter
 
             objectName: "nvidiaFilter"
@@ -409,6 +430,17 @@ ColumnLayout {
             checkable: true
             checked: true
             help: "Show or hide NVIDIA readings. This does not enable or disable the module."
+            onClicked: sensorsPage.applyFilters()
+        }
+
+        BrowserButton {
+            id: voicemeeterFilter
+            objectName: "voicemeeterFilter"
+            visible: controller.voicemeeter.enabled === true
+            text: "Voicemeeter"
+            checkable: true
+            checked: true
+            help: "Show or hide Voicemeeter readings."
             onClicked: sensorsPage.applyFilters()
         }
 
@@ -495,16 +527,18 @@ ColumnLayout {
             BrowserButton {
                 required property int index
                 required property string modelData
+                objectName: ["shareFiltered", "unshareFiltered", "shareRecommended", "shareAll", "unshareAll"][index]
+                enabled: index >= 2 || (!filterDelay.running && !sensorsPage.listLoading)
                 text: modelData
                 help: index < 2
                     ? "Apply to every reading matching the current filters, including collapsed groups."
                     : "Apply to the full sensor catalogue."
 
                 onClicked: {
-                    if (index < 2) {
-                        sensorsPage.applyFilters();
+                    // Only the applied filter defines the result set, including collapsed groups.
+                    if (index < 2)
                         controller.selectFiltered(index === 0);
-                    } else
+                    else
                         controller.selectSensors(["recommended", "all", "none"][index - 2]);
                 }
             }
@@ -633,10 +667,12 @@ ColumnLayout {
             anchors.rightMargin: Theme.scrollGutter
             clip: true
             reuseItems: true
-            // Keep the same rows cached below an open editor. Otherwise collapse
-            // recreates the displaced rows in the middle of the animation.
+            // Synchronous display margins retain the rows displaced by an editor.
+            // Asynchronous cache requests can outlive their indices during a fold.
             property real editorSpace: 0
-            cacheBuffer: 180
+            cacheBuffer: 0
+            displayMarginBeginning: 180
+            displayMarginEnd: 180
             onEditorSpaceChanged: editorCacheUpdate.restart()
 
             Timer {
@@ -644,7 +680,7 @@ ColumnLayout {
 
                 interval: 0
                 // Delegate creation can change editorSpace during cache layout.
-                onTriggered: sensorList.cacheBuffer = 180 + Math.max(0, sensorList.editorSpace)
+                onTriggered: sensorList.displayMarginEnd = 180 + Math.max(0, sensorList.editorSpace)
             }
 
             model: sensorsPage.ready ? controller.sensorModel : null
@@ -797,8 +833,10 @@ ColumnLayout {
                 readonly property int treeLevel: Math.min(groupDepth + (modelData.header ? 0 : 1), 4)
                 readonly property int lineHeight: modelData.header ? 32 : 30
                 readonly property var liveReading: ({
+                        id: modelData.id,
                         value: readingValue,
                         available: readingAvailable,
+                        source: modelData.source,
                         kind: modelData.kind,
                         unit: modelData.unit
                     })
@@ -862,7 +900,7 @@ ColumnLayout {
 
                 TapHandler {
                     acceptedButtons: Qt.RightButton
-                    enabled: !sensorRow.modelData.header
+                    enabled: !sensorRow.modelData.header && !sensorRow.modelData.controlOnly
                     onTapped: eventPoint => {
                         sensorsPage.stopScrolling();
                         // Copy the identity before the list can recycle this row.
@@ -1089,6 +1127,7 @@ ColumnLayout {
                         Text {
                             textFormat: Text.PlainText
                             id: valueLabel
+                            objectName: "readingDisplayValue"
 
                             anchors.verticalCenter: parent.verticalCenter
                             width: Math.min(implicitWidth, Math.max(0, summary.width - (unitLabel.visible
@@ -1167,13 +1206,7 @@ ColumnLayout {
                                 if (row.header)
                                     controller.setCategoryPublishing(row.category, modelData, checked);
                                 else
-                                    controller.setSensorPublishing(row.id, modelData === 4
-                                        ? row.shareScope
-                                        : checked
-                                        ? row.shareScope | modelData
-                                        : row.shareScope & ~modelData, modelData === 4
-                                        ? checked
-                                        : row.highFrequency, row.decimals);
+                                    controller.setSensorSharing(row.id, modelData, checked);
                                 sensorsPage.stopScrolling();
                             }
                         }
@@ -1279,6 +1312,22 @@ ColumnLayout {
                             cloudAllowed: (sensorRow.modelData.shareScope & 2) !== 0
                         }
 
+                        Loader {
+                            Layout.fillWidth: true
+                            active: sensorRow.modelData.kind === "number" && !sensorRow.modelData.controlOnly
+                            visible: active
+                            sourceComponent: SensorDeliveryEditor {
+                                controller: sensorsPage.controller
+                                readingId: sensorRow.modelData.id || ""
+                                unit: sensorRow.modelData.unit || ""
+                                fast: sensorRow.modelData.highFrequency === true
+                                onOpened: {
+                                    sensorsPage.expansionScroll.targetItem = sensorRow;
+                                    sensorsPage.expansionScroll.follow();
+                                }
+                            }
+                        }
+
                         Text {
                             textFormat: Text.PlainText
                             text: {
@@ -1373,7 +1422,7 @@ ColumnLayout {
 
         Text {
             textFormat: Text.PlainText
-            text: sensorsPage.status.selected + " shared"
+            text: sensorsPage.status.selected + (sensorsPage.status.sharingLimitNotice ? " selected" : " shared")
             color: Theme.accent
             font.pixelSize: Theme.fontSmall
         }
@@ -1398,6 +1447,13 @@ ColumnLayout {
             help: "Edit or remove custom definitions, including disabled sensors."
             onClicked: sensorsPage.customLibraryRequested()
         }
+    }
+
+    Caption {
+        Layout.fillWidth: true
+        visible: !sensorsPage.browsingHomeAssistant && text.length > 0
+        text: sensorsPage.status.sharingLimitNotice || ""
+        wrapMode: Text.Wrap
     }
 
     Text {

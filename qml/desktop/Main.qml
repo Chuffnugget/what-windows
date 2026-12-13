@@ -32,7 +32,7 @@ ApplicationWindow {
     function editLayout() {
         // The initial profile resets editing when the splash finishes.
         if (introRunning) editAfterIntro = true;
-        else board.editMode = true;
+        else if (board.profileReady) board.editMode = true;
     }
     property bool introStarted: false
     property bool outroRunning: false
@@ -83,6 +83,7 @@ ApplicationWindow {
             width: 52
             z: 40
             board: root.workspaceBoard
+            onCloseDesktopRequested: root.beginGracefulQuit()
         }
         Item {
             id: canvasPane
@@ -106,7 +107,7 @@ ApplicationWindow {
                 Text {
                     font.family: Theme.fontFamily
                     width: parent.width
-                    text: qsTr("Make room for what matters")
+                    text: board.profileReady ? qsTr("Make room for what matters") : qsTr("Desktop could not load your profile")
                     color: Theme.ink
                     font.pixelSize: 24
                     font.weight: Font.DemiBold
@@ -115,17 +116,20 @@ ApplicationWindow {
                 Text {
                     font.family: Theme.fontFamily
                     width: parent.width
-                    text: qsTr("Add a widget, arrange your board, and keep configuration in the inspector.")
+                    text: board.profileReady ? qsTr("Add a widget, arrange your board, and keep configuration in the inspector.")
+                        : backendManager.configurationReadable ? qsTr("Choose another profile or repair the file and reopen Desktop.")
+                        : qsTr("Repair the global configuration and reopen Desktop to enable editing.")
                     color: Theme.muted
                     font.pixelSize: Theme.fontBody
                     wrapMode: Text.WordWrap
                     lineHeight: 1.35
                 }
                 ActionButton {
-                    text: qsTr("Add your first widget")
-                    glyph: "add"
+                    visible: backendManager.configurationReadable
+                    text: board.profileReady ? qsTr("Add your first widget") : qsTr("Choose a profile")
+                    glyph: board.profileReady ? "add" : "profiles"
                     primary: true
-                    onClicked: sidebar.showAddMenu()
+                    onClicked: board.profileReady ? sidebar.showAddMenu() : sidebar.togglePanel("profiles")
                 }
             }
         }
@@ -143,6 +147,7 @@ ApplicationWindow {
         }
         Shortcut {
             sequence: "Ctrl+Shift+A"
+            enabled: board.profileReady
             onActivated: sidebar.showAddMenu()
         }
         Shortcut {
@@ -151,6 +156,7 @@ ApplicationWindow {
         }
         Shortcut {
             sequence: "Ctrl+I"
+            enabled: board.profileReady
             onActivated: sidebar.togglePanel("widget")
         }
         Shortcut {
@@ -449,10 +455,9 @@ ApplicationWindow {
             script: {
                 introRunning = false;
 
-                root.flags = (root.flags & ~Qt.WindowStaysOnTopHint);
                 board.loadAfterSplash();
                 if (editAfterIntro) {
-                    board.editMode = true;
+                    board.editMode = board.profileReady;
                     editAfterIntro = false;
                 }
             }
@@ -488,16 +493,14 @@ ApplicationWindow {
             return;
         introStarted = true;
 
-        root.flags = (root.flags | Qt.WindowStaysOnTopHint);
-        root.raise();
-        root.requestActivate();
-
+        // WhatDesktop owns activation. Background opens use the same intro.
         introRunning = true;
         splash.reveal = 0.0;
         introAnim.restart();
     }
 
     property string saveError: backendManager.lastError
+    property bool exitBlocked: false
     Connections {
         target: backendManager
         function onPersistenceError(message) {
@@ -518,13 +521,18 @@ ApplicationWindow {
             id: errorText
             anchors.fill: parent
             anchors.margins: 12
-            text: root.saveError
+            text: root.exitBlocked
+                ? qsTr("WHAT stayed open because Desktop could not save. Fix the problem, then try quitting again.\n%1").arg(root.saveError)
+                : root.saveError
             color: Theme.error
             font.pixelSize: Theme.fontBody
             wrapMode: Text.WordWrap
         }
         TapHandler {
-            onTapped: root.saveError = ""
+            onTapped: {
+                root.saveError = ""
+                root.exitBlocked = false
+            }
         }
     }
     onVisibleChanged: if (visible) Qt.callLater(startIntroOnce)

@@ -147,10 +147,26 @@ QJsonObject WindowsCommands::powerState() {
     return {{"plans", plans}, {"active", current}, {"modes", modes}, {"mode_keys", modeKeys}};
 }
 
-QString WindowsCommands::execute(const QString &action, const QJsonObject &args) {
+QString WindowsCommands::authorizeMediaCommand(QProcess &helper, const std::function<bool()> &cancelled) {
+    // The helper must acquire the current media session before we approve it.
+    // No approval byte means no side effect, including when the parent exits.
+    if ((!helper.bytesAvailable() && !helper.waitForReadyRead(6000)) || helper.read(1) != "R")
+        return "The current media app did not provide a session";
+    if (cancelled())
+        return "Media command cancelled before dispatch";
+    if (helper.write("Y", 1) != 1)
+        return "Could not send media command approval";
+    helper.closeWriteChannel();
+    return {};
+}
+
+QString WindowsCommands::execute(const QString &action, const QJsonObject &args,
+                                 const std::function<bool()> &cancelled) {
     const auto invalid = validate(action, args);
     if (!invalid.isEmpty())
         return invalid;
+    if (cancelled())
+        return "Command cancelled before dispatch";
     if (action == "keyboard" || action == "mouse")
         return WindowsInput::execute(action, args);
     if (action.startsWith("power_mode_")) {
@@ -162,6 +178,8 @@ QString WindowsCommands::execute(const QString &action, const QJsonObject &args)
         const auto text = modeGuid(args["value"].toString());
         GUID value;
         CLSIDFromString(reinterpret_cast<LPCOLESTR>(text.utf16()), &value);
+        if (cancelled())
+            return "Command cancelled before changing power mode";
         const DWORD result = set(&value);
         return result == ERROR_SUCCESS ? QString() : failure("Power mode", result);
     }
@@ -177,10 +195,14 @@ QString WindowsCommands::execute(const QString &action, const QJsonObject &args)
         if (SUCCEEDED(result))
             result = device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
                                       reinterpret_cast<void **>(&volume));
+        if (SUCCEEDED(result) && cancelled())
+            result = E_ABORT;
         if (SUCCEEDED(result)) {
             if (action == "volume_up" || action == "volume_down") {
                 float current;
                 result = volume->GetMasterVolumeLevelScalar(&current);
+                if (SUCCEEDED(result) && cancelled())
+                    result = E_ABORT;
                 if (SUCCEEDED(result))
                     result = volume->SetMasterVolumeLevelScalar(
                         qBound(0.0f, current + (action == "volume_up" ? .05f : -.05f), 1.0f), nullptr);
@@ -209,6 +231,8 @@ QString WindowsCommands::execute(const QString &action, const QJsonObject &args)
             return "Power plan is no longer installed";
         GUID id;
         CLSIDFromString(reinterpret_cast<LPCOLESTR>(value.utf16()), &id);
+        if (cancelled())
+            return "Command cancelled before changing power plan";
         const auto result = PowerSetActiveScheme(nullptr, &id);
         return result == ERROR_SUCCESS ? QString() : failure("Power plan", result);
     }
@@ -247,16 +271,21 @@ QString WindowsCommands::execute(const QString &action, const QJsonObject &args)
             CloseHandle(token);
             return failure("Enable suspend privilege", error);
         }
-        const bool ok = SetSuspendState(action == "hibernate", FALSE, FALSE);
+        const bool expired = cancelled();
+        const bool ok = !expired && SetSuspendState(action == "hibernate", FALSE, FALSE);
         const DWORD result = GetLastError();
         AdjustTokenPrivileges(token, FALSE, &previous, 0, nullptr, nullptr);
         CloseHandle(token);
+        if (expired)
+            return "Command cancelled before suspend";
         return ok ? QString() : failure("Suspend", result);
     }
     if (action == "reboot" || action == "shutdown") {
         QProcess process;
         process.setCreateProcessArgumentsModifier(
             [](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
+        if (cancelled())
+            return "Command cancelled before shutdown";
         process.start(qEnvironmentVariable("SystemRoot", "C:/Windows") + "/System32/shutdown.exe",
                       {action == "reboot" ? "/r" : "/s", "/t", "0"});
         if (!process.waitForStarted(2000))
@@ -273,7 +302,7 @@ QString WindowsCommands::execute(const QString &action, const QJsonObject &args)
     QProcess process;
     process.setCreateProcessArgumentsModifier(
         [](QProcess::CreateProcessArguments *a) { a->flags |= CREATE_NO_WINDOW; });
-    QStringList arguments{"--media-command", action};
+    QStringList arguments{"--guarded-media-command", action};
     if (args.contains("value"))
         arguments << (args["value"].isBool()     ? (args["value"].toBool() ? "true" : "false")
                       : args["value"].isString() ? args["value"].toString()
@@ -281,6 +310,15 @@ QString WindowsCommands::execute(const QString &action, const QJsonObject &args)
     process.start(QCoreApplication::applicationDirPath() + "/helpers/WHAT.WindowsHelper.exe", arguments);
     if (!process.waitForStarted(1500))
         return "Media helper is missing or could not start";
+    const auto error = authorizeMediaCommand(process, cancelled);
+    if (!error.isEmpty()) {
+        process.closeWriteChannel();
+        if (process.state() != QProcess::NotRunning) {
+            process.kill();
+            process.waitForFinished(1000);
+        }
+        return error;
+    }
     if (!process.waitForFinished(6000)) {
         process.kill();
         process.waitForFinished(1000);

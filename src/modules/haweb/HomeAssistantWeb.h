@@ -117,6 +117,23 @@ signals:
     void diagnostic(QString message);
 
 private:
+    friend class ControllerTests;
+    struct Suspension {
+        bool pending = false, suspended = false;
+        int retryMs = 0;
+
+        void resume() {
+            suspended = false;
+            retryMs = 0;
+            // A pending callback can still report a successful suspension.
+        }
+
+        void complete(bool success, bool shouldSuspend) {
+            pending = false;
+            suspended = success && shouldSuspend;
+            retryMs = !success && shouldSuspend ? qBound(1000, retryMs * 2, 30000) : 0;
+        }
+    };
     struct State;
     std::unique_ptr<State> d;
     void registerHotkey();
@@ -130,6 +147,7 @@ private:
     void stopBrowser();
     void attachBrowser();
     void syncBrowser();
+    void finishSuspension(bool success);
     void syncSidebar();
     void clearBrowsingData();
     void fail(const QString &message);

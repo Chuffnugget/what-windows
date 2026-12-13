@@ -15,6 +15,11 @@ namespace {
 const QByteArray appHash("fc95adc04b0f443bd70d067a18e720f79dff8b15b579c294257f1a3dfd43d400");
 const QByteArray driverHash("8ec66d7b14e50822638971672675c7e754f32bd9ee5445553df64ff69307b98f");
 
+QString compatibleStatus(bool verified) {
+    return verified ? "BEACN application and driver verified."
+                    : "Unrecognised BEACN build. Native compatibility checks passed; checking the live mixer.";
+}
+
 bool compatibleAppLayout(const QString &path, QString *reason) {
     const auto fail = [reason](const QString &message) {
         if (reason)
@@ -103,10 +108,25 @@ bool verifiedDriverFile(const QString &path) {
     return digest(path) == driverHash;
 }
 
-bool compatibleBeacnAppFile(const QString &path, QString *reason) {
+bool compatibleBeacnAppFile(const QString &path, QString *reason, QByteArray *sha256) {
     if (reason)
         reason->clear();
-    return digest(path) == appHash || compatibleAppLayout(path, reason);
+    const auto hash = digest(path);
+    if (sha256)
+        *sha256 = hash;
+    return hash == appHash || compatibleAppLayout(path, reason);
+}
+
+void recordCompatibleBeacnApp(QVariantMap &files, const QByteArray &sha256, const QString &version) {
+    if (!files.value("driverValid").toBool())
+        return;
+    const bool verified = sha256 == appHash;
+    files["appValid"] = true;
+    files["appVerified"] = verified;
+    files["appSha256"] = QString::fromLatin1(sha256);
+    files["appVersion"] = version;
+    files["errors"] = QStringList{};
+    files["status"] = compatibleStatus(verified);
 }
 
 QString beacnFileVersion(const QString &path) {
@@ -265,11 +285,7 @@ QVariantMap discoverInstalledFiles(QString appPath, QString driverPath, bool sea
             {"errors", problems},
             {"appCandidates", apps},
             {"driverCandidates", drivers},
-            {"status",
-             !problems.isEmpty() ? problems.join('\n')
-             : appVerified
-                 ? "BEACN application and driver verified."
-                 : "Unrecognised BEACN build. Native compatibility checks passed; checking the live mixer."}};
+            {"status", !problems.isEmpty() ? problems.join('\n') : compatibleStatus(appVerified)}};
 }
 
 QString prepareBeacnHook(const QString &source, const QString &directory, QString *error) {

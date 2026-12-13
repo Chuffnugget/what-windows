@@ -7,6 +7,10 @@ bool reportedInUse(quint64 start, quint64 stop) {
     return start != 0 && (stop == 0 || start > stop);
 }
 
+bool activityKnown(bool observedActive, bool complete, int count, int limit) {
+    return observedActive || (complete && count >= 0 && count <= limit);
+}
+
 QStringList keys() {
     return {"audio_activity",  "audio_levels", "camera_usage", "printers", "windows_updates",
             "virtual_desktop", "location",     "bluetooth_le", "bluetooth"};
@@ -38,6 +42,7 @@ struct OptionalWindowsSources::Job {
     std::shared_ptr<OptionalWindows::Backend *> backend =
         std::make_shared<OptionalWindows::Backend *>(nullptr);
     qint64 due = 0, started = 0;
+    quint64 generation = 0;
     bool timedOut = false;
 
     ~Job() {
@@ -51,7 +56,12 @@ struct OptionalWindowsSources::Job {
 
 OptionalWindowsSources::OptionalWindowsSources(QObject *parent) : QObject(parent) {
     clock.start();
+    timer.setSingleShot(true);
+    timer.setTimerType(Qt::PreciseTimer);
+    previewTimer.setTimerType(Qt::PreciseTimer);
+    previewTimer.setInterval(33);
     connect(&timer, &QTimer::timeout, this, &OptionalWindowsSources::tick);
+    connect(&previewTimer, &QTimer::timeout, this, &OptionalWindowsSources::readPreview);
 }
 
 OptionalWindowsSources::~OptionalWindowsSources() = default;
@@ -73,31 +83,42 @@ void OptionalWindowsSources::configure(const QJsonObject &input, bool enabled, b
     const int bounded = std::clamp(interval, 200, 2000);
     if (options == next && testMode == testing && publishMs == bounded)
         return;
+    const auto previous = options;
+    const bool modeChanged = testMode != testing;
+    const bool audioChanged = modeChanged || publishMs != bounded ||
+                              previous.value("audio_levels") != next.value("audio_levels");
     options = next;
     testMode = testing;
     publishMs = bounded;
-    ++generation; // A disabled source must never accept a result already in flight.
-    lastAudioPublish = -1;
-    meterValues.clear();
-    emit metersChanged();
-    const auto wanted = [&](const QString &key) {
-        return key == "audio" ? options["audio_activity"].toBool() || options["audio_levels"].toBool()
-                              : options[key].toBool();
-    };
+    if (audioChanged && !meterValues.isEmpty()) {
+        meterValues.clear();
+        emit metersChanged();
+    }
     for (auto it = jobs.begin(); it != jobs.end();) {
-        if (!wanted(it->first) || (testMode && !testCollector))
+        const auto feature = it->first;
+        if (!options[feature].toBool() || modeChanged || (testMode && !testCollector)) {
+            // Revocation drops pending delivery immediately. Hold this feature's
+            // slot until its old native call and owner-thread cleanup really exit.
+            draining.insert(feature);
+            it->second->worker.notifyWhenStopped(this, [this, feature] {
+                draining.remove(feature);
+                tick();
+            });
             it = jobs.erase(it);
-        else {
-            it->second->due = 0;
+        } else {
+            if (feature == "audio_levels" && audioChanged) {
+                ++it->second->generation;
+                it->second->due = 0;
+            }
             ++it;
         }
     }
     for (const auto &key : OptionalWindows::keys())
-        if (!options[key].toBool()) {
+        if (!options[key].toBool() && previous.value(key) != options.value(key)) {
             setIssue(key, {});
             emit readingsReady(key, {});
         }
-    updateTimer();
+    updatePreviewTimer();
     tick();
 }
 
@@ -108,22 +129,59 @@ void OptionalWindowsSources::watchMeter(const QString &id, bool visible) {
         watched.insert(id);
     else
         watched.remove(id);
-    updateTimer();
+    updatePreviewTimer();
 }
 
-void OptionalWindowsSources::updateTimer() {
-    bool any = false;
-    for (const auto &value : options)
-        any |= value.toBool();
-    if (!any || (testMode && !testCollector)) {
-        timer.stop();
-        return;
+void OptionalWindowsSources::updatePreviewTimer() {
+    if (options["audio_levels"].toBool() && !watched.isEmpty() && (!testMode || testCollector)) {
+        if (!previewTimer.isActive())
+            previewTimer.start();
+    } else {
+        previewTimer.stop();
     }
-    const int interval = options["audio_levels"].toBool() && !watched.isEmpty() ? 33
-                         : options["audio_levels"].toBool()                     ? publishMs
-                                                                                : 1000;
-    if (!timer.isActive() || timer.interval() != interval)
-        timer.start(interval);
+}
+
+void OptionalWindowsSources::readPreview() {
+    auto it = jobs.find("audio_levels");
+    if (it == jobs.end() || watched.isEmpty())
+        return;
+    auto &job = *it->second;
+    if (job.worker.isRunning() || clock.elapsed() >= job.due)
+        return;
+    const auto epoch = job.generation;
+    const auto ids = watched;
+    job.started = clock.elapsed();
+    job.timedOut = false;
+    job.worker.submit(
+        [slot = job.backend, ids, fake = testMeterCollector] {
+            if (fake)
+                return fake(ids);
+            return *slot ? (*slot)->collectMeters(ids) : OptionalWindows::Result{};
+        },
+        [this, epoch, ids](OptionalWindows::Result result) {
+            auto &job = *jobs.at("audio_levels");
+            if (epoch != job.generation)
+                return;
+            if (job.timedOut || clock.elapsed() - job.started >= requestTimeoutMs) {
+                expire("audio_levels", job);
+                timer.start(0);
+                return;
+            }
+            bool changed = false;
+            for (const auto &id : ids) {
+                if (!watched.contains(id))
+                    continue;
+                const auto it = result.meters.constFind(id);
+                if (it == result.meters.cend()) {
+                    changed |= meterValues.remove(id) > 0;
+                } else if (!meterValues.contains(id) || meterValues.value(id) != it.value()) {
+                    meterValues[id] = it.value();
+                    changed = true;
+                }
+            }
+            if (changed)
+                emit metersChanged();
+        });
 }
 
 void OptionalWindowsSources::refreshLocation() {
@@ -132,56 +190,76 @@ void OptionalWindowsSources::refreshLocation() {
     tick();
 }
 
+void OptionalWindowsSources::expire(const QString &feature, Job &job) {
+    if (job.timedOut)
+        return;
+    job.timedOut = true;
+    // The old call still owns its slot. As soon as it returns, collect once
+    // instead of waiting out the normal period (15 minutes for Windows Update).
+    job.due = 0;
+    setIssue(feature, "Windows has not replied for 30 seconds. Waiting for the current request.");
+    emit readingsReady(feature, {});
+    if (feature == "audio_levels") {
+        meterValues.clear();
+        emit metersChanged();
+    }
+}
+
 void OptionalWindowsSources::tick() {
+    timer.stop();
     if (testMode && !testCollector)
         return;
     const qint64 now = clock.elapsed();
-    QStringList enabled;
-    for (const auto &key : OptionalWindows::keys())
-        if (options[key].toBool() && !key.startsWith("audio_"))
-            enabled.append(key);
-    if (options["audio_levels"].toBool() || options["audio_activity"].toBool())
-        enabled.append("audio");
-    for (const auto &feature : enabled) {
+    qint64 next = -1;
+    const auto wakeAt = [&next](qint64 when) {
+        if (next < 0 || when < next)
+            next = when;
+    };
+    for (const auto &feature : OptionalWindows::keys()) {
+        if (!options[feature].toBool() || draining.contains(feature))
+            continue;
         auto &job = jobs[feature];
-        if (!job)
+        if (!job) {
             job = std::make_unique<Job>();
+            job->worker.onStatus = [this, entry = job.get()](const QString &) {
+                // A preview or slow native call may have occupied the deadline.
+                if (entry->due <= clock.elapsed())
+                    timer.start(0);
+            };
+        }
         if (job->worker.isRunning()) {
-            // Some spooler/driver calls cannot be cancelled. Withhold stale values
-            // while the bounded queue waits; do not launch replacement threads.
-            if (!job->timedOut && now - job->started > 30000) {
-                job->timedOut = true;
-                const QStringList affected =
-                    feature == "audio" ? QStringList{"audio_activity", "audio_levels"} : QStringList{feature};
-                for (const auto &key : affected)
-                    if (options[key].toBool()) {
-                        setIssue(
-                            key,
-                            "Windows has not replied for 30 seconds. Waiting for the current request; other sources continue.");
-                        emit readingsReady(key, {});
-                    }
-                if (feature == "audio") {
-                    meterValues.clear();
-                    emit metersChanged();
-                }
+            // Never queue a second native call behind an unresponsive driver.
+            if (!job->timedOut && now - job->started >= requestTimeoutMs) {
+                expire(feature, *job);
+            } else if (!job->timedOut) {
+                wakeAt(job->started + requestTimeoutMs);
             }
+            if (job->due > now)
+                wakeAt(job->due);
             continue;
         }
-        if (now < job->due)
+        if (now < job->due) {
+            wakeAt(job->due);
             continue;
+        }
         const int period = feature == "windows_updates" ? 900000
                            : feature == "printers"      ? 30000
                            : feature == "location"      ? 60000
                            : feature == "bluetooth"     ? 10000
-                           : feature == "audio" && options["audio_levels"].toBool()
-                               ? (watched.isEmpty() ? publishMs : 33)
-                               : 1000;
+                           : feature == "audio_levels"  ? publishMs
+                                                        : 1000;
         job->due = now + period;
+        wakeAt(qMin(job->due, now + requestTimeoutMs));
         job->started = now;
         job->timedOut = false;
-        const auto epoch = generation;
+        const auto epoch = job->generation;
+        auto opts = options;
+        if (feature == "audio_activity" || feature == "audio_levels") {
+            opts["audio_activity"] = feature == "audio_activity";
+            opts["audio_levels"] = feature == "audio_levels";
+        }
         job->worker.submit(
-            [slot = job->backend, feature, opts = options, fake = testCollector] {
+            [slot = job->backend, feature, opts, fake = testCollector] {
                 if (fake)
                     return fake(feature, opts);
                 try {
@@ -195,30 +273,22 @@ void OptionalWindowsSources::tick() {
                 }
             },
             [this, epoch, feature](OptionalWindows::Result result) {
-                if (epoch != generation)
+                auto &job = *jobs.at(feature);
+                if (epoch != job.generation)
                     return;
-                if (feature == "audio") {
-                    if (meterValues != result.meters) {
-                        meterValues = result.meters;
-                        emit metersChanged();
-                    }
-                    if (lastAudioPublish >= 0 && clock.elapsed() - lastAudioPublish < publishMs)
-                        return;
-                    lastAudioPublish = clock.elapsed();
-                    for (const auto &key : {QString("audio_activity"), QString("audio_levels")}) {
-                        if (!options[key].toBool())
-                            continue;
-                        QJsonArray rows;
-                        for (const auto &value : result.rows)
-                            if (OptionalWindows::featureForId(value.toObject()["id"].toString()) == key)
-                                rows.append(value);
-                        setIssue(key, result.error);
-                        emit readingsReady(key, rows);
-                    }
-                } else {
-                    setIssue(feature, result.error);
-                    emit readingsReady(feature, result.rows);
+                if (job.timedOut || clock.elapsed() - job.started >= requestTimeoutMs) {
+                    expire(feature, job);
+                    timer.start(0);
+                    return;
                 }
+                if (feature == "audio_levels" && meterValues != result.meters) {
+                    meterValues = result.meters;
+                    emit metersChanged();
+                }
+                setIssue(feature, result.error);
+                emit readingsReady(feature, result.rows);
             });
     }
+    if (next >= 0)
+        timer.start(int(qMax<qint64>(1, next - clock.elapsed())));
 }

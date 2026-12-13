@@ -2,6 +2,7 @@ param([string]$OutputDirectory = (Join-Path $env:TEMP ('what-release-tests-'+[gu
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
 & "$PSScriptRoot/desktop-icons-tests.ps1"
+& "$PSScriptRoot/private-desktop-tests.ps1"
 & "$PSScriptRoot/build-all-tests.ps1" -OutputDirectory (Join-Path $OutputDirectory 'build-all')
 & "$PSScriptRoot/build-progress-tests.ps1" -OutputDirectory (Join-Path $OutputDirectory 'build-progress')
 & "$PSScriptRoot/release-pipeline-tests.ps1" -OutputDirectory (Join-Path $OutputDirectory 'pipeline')
@@ -213,15 +214,22 @@ $global:whatAuditFixtureCertificate=$request.CreateSelfSigned([DateTimeOffset]::
 [IO.File]::WriteAllBytes("$OutputDirectory/WHAT.cer",$global:whatAuditFixtureCertificate.Export([Security.Cryptography.X509Certificates.X509ContentType]::Cert))
 Copy-Item -LiteralPath "$root/packaging/Install-Notifications.ps1" -Destination $OutputDirectory
 Add-Type -AssemblyName System.IO.Compression,System.IO.Compression.FileSystem
-$zip=[IO.Compression.ZipFile]::Open("$OutputDirectory/WHAT-Notifications.msix",[IO.Compression.ZipArchiveMode]::Create)
-try {
-    $writer=[IO.StreamWriter]::new($zip.CreateEntry('AppxManifest.xml').Open())
-    try {$writer.Write('<Package><Identity Name="WHAT.Desktop" Publisher="CN=WHAT" Version="1.2.3.0" ProcessorArchitecture="x64" /></Package>')}finally{$writer.Dispose()}
-} finally {$zip.Dispose()}
+function Set-FixturePackageVersion([string]$Version) {
+    $global:whatAuditPayloadVersion = [version]$Version
+    $zip=[IO.Compression.ZipFile]::Open("$OutputDirectory/WHAT-Notifications.msix",[IO.Compression.ZipArchiveMode]::Update)
+    try {
+        $oldManifest = $zip.GetEntry('AppxManifest.xml')
+        if ($oldManifest) { $oldManifest.Delete() }
+        $writer=[IO.StreamWriter]::new($zip.CreateEntry('AppxManifest.xml').Open())
+        try { $writer.Write(('<Package><Identity Name="WHAT.Desktop" Publisher="CN=WHAT" Version="{0}" ProcessorArchitecture="x64" /></Package>' -f $Version)) }
+        finally { $writer.Dispose() }
+    } finally { $zip.Dispose() }
+}
+Set-FixturePackageVersion '1.2.3.0'
 function Get-AuthenticodeSignature { [pscustomobject]@{SignerCertificate=$global:whatAuditFixtureCertificate;Status=$global:whatAuditSignatureStatus} }
 $global:whatAuditSignatureStatus='Valid'
 function Test-Path { param([string]$LiteralPath); if($LiteralPath -like 'Cert:*'){return $true};Microsoft.PowerShell.Management\Test-Path -LiteralPath $LiteralPath }
-function Add-AppxPackage { param($Path,$ErrorAction,[switch]$ForceUpdateFromAnyVersion);$global:whatAuditDowngrade=[bool]$ForceUpdateFromAnyVersion;$global:whatAuditInstallationCount++;$global:whatAuditPackages[0].Version=[version]'1.2.3.0' }
+function Add-AppxPackage { param($Path,$ErrorAction,[switch]$ForceUpdateFromAnyVersion);$global:whatAuditDowngrade=[bool]$ForceUpdateFromAnyVersion;$global:whatAuditInstallationCount++;$global:whatAuditPackages[0].Version=$global:whatAuditPayloadVersion }
 $global:whatAuditInstallationCount=0
 $global:whatAuditPackages=@(
     [pscustomobject]@{Publisher='CN=WHAT';Version=[version]'1.2.3.0';Architecture='X64';PackageFamilyName='WHAT.Desktop_expected';InstallLocation='C:\Program Files\WindowsApps\WHAT.Desktop_fixture'}
@@ -236,7 +244,7 @@ try { & "$OutputDirectory/Install-Notifications.ps1" -FromSetup -ExpectedInstall
 if(!$rejected){throw 'An unrelated publisher was accepted.'}
 $global:whatAuditPackages=@([pscustomobject]@{Publisher='CN=WHAT';Version=[version]'1.2.3.0';Architecture='X64';PackageFamilyName='WHAT.Desktop_expected';InstallLocation='C:\Program Files\WindowsApps\WHAT.Desktop_fixture'})
 # Inspect installed versions without invoking trust or installation.
-foreach ($case in @(@{Version='1.2.2.0';Mode='update'},@{Version='1.2.3.0';Mode='reinstall'},@{Version='1.2.4.0';Mode='downgrade'})) {
+foreach ($case in @(@{Version='1.2.2.0';Mode='update'},@{Version='1.2.3.7';Mode='update'},@{Version='1.2.3.0';Mode='reinstall'},@{Version='1.2.4.0';Mode='downgrade'})) {
     $global:whatAuditPackages[0].Version=[version]$case.Version
     $before=$global:whatAuditInstallationCount
     & "$OutputDirectory/Install-Notifications.ps1" -InspectOnly -InspectionOutputPath "$OutputDirectory/inspection.txt"
@@ -254,6 +262,19 @@ if (!$global:whatAuditDowngrade -or $global:whatAuditInstallationCount -ne $befo
 # Supplying consent for an ordinary reinstall must not force a downgrade.
 & "$OutputDirectory/Install-Notifications.ps1" -FromSetup -ExpectedInstalledVersion '1.2.3.0' -AllowDowngrade
 if ($global:whatAuditDowngrade) { throw 'Downgrade flag used for a reinstall.' }
+$global:whatAuditPackages[0].Version=[version]'1.2.3.7'
+& "$OutputDirectory/Install-Notifications.ps1" -FromSetup -ExpectedInstalledVersion '1.2.3.7'
+if (!$global:whatAuditDowngrade) { throw 'Beta to stable requires the lower MSIX package version flag.' }
+Set-FixturePackageVersion '1.2.3.7'
+$before=$global:whatAuditInstallationCount
+$rejected=$false
+try { & "$OutputDirectory/Install-Notifications.ps1" -FromSetup -ExpectedInstalledVersion '1.2.3.0' }
+catch { if ($_.Exception.Message -notmatch 'explicit confirmation') { throw }; $rejected=$true }
+if (!$rejected -or $global:whatAuditInstallationCount -ne $before) { throw 'Stable to beta requires downgrade consent.' }
+& "$OutputDirectory/Install-Notifications.ps1" -FromSetup -ExpectedInstalledVersion '1.2.3.0' -AllowDowngrade
+if ($global:whatAuditDowngrade) { throw 'Stable to beta increases the MSIX package version.' }
+Set-FixturePackageVersion '1.2.3.0'
+$global:whatAuditPackages[0].Version=[version]'1.2.3.0'
 Write-Host 'PASS: downgrade confirmation and conditional Windows downgrade flag.'
 $global:whatAuditPackages[0].Version=[version]'1.2.3.0'
 $rejected=$false

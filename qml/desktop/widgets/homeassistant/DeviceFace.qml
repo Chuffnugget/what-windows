@@ -16,11 +16,26 @@ RowLayout {
     readonly property bool available: !!tile?.hasReading
     readonly property string reported: tile?.sourceBinding?.attribute ? tile.valueText : Presentation.stateLabel(row, tile?.valueText || "")
     readonly property bool thermostat: ["climate", "water_heater"].includes(domain)
+    readonly property double timerFinish: domain === "timer" && state === "active" && attrs.finishes_at
+        ? Date.parse(attrs.finishes_at) : NaN
+    property double now: Date.now()
+    Timer {
+        interval: 1000
+        repeat: true
+        triggeredOnStart: true
+        running: face.visible && !!face.tile?.activeOnBoard && Number.isFinite(face.timerFinish) && face.now < face.timerFinish
+        onTriggered: face.now = Date.now()
+    }
     readonly property string headline: {
         if (!available) return "";
         if (thermostat && Presentation.validNumber(attrs.current_temperature))
             return Presentation.displayNumber(row, "temperature", attrs.current_temperature);
         if (domain === "media_player" && attrs.media_title && !["idle","off","standby"].includes(state)) return attrs.media_title;
+        if (Number.isFinite(timerFinish)) {
+            const seconds = Math.max(0, Math.ceil((timerFinish - now) / 1000));
+            return Math.floor(seconds / 3600) + ":" + String(Math.floor(seconds / 60) % 60).padStart(2, "0")
+                + ":" + String(seconds % 60).padStart(2, "0");
+        }
         if (domain === "timer" && attrs.remaining && ["active","paused"].includes(state)) return attrs.remaining;
         if (showDeviceLevel && domain === "fan" && state !== "off" && Presentation.validNumber(attrs.percentage)) return qsTr("%1%").arg(attrs.percentage);
         if (showDeviceLevel && domain === "cover" && Presentation.validNumber(attrs.current_position)) return qsTr("%1% open").arg(attrs.current_position);

@@ -16,7 +16,7 @@ GlassDialog {
     function openForInstallation(installation) {
         allInstallations = false;
         installationId = installation.id;
-        installationName = installation.name;
+        installationName = installation.displayName || installation.name;
         open();
     }
 

@@ -84,6 +84,7 @@ public:
     }
 
     void setExePath(const QString &path);
+    void configureInstalledFiles(QVariantMap files);
     Q_INVOKABLE void scanInstalledFiles(bool search = true);
     Q_INVOKABLE void selectInstalledFile(const QUrl &url, bool executable);
 
@@ -281,6 +282,7 @@ public:
     void setWritesArmed(bool armed);
 
     Q_INVOKABLE bool connectDriver();
+    void retryAfterDeviceChange();
     Q_INVOKABLE void disconnectDriver();
     Q_INVOKABLE bool refreshDeviceInfo();
     Q_INVOKABLE bool refreshMatrix();
@@ -326,10 +328,48 @@ signals:
 
 private:
     friend class ControllerTests;
+    // Keep verification and readback addresses within one backend lifetime.
+    // Reconnect must start with no cached result, even on the same thread.
+    struct NativeCache {
+        quint32 pid = 0;
+        quint64 birth = 0;
+        quintptr base = 0;
+        QString path, error;
+        bool verified = false;
+        qint64 retryAt = 0;
+        QVector<quintptr> faders, mixers, profiles, assignments, osds, settings;
+
+        bool beginCheck(quint32 processId, quint64 created, const QString &selected, qint64 now) {
+            if (pid == processId && birth == created && path == selected && (verified || now < retryAt))
+                return false;
+            *this = {};
+            pid = processId;
+            birth = created;
+            path = selected;
+            retryAt = now + 10000;
+            return true;
+        }
+    } m_nativeCache;
     static bool validateNativeFader(void *process, quintptr base, quintptr object,
                                     const QByteArray &name, bool linked, float &current);
     // Addresses come from the current validated readback, not a fresh heap walk per edit.
     bool m_nativeScanPending = false;
+    struct NativeScanSchedule {
+        qint64 next = 0;
+        int delay = 5000;
+        bool due(bool complete, qint64 now) {
+            if (complete) {
+                next = 0;
+                delay = 5000;
+                return false;
+            }
+            return now >= next;
+        }
+        void completed(qint64 now) {
+            next = now + delay;
+            delay = qMin(300000, 2 * delay);
+        }
+    } m_scanSchedule;
     std::shared_ptr<std::atomic_bool> m_nativeScanStop = std::make_shared<std::atomic_bool>(false);
     QVector<quintptr> m_nativeFaders;
     quintptr m_nativeBase = 0;
@@ -389,6 +429,9 @@ private:
     };
 
     bool loadApi();
+    bool tryConnectDriver();
+    void scheduleDriverRetry();
+    void refreshSampleRate();
     void unloadApi();
     bool openDevice();
     void closeDevice();
@@ -440,6 +483,9 @@ private:
     bool m_discoveryBusy = false, m_reconnectPending = false;
     quint64 m_installationGeneration = 0, m_connectionGeneration = 0;
     QTimer *m_reconnectTimer = nullptr;
+    int m_retryDelay = 3000;
+    bool m_retrying = false;
+    QString m_lastRetryStatus;
     QString m_apiVersion = QStringLiteral("-");
     QString m_mixerVersion = QStringLiteral("-");
     std::uint32_t m_mixerMajor = 0;

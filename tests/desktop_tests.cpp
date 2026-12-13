@@ -13,7 +13,9 @@
 #include <QQmlProperty>
 #include <QQuickItem>
 #include <QQuickWindow>
+#include <QRegularExpression>
 #include <QSettings>
+#include <QSemaphore>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QtTest>
@@ -66,13 +68,17 @@ struct Scene {
             for (const auto &message : messages) warnings.append(message.toString());
         });
         engine.rootContext()->setContextProperty("backendManager", &backend);
+        window.resize(1280, 800);
+        window.contentItem()->setSize(window.size());
+        auto properties = initial;
+        if (file == "WidgetBoard.qml")
+            properties.insert("parent", QVariant::fromValue(window.contentItem()));
         QQmlComponent component(&engine, QUrl(QStringLiteral(WHAT_DESKTOP_QML_URL "") + file));
-        object.reset(component.createWithInitialProperties(initial));
+        object.reset(component.createWithInitialProperties(properties));
         errors = component.errorString();
         if (object && file == "WidgetBoard.qml") object->setProperty("editMode", true);
         if (object && file == "WidgetCard.qml") object->setProperty("editable", true);
         if (auto *item = qobject_cast<QQuickItem *>(object.get())) {
-            window.resize(1280, 800);
             item->setParentItem(window.contentItem());
             window.show();
         }
@@ -105,6 +111,36 @@ private slots:
         font.setPixelSize(13);
         QApplication::setFont(font);
 #endif
+    }
+
+    void deleteOnlyTheConfirmedSelectedProfile() {
+        QTemporaryDir dir;
+        DesktopBackend backend(nullptr, dir.path());
+        QVERIFY(backend.saveProfile("Studio", profile("Studio")));
+        QVERIFY(backend.saveProfile("Gaming", profile("Gaming")));
+        Scene scene(backend, "widgets/ProfilesWidget.qml");
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        auto *name = scene.object->findChild<QObject *>("desktopProfileName");
+        auto *remove = scene.object->findChild<QObject *>("desktopDeleteProfile");
+        auto *confirmation = scene.object->findChild<QObject *>("desktopProfileDeleteConfirmation");
+        QVERIFY(name && remove && confirmation);
+        scene.object->setProperty("selectedProfile", "Studio");
+        name->setProperty("text", "Gaming");
+        QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
+        QTRY_VERIFY(confirmation->property("opened").toBool());
+        QCOMPARE(confirmation->property("profileName").toString(), QString("Studio"));
+        QVERIFY(backend.listProfiles().contains("Studio"));
+        auto *cancel = visualChild(scene.window.contentItem(), "desktopCancelProfileDelete");
+        QVERIFY(cancel && QMetaObject::invokeMethod(cancel, "clicked"));
+        QTRY_VERIFY(!confirmation->property("visible").toBool());
+        QVERIFY(backend.listProfiles().contains("Studio"));
+        QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
+        QTRY_VERIFY(confirmation->property("opened").toBool());
+        auto *confirm = visualChild(scene.window.contentItem(), "desktopConfirmProfileDelete");
+        QVERIFY(confirm && QMetaObject::invokeMethod(confirm, "clicked"));
+        QVERIFY(!backend.listProfiles().contains("Studio"));
+        QVERIFY(backend.listProfiles().contains("Gaming"));
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
     }
 
     void profileEditorKeepsSelectionWhileNamingCopy() {
@@ -151,6 +187,96 @@ private slots:
         QVERIFY(!backend.saveProfile("Capacity", document));
         QVERIFY(backend.lastError().contains(QString::number(backend.maximumWidgets())));
         QCOMPARE(backend.loadProfile("Capacity").value("widgets").toList().size(), backend.maximumWidgets());
+    }
+
+    void largeProfileBackupAndPortableRedaction() {
+        QTemporaryDir dir, restored;
+        DesktopBackend backend(nullptr, dir.path());
+        QVariantMap data;
+        for (int i = 0; i < 16; ++i)
+            data.insert(QString("field_%1").arg(i), QString(1000, 'a'));
+        const QVariantMap action{{"installationId", "first"}, {"installationName", "Home"},
+                                 {"entityId", "script.example"}, {"registryId", "reg1"},
+                                 {"service", "script.example"}, {"data", data}};
+        auto layout = profile("Large");
+        QVariantList widgets;
+        for (int i = 0; i < 270; ++i)
+            widgets.append(QVariantMap{{"idKey", QString("w%1").arg(i)}, {"kind", "HaButton"},
+                                       {"title", "Button"}, {"posX", i * 320}, {"posY", 120},
+                                       {"w", 320}, {"h", 120}, {"settings", QVariantMap{{"action", action}}}});
+        layout["widgets"] = widgets;
+        QVERIFY(QJsonDocument::fromVariant(layout).toJson(QJsonDocument::Compact).size() > 4 * 1024 * 1024);
+        QVERIFY(backend.saveProfile("Large", layout));
+        QString error;
+        const auto local = DesktopArchive::captureProfile(dir.path(), "Large", error);
+        QVERIFY2(!local.isEmpty(), qPrintable(error));
+        const auto binding = [](const QJsonObject &p) {
+            return p["widgets"].toArray().first().toObject()["settings"].toObject()["action"].toObject();
+        };
+        QCOMPARE(binding(local)["data"].toObject(), QJsonObject::fromVariantMap(data));
+        const auto path = restored.filePath("shared.whatdesktop");
+        QCOMPARE(DesktopArchive::writeProfile(path, local), QString());
+        const auto shared = DesktopArchive::readProfile(path, error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(shared["widgets"].toArray().size(), 270);
+        QVERIFY(!binding(shared).contains("data"));
+        QVERIFY(!binding(shared).contains("registryId"));
+        QVERIFY(binding(shared)["reviewRequired"].toBool());
+        QVERIFY(backend.duplicateProfile("Large", "Copy"));
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.transferBusy(), 30000);
+        QVERIFY(backend.listProfiles().contains("Copy"));
+        QVERIFY(backend.duplicateProfile("Copy", "Renamed", true));
+        QTRY_VERIFY_WITH_TIMEOUT(!backend.transferBusy(), 30000);
+        QVERIFY(backend.listProfiles().contains("Renamed"));
+        QVERIFY(!backend.listProfiles().contains("Copy"));
+        const auto bundle = DesktopArchive::capture(dir.path(), error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        const auto target = restored.filePath("desktop");
+        QCOMPARE(DesktopArchive::prepare(target, bundle), QString());
+        QCOMPARE(DesktopArchive::capture(target, error), bundle);
+    }
+
+    void desktopArchiveSizeBoundaries() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("layout.yaml");
+        auto p = QJsonObject::fromVariantMap(profile("Capacity"));
+        p["settings"] = QJsonObject{{"board.data", ""}, {"board.list", QJsonArray{
+            "true", "0123", "false", "null", "café", "room", "hall", "kitchen"}}};
+        const auto empty = DesktopLayoutYaml::profileDocument(p);
+        const auto compact = QJsonDocument(empty).toJson(QJsonDocument::Compact).size();
+        QVERIFY(DesktopLayoutYaml::encode(empty).size() > compact);
+        const auto payload = DesktopArchive::maximumBytes - compact;
+        auto padded = [&](qsizetype count, const QString &name) {
+            auto copy = p;
+            copy["profile"] = QJsonObject{{"name", name}, {"version", 1}};
+            auto settings = p.value("settings").toObject();
+            settings["board.data"] = QString(count, 'x');
+            copy["settings"] = settings;
+            return copy;
+        };
+        const auto full = padded(payload, "Capacity");
+        const auto oversized = padded(payload + 1, "Capacity");
+        QCOMPARE(DesktopLayoutYaml::write(path, DesktopLayoutYaml::profileDocument(full)), QString());
+        QCOMPARE(QFileInfo(path).size(), DesktopArchive::maximumBytes);
+        QFile compactFile(path);
+        QVERIFY(compactFile.open(QIODevice::ReadOnly));
+        QCOMPARE(compactFile.read(1), QByteArray("{"));
+        compactFile.close();
+        QVERIFY(!DesktopLayoutYaml::write(path, DesktopLayoutYaml::profileDocument(oversized)).isEmpty());
+        QString error;
+        QCOMPARE(DesktopLayoutYaml::readLocalProfile(path, error), full);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        const auto part = payload / 2 + 1024;
+        QJsonObject bundle{{"version", 1}, {"current", "Alpha"}, {"default", "Beta"},
+                           {"profiles", QJsonArray{padded(part, "Alpha"), padded(part, "Beta")}}};
+        // The 16 MiB reader limit applies separately to each layout.
+        QVERIFY(DesktopArchive::valid(bundle));
+        bundle["profiles"] = QJsonArray{padded(part, "Alpha"), padded(part, "Beta"),
+                                        padded(part, "Gamma"), padded(part, "Delta")};
+        QVERIFY(!DesktopArchive::valid(bundle));
+        bundle["profiles"] = QJsonArray{padded(5, "Alpha"), padded(5, "Beta"), oversized};
+        QVERIFY(!DesktopArchive::prepare(dir.filePath("rejected"), bundle).isEmpty());
+        QVERIFY(!QFileInfo::exists(dir.filePath("rejected")));
     }
 
     void archivesRoundTripEveryProfileAndWidgetState() {
@@ -205,6 +331,72 @@ private slots:
         QVERIFY(!DesktopArchive::valid(invalid));
         QVERIFY(!DesktopArchive::prepare(restored.filePath("rejected"), invalid).isEmpty());
         QVERIFY(!QFileInfo::exists(restored.filePath("rejected")));
+    }
+
+    void rejectedProfileCreationDoesNotBlockActiveBoardClose_data()
+    {
+        QTest::addColumn<bool>("badWidth");
+        QTest::newRow("legacy-invalid-width") << true;
+        QTest::newRow("legacy-excessive-nesting") << false;
+    }
+
+    void rejectedProfileCreationDoesNotBlockActiveBoardClose()
+    {
+        QFETCH(bool, badWidth);
+        QTemporaryDir dir;
+        auto rejected = profile("Rejected", "bad");
+        if (badWidth) {
+            auto widget = rejected.value("widgets").toList().first().toMap();
+            widget["w"] = -1;
+            rejected["widgets"] = QVariantList{widget};
+        } else {
+            // Version-one JSON is readable, but its converted layout exceeds
+            // the YAML reader's depth budget during the first save.
+            QVariant nested = QStringLiteral("value");
+            for (int i = 0; i < 32; ++i) nested = QVariantMap{{"child", nested}};
+            rejected["settings"] = QVariantMap{{"board.nested", nested}};
+        }
+        const auto doc = QJsonObject::fromVariantMap(rejected);
+        const QJsonObject bundle{{"version", 1}, {"profiles", QJsonArray{doc}},
+                                 {"current", "Rejected"}, {"default", "Rejected"}};
+        const auto stage = dir.filePath("restore");
+        QVERIFY(!DesktopArchive::prepare(stage, bundle).isEmpty());
+        QVERIFY(!QFileInfo::exists(stage + "/profiles/Rejected.yaml"));
+        QVERIFY(!QFileInfo::exists(stage + "/global.yaml"));
+        const QJsonObject wrapper{{"format", "WHAT Desktop profile"}, {"version", 1}, {"profile", doc}};
+        QFile archive(dir.filePath("legacy.whatdesktop"));
+        QVERIFY(archive.open(QIODevice::WriteOnly));
+        QVERIFY(archive.write(QJsonDocument(wrapper).toJson(QJsonDocument::Compact)) > 0);
+        archive.close();
+
+        DesktopBackend backend(nullptr, dir.path());
+        Scene scene(backend, "Main.qml", {{"visibility", QWindow::Windowed}, {"width", 1280}, {"height", 800}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_VERIFY_WITH_TIMEOUT(!scene.object->property("introRunning").toBool(), 7000);
+        auto *board = scene.object->property("workspaceBoard").value<QQuickItem *>();
+        QVERIFY(board);
+        auto js = scene.engine.newQObject(board);
+        const auto id = js.property("addWidget").callWithInstance(js, {"Performance"}).toString();
+        QVERIFY(!id.isEmpty());
+        QSignalSpy completed(&backend, &DesktopBackend::transferResult);
+        backend.importProfile(archive.fileName());
+        QTRY_COMPARE(completed.count(), 1);
+        QVERIFY(!completed.last()[1].toBool());
+        QVERIFY(!backend.transferBusy());
+        QVERIFY(!backend.listProfiles().contains("Rejected"));
+        QVERIFY(backend.loadProfile("Rejected").isEmpty());
+        QVERIFY(scene.call("flushForClose").toBool());
+        QVERIFY(!backend.saveProfile("Rejected", rejected));
+        QVERIFY(backend.loadProfile("Rejected").isEmpty());
+        QVERIFY(backend.flushPendingWrites());
+        QCOMPARE(backend.loadSetting("profile.current").toString(), QString("default"));
+        QCOMPARE(board->property("widgetCount").toInt(), 1);
+        QVERIFY(backend.saveProfile("Rejected", profile("Rejected", "repaired")));
+        scene.call("beginGracefulQuit");
+        QVERIFY(scene.object->property("quitting").toBool());
+        DesktopSettingsStore reopened(nullptr, dir.path());
+        QCOMPARE(firstId(reopened.loadProfile("default")), id);
+        QCOMPARE(firstId(reopened.loadProfile("Rejected")), QString("repaired"));
     }
 
     void profilesBackUpWithExistingLongNames() {
@@ -359,6 +551,45 @@ private slots:
         QCOMPARE(bytes(path), QByteArray("{broken profile"));
     }
 
+    void failedInitialProfileKeepsBoardLockedUntilRecovery()
+    {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("profiles/default.yaml");
+        QVERIFY(QDir().mkpath(dir.filePath("profiles")));
+        QFile broken(path);
+        QVERIFY(broken.open(QIODevice::WriteOnly));
+        broken.write("{broken profile");
+        broken.close();
+        {
+            DesktopBackend backend(nullptr, dir.path());
+            Scene scene(backend, "Main.qml", {{"visibility", QWindow::Windowed}, {"width", 1280}, {"height", 800}});
+            QVERIFY2(scene.object, qPrintable(scene.errors));
+            QTRY_VERIFY_WITH_TIMEOUT(!scene.object->property("introRunning").toBool(), 7000);
+            QVERIFY(!scene.object->property("saveError").toString().isEmpty());
+            scene.object->setProperty("saveError", QString());
+            auto *board = scene.object->property("workspaceBoard").value<QQuickItem *>();
+            QVERIFY(board);
+            auto js = scene.engine.newQObject(board);
+            auto add = [&] { return js.property("addWidget").callWithInstance(js, {"Performance"}).toString(); };
+            QVERIFY(!board->property("profileReady").toBool());
+            auto *button = scene.object->findChild<QQuickItem *>("addWidgetButton");
+            QVERIFY(button && !button->isEnabled());
+            QVERIFY(add().isEmpty());
+            QCOMPARE(board->property("widgetCount").toInt(), 0);
+            QVERIFY(scene.call("flushForClose").toBool());
+            QCOMPARE(bytes(path), QByteArray("{broken profile"));
+            QVERIFY(backend.saveSetting("profile.current", "Recovered"));
+            QTRY_VERIFY(board->property("profileReady").toBool());
+            QVERIFY(button->isEnabled());
+            QVERIFY(!add().isEmpty());
+            QVERIFY(scene.call("flushForClose").toBool());
+        }
+        DesktopSettingsStore reopened(nullptr, dir.path());
+        QCOMPARE(reopened.currentProfileName(), QString("Recovered"));
+        QCOMPARE(reopened.loadProfile("Recovered").value("widgets").toList().size(), 1);
+        QCOMPARE(bytes(path), QByteArray("{broken profile"));
+    }
+
     void corruptGlobalConfigurationIsPreserved()
     {
         QTemporaryDir directory;
@@ -388,6 +619,64 @@ private slots:
         QString error;
         QCOMPARE(DesktopLayoutYaml::read(path, error).toVariantMap()
                      .value("settings").toMap().value("ui.refresh").toInt(), 500);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+    }
+
+    void desktopWriteChecksWholeDocumentBeforeReplacingProfile()
+    {
+        QTemporaryDir dir;
+        DesktopBackend backend(nullptr, dir.path());
+        const auto path = dir.filePath("profiles/default.yaml");
+        QByteArray accepted;
+        QVariantMap good;
+        for (int depth : {27, 28, 29}) {
+            QVariant data = QStringLiteral("example");
+            for (int i = 0; i < depth; ++i) data = QVariantMap{{"level", data}};
+            QVariantMap widget{{"kind","HaButton"},{"title","Demo"},{"idKey","probe"},
+                               {"posX",8},{"posY",8},{"w",300},{"h",200},
+                               {"settings",QVariantMap{{"action",QVariantMap{{"service","script.turn_on"},{"data",data}}}}}};
+            const auto parsed = backend.parseWidgetYaml(backend.widgetYaml(widget));
+            QVERIFY2(parsed["error"].toString().isEmpty(), qPrintable(parsed["error"].toString()));
+            auto doc = profile("default");
+            doc["widgets"] = QVariantList{parsed["widget"]};
+            if (depth == 27) {
+                QVERIFY(backend.saveProfile("default", doc));
+                good = doc;
+                accepted = bytes(path);
+                QVERIFY(!accepted.isEmpty());
+            } else {
+                QVERIFY(!backend.saveProfile("default", doc));
+                QVERIFY(backend.lastError().contains("nesting"));
+                QCOMPARE(bytes(path), accepted);
+            }
+            QString error;
+            const auto reopened = DesktopLayoutYaml::readLocalProfile(path, error);
+            QVERIFY2(error.isEmpty(), qPrintable(error));
+            QCOMPARE(reopened["widgets"].toArray().size(), 1);
+        }
+        QVERIFY(backend.saveProfile("default", good));
+        QJsonArray many;
+        for (int i = 0; i < 200000; ++i) many.append(0);
+        const auto error = DesktopLayoutYaml::write(path, {{"values", many}});
+        QVERIFY(error.contains("too many values"));
+        QCOMPARE(bytes(path), accepted);
+    }
+
+    void desktopLayoutYamlRejectsShortReads() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("layout.yaml");
+        const auto layout = DesktopLayoutYaml::profileDocument(QJsonObject::fromVariantMap(profile("Desk", "first")));
+        QCOMPARE(DesktopLayoutYaml::write(path, layout), QString());
+        // A read stopping before a second widget leaves a valid one-widget prefix.
+        struct ShortFile : QFile {
+            using QFile::QFile;
+            qint64 size() const override { return QFile::size() + 100; }
+        };
+        QString error;
+        ShortFile partial(path);
+        QVERIFY(DesktopLayoutYaml::read(partial, error).isEmpty());
+        QVERIFY(error.contains("read in full"));
+        QCOMPARE(DesktopLayoutYaml::read(path, error), layout);
         QVERIFY2(error.isEmpty(), qPrintable(error));
     }
 
@@ -479,6 +768,297 @@ private slots:
         }
     }
 
+    void desktopPrefersVerifiedLocalSensorForItsHome() {
+        QTemporaryDir dir;
+        QSettings settings(dir.filePath("local.ini"), QSettings::IniFormat);
+        const QVariantList homes{QVariantMap{{"id","first"},{"enabled",true}},
+                                 QVariantMap{{"id","other"},{"enabled",true}}};
+        const QVariantMap binding{{"registry_id","registry"},{"entity_id","sensor.original"}};
+        const QVariantList samples{QVariantMap{{"id","hwinfo.cpu"},{"value",38.5},{"unit","C"},
+                                               {"kind","number"},{"available",true}}};
+        const QSet<QString> ids{"hwinfo.cpu"};
+        DesktopHomeAssistant bridge;
+        bridge.setLocalSource("this-pc", &settings);
+        bridge.setInstallations(homes);
+        QSignalSpy requests(&bridge, &DesktopHomeAssistant::request);
+        for (const auto &home : {QStringLiteral("first"), QStringLiteral("other")}) {
+            bridge.setRoute(home, "route-" + home);
+            QVERIFY(bridge.watch(home, binding).contains("handle"));
+        }
+        QVariantMap row{{"registry_id","registry"},{"entity_id","sensor.renamed"},{"domain","sensor"},
+                        {"integration","what"},{"state","91"},{"unit","°F"},{"available",true},
+                        {"local_reading_id","hwinfo.cpu"},{"local_pc","this-pc"}};
+        const auto reply = [&](const QList<QVariant> &request, QVariantMap entity) {
+            bridge.receiveMessage(request[0].toString(), request[1].toString(),
+                                  {{"type","desktop_result"},{"ok",true},
+                                   {"id",request[2].toJsonObject()["id"].toString()},
+                                   {"rows",QVariantList{entity}}});
+        };
+        QTRY_COMPARE(requests.size(), 2);
+        for (const auto &request : std::as_const(requests)) {
+            auto entity = row;
+            if (request[0] == "other") entity["local_pc"] = "another-pc";
+            reply(request, entity);
+        }
+        requests.clear();
+        QCOMPARE(bridge.localReadingIds(), ids);
+        bridge.updateLocalReadings(ids, samples);
+        const auto local = bridge.state("first", binding);
+        QVERIFY(local["local"].toBool());
+        QCOMPARE(local["state"].toString(), "38.5");
+        QCOMPARE(local["unit"].toString(), QStringLiteral("°C"));
+        QCOMPARE(bridge.state("other", binding)["state"].toString(), "91");
+        QTRY_COMPARE(requests.size(), 1);
+        auto request = requests.takeFirst();
+        QCOMPARE(request[0].toString(), "first");
+        QVERIFY(request[2].toJsonObject()["bindings"].toArray().first().toObject()["prefer_local"].toBool());
+        auto metadata = row;
+        metadata.remove("state");
+        reply(request, metadata);
+        QCOMPARE(bridge.state("first", binding)["state"].toString(), "38.5");
+
+        auto attribute = binding;
+        attribute["remote_attributes"] = true;
+        const auto handle = bridge.watch("first", attribute)["handle"].toString();
+        QTRY_COMPARE(requests.size(), 1);
+        request = requests.takeFirst();
+        QVERIFY(!request[2].toJsonObject()["bindings"].toArray().first().toObject().contains("prefer_local"));
+        reply(request, row);
+        QCOMPARE(bridge.state("first", attribute)["state"].toString(), "91");
+        QVERIFY(!bridge.state("first", attribute)["local"].toBool());
+        bridge.unwatch(handle);
+        bridge.updateLocalReadings(ids, {});
+        QTRY_COMPARE(requests.size(), 1);
+        request = requests.takeFirst();
+        QVERIFY(!request[2].toJsonObject()["bindings"].toArray().first().toObject().contains("prefer_local"));
+        reply(request, row);
+        QCOMPARE(bridge.state("first", binding)["state"].toString(), "91");
+
+        DesktopHomeAssistant offline;
+        offline.setLocalSource("this-pc", &settings);
+        offline.setInstallations(homes);
+        offline.watch("first", binding);
+        offline.watch("other", binding);
+        QCOMPARE(offline.localReadingIds(), ids);
+        offline.updateLocalReadings(ids, samples);
+        QVERIFY(offline.state("first", binding)["local"].toBool());
+        QVERIFY(!offline.state("other", binding)["available"].toBool());
+        offline.setRoute("first", "new-connection");
+        QVERIFY(!offline.state("first", binding)["local"].toBool());
+
+        row.remove("local_pc");
+        row.remove("local_reading_id");
+        bridge.receiveMessage("first", "route-first", {{"type","desktop_states"},
+            {"id",request[2].toJsonObject()["id"].toString()}, {"rows",QVariantList{row}}});
+        QVERIFY(bridge.localReadingIds().isEmpty());
+        DesktopHomeAssistant restart;
+        restart.setLocalSource("this-pc", &settings);
+        restart.setInstallations(homes);
+        restart.watch("first", binding);
+        QVERIFY(restart.localReadingIds().isEmpty());
+    }
+
+    void multipartSubscriptionsPreserveLocalSamples_data() {
+        QTest::addColumn<bool>("endMarker");
+        QTest::newRow("current-integration") << true;
+        QTest::newRow("legacy-integration") << false;
+    }
+
+    void multipartSubscriptionsPreserveLocalSamples() {
+        QFETCH(bool, endMarker);
+        DesktopHomeAssistant bridge;
+        bridge.setLocalSource("pc", nullptr);
+        bridge.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        bridge.setRoute("home", "route");
+        QSignalSpy requests(&bridge, &DesktopHomeAssistant::request);
+        const QVariantMap local{{"registry_id","reg"},{"entity_id","sensor.local"}};
+        const QVariantMap remote{{"entity_id","sensor.remote"}};
+        const auto handle = bridge.watch("home", local);
+        const auto same = bridge.watch("home", local);
+        const auto other = bridge.watch("home", remote);
+        auto *localUpdates = handle["updates"].value<QObject *>();
+        auto *remoteUpdates = other["updates"].value<QObject *>();
+        QVERIFY(localUpdates && remoteUpdates && localUpdates != remoteUpdates);
+        QCOMPARE(same["updates"].value<QObject *>(), localUpdates);
+        QSignalSpy localChange(localUpdates, SIGNAL(changed()));
+        QSignalSpy remoteChange(remoteUpdates, SIGNAL(changed()));
+        QTRY_COMPARE(requests.size(), 1);
+        QString id = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        const auto deliver = [&](const QString &type, QVariantList rows, bool complete) {
+            QVariantMap data{{"id",id},{"type",type},{"ok",true},{"rows",rows}};
+            if (endMarker) data.insert("snapshot_complete", complete);
+            bridge.receiveMessage("home", "route", data);
+        };
+        QVariantMap localRow = local;
+        localRow.insert({{"state","50"},{"domain","sensor"},{"integration","what"},
+                         {"local_pc","pc"},{"local_reading_id","hwinfo.cpu"}});
+        QVariantMap remoteRow = remote;
+        remoteRow["state"] = "19";
+        deliver("desktop_result", {remoteRow}, false);
+        QCOMPARE(localChange.size(), 0);
+        QCOMPARE(remoteChange.size(), 1);
+        deliver("desktop_states", {localRow}, true);
+        const QVariantList sample{QVariantMap{{"id","hwinfo.cpu"},{"available",true},{"value",42}}};
+        bridge.updateLocalReadings({"hwinfo.cpu"}, sample);
+        QTRY_COMPARE(requests.size(), 1);
+        id = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        localChange.clear();
+        remoteRow["state"] = "20";
+        deliver("desktop_result", {remoteRow}, false);
+        QCOMPARE(bridge.state("home", local)["state"].toString(), "42");
+        QCOMPARE(localChange.size(), 0);
+        localRow.remove("state"); // The PC asked HA for metadata only.
+        deliver("desktop_states", {localRow}, true);
+        bridge.updateLocalReadings({"hwinfo.cpu"}, sample);
+        QCOMPARE(bridge.state("home", local)["state"].toString(), "42");
+        QVERIFY(!bridge.flushTimer_.isActive());
+        bridge.unwatch(handle["handle"].toString());
+        localRow.remove("local_pc"); // An explicit revocation must still take effect.
+        localRow["available"] = false;
+        deliver("desktop_states", {localRow}, true);
+        QVERIFY(!bridge.state("home", local)["available"].toBool());
+        QVERIFY(bridge.localReadingIds().isEmpty());
+    }
+
+    void duplicateHomesKeepDistinctLabels() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        const QString first = "site-a123456", second = "site-b123456";
+        const QVariantMap left{{"id",first},{"name","Home"},{"enabled",true}};
+        const QVariantMap right{{"id",second},{"name","Home"},{"enabled",true}};
+        const QVariantMap office{{"id","other"},{"name","Office"},{"enabled",true}};
+        home.setInstallations({left, right, office}, first);
+        auto label = [&](int index) { return home.installations().at(index).toMap()["displayName"].toString(); };
+        const auto a = label(0), b = label(1);
+        QVERIFY(a != b && a.contains("Home") && b.contains("Home"));
+        QCOMPARE(label(2), "Office");
+        QCOMPARE(home.installations().first().toMap()["name"].toString(), "Home");
+        Scene picker(backend, "widgets/homeassistant/EntityPicker.qml", {{"bridge",QVariant::fromValue(&home)}});
+        QVERIFY2(picker.object, qPrintable(picker.errors));
+        auto *entityChoice = picker.object->findChild<QObject *>("desktopEntityInstallation");
+        QVERIFY(entityChoice);
+        QTRY_COMPARE(entityChoice->property("currentText").toString(), a);
+        QVERIFY(QMetaObject::invokeMethod(entityChoice, "activated", Q_ARG(int, 1)));
+        QCOMPARE(picker.object->property("installationId").toString(), second);
+        QCOMPARE(entityChoice->property("currentText").toString(), b);
+        Scene page(backend, "widgets/homeassistant/PageInspector.qml");
+        QVERIFY2(page.object, qPrintable(page.errors));
+        auto *pageChoice = page.object->findChild<QObject *>("desktopPageInstallation");
+        QVERIFY(pageChoice);
+        QCOMPARE(pageChoice->property("currentText").toString(), a);
+        const QVariantMap binding{{"installationId",second},{"installationName","Home"}};
+        auto layout = profile("Choices","clock");
+        auto widget = layout["widgets"].toList().first().toMap();
+        widget["settings"] = QVariantMap{{"templateHome",binding}};
+        layout["widgets"] = QVariantList{widget};
+        Scene editor(backend, "WidgetTemplateEditor.qml", {{"board",QVariantMap{{"selectedWidget",widget}}}});
+        QVERIFY2(editor.object, qPrintable(editor.errors));
+        auto *templateChoice = editor.object->findChild<QObject *>("desktopTemplateInstallation");
+        QVERIFY(templateChoice);
+        QCOMPARE(templateChoice->property("currentText").toString(), b);
+        const auto file = dir.filePath("Choices.whatdesktop");
+        QCOMPARE(DesktopArchive::writeProfile(file, QJsonObject::fromVariantMap(layout)), QString());
+        Scene review(backend, "ProfileImportReview.qml");
+        QVERIFY2(review.object, qPrintable(review.errors));
+        review.object->setProperty("parent", QVariant::fromValue(review.window.contentItem()));
+        backend.importProfile(file);
+        QTRY_COMPARE(backend.importSources().size(), 1);
+        auto *content = review.object->property("contentItem").value<QQuickItem *>();
+        QVERIFY(content);
+        QQuickItem *destination = nullptr;
+        QTRY_VERIFY((destination = visualChild(content, "desktopImportInstallation-home-1")));
+        QVERIFY(QMetaObject::invokeMethod(destination, "activated", Q_ARG(int, 1)));
+        QCOMPARE(destination->property("currentText").toString(), a);
+        home.setRoute(second, "old");
+        home.setRoute(second, {});
+        home.setInstallations({office, right, left}, first);
+        home.setRoute(second, "new");
+        QCOMPARE(label(2), a);
+        QCOMPARE(label(1), b);
+        QCOMPARE(destination->property("currentText").toString(), a);
+        QCOMPARE(entityChoice->property("currentText").toString(), b);
+        QCOMPARE(templateChoice->property("currentText").toString(), b);
+        backend.finishProfileImport(review.engine.newQObject(review.object.get()).property("destinations").toVariant().toMap());
+        const auto saved = backend.loadProfile("Choices")["widgets"].toList().value(0).toMap();
+        const auto mapped = saved["settings"].toMap()["templateHome"].toMap();
+        QCOMPARE(mapped["installationId"].toString(), first);
+        QCOMPARE(mapped["installationName"].toString(), "Home");
+        for (const auto *scene : {&picker, &page, &editor, &review})
+            QVERIFY2(scene->warnings.isEmpty(), qPrintable(scene->warnings.join('\n')));
+    }
+
+    void actionTemplateLimitAcrossEditors() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        home.setRoute("home", "route");
+        home.receiveMessage("home", "route", {{"type","desktop_ready"},{"widget_templates",true}});
+        const QString expression = "{{ states('sensor.level') }}";
+        QVariantMap templates, literals;
+        QStringList names;
+        for (int i = 0; i < 24; ++i) {
+            names.append(QString("field_%1").arg(i).leftJustified(64, 'x'));
+            if (i < 16) templates.insert(names.last(), expression);
+            else literals.insert(names.last(), "literal");
+        }
+        auto data = templates;
+        data.insert(literals);
+        const QVariantMap binding{{"installationId","home"},{"entityId","script.example"},{"service","script.example"},
+                                  {"variant",names.join(',')}};
+        auto invalid = QJsonObject::fromVariantMap(binding);
+        invalid["variant"] = names.join(',') + ",extra";
+        QVERIFY(!DesktopArchive::validWidgetBindings("HaButton", {{"action", invalid}}));
+        invalid["variant"] = names.join(',');
+        invalid["service"] = "script.turn_off";
+        QVERIFY(!DesktopArchive::validWidgetBindings("HaButton", {{"action", invalid}}));
+        auto yamlError = [&](const QVariantMap &values) {
+            auto action = binding;
+            action["data"] = values;
+            QVariantMap widget{{"idKey","button"},{"kind","HaButton"},{"title","Script"},
+                               {"posX",40},{"posY",40},{"w",320},{"h",300},
+                               {"settings",QVariantMap{{"action",action}}}};
+            return backend.parseWidgetYaml(backend.widgetYaml(widget))["error"].toString();
+        };
+        QCOMPARE(yamlError(data), QString());
+        auto excessive = data;
+        excessive[names[16]] = expression;
+        QVERIFY(yamlError(excessive).contains("16 action templates"));
+        Scene editor(backend, "widgets/homeassistant/ActionFields.qml",
+                     {{"templateBridge", QVariant::fromValue(&home)}, {"values",data},
+                      {"fields",QVariantList{QVariantMap{{"name",names[16]},{"type","text"}}}}});
+        QVERIFY2(editor.object, qPrintable(editor.errors));
+        auto *toggle = visualChild(editor.window.contentItem(), "desktopActionTemplate-" + names[16]);
+        auto *budget = visualChild(editor.window.contentItem(), "desktopActionTemplateBudget");
+        QVERIFY(toggle && budget);
+        QVERIFY(!toggle->isEnabled());
+        QVERIFY(budget->property("text").toString().contains("0 of 16"));
+        data[names[0]] = "literal";
+        editor.object->setProperty("values", data);
+        QVERIFY(toggle->isEnabled());
+        QVERIFY(budget->property("text").toString().contains("1 of 16"));
+        QVERIFY2(editor.warnings.isEmpty(), qPrintable(editor.warnings.join('\n')));
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        QSignalSpy results(&home, &DesktopHomeAssistant::result);
+        auto over = templates;
+        over.insert(names[16], expression);
+        const QVariantMap wire{{"entity_id","script.example"}};
+        const auto rejected = home.actWithTemplates("home", wire, "script.example", {}, over);
+        QTRY_COMPARE(results.size(), 1);
+        QCOMPARE(results.first()[0].toString(), rejected);
+        QVERIFY(!results.first()[1].toBool());
+        QVERIFY(results.first()[2].toMap()["message"].toString().contains("16 action templates"));
+        QVERIFY(requests.isEmpty());
+        home.actWithTemplates("home", wire, "script.example", literals, templates);
+        QCOMPARE(requests.size(), 1);
+        const auto sent = requests.first()[2].toJsonObject();
+        QCOMPARE(sent["binding"].toObject()["entity_id"], QJsonValue("script.example"));
+        QCOMPARE(sent["action"], QJsonValue("script.example"));
+        QCOMPARE(sent["data"].toObject(), QJsonObject::fromVariantMap(literals));
+        QCOMPARE(sent["templates"].toObject(), QJsonObject::fromVariantMap(templates));
+    }
+
     void widgetTemplatesRenderWithoutOverwritingYaml() {
         QTemporaryDir dir;
         DesktopHomeAssistant home;
@@ -515,10 +1095,26 @@ private slots:
         QVERIFY(card->isVisible()); // Hidden widgets can still be selected in edit mode.
         scene.object->setProperty("editMode", false);
         QTRY_VERIFY(!card->isVisible());
+        QTRY_COMPARE(requests.last()[2].toJsonObject()["bindings"].toArray(),
+                     QJsonArray{QJsonObject({{"template", condition}})});
         visibility["state"] = "True";
-        home.receiveMessage(installation, route, QJsonObject{{"type", "desktop_states"}, {"id", sub},
+        home.receiveMessage(installation, route, QJsonObject{{"type", "desktop_result"}, {"ok", true},
+            {"id", requests.last()[2].toJsonObject()["id"]},
             {"rows", QJsonArray{visibility}}}.toVariantMap());
         QTRY_VERIFY(card->isVisible());
+        QTRY_COMPARE(requests.last()[2].toJsonObject()["bindings"].toArray().size(), 2);
+        home.receiveMessage(installation, route, QJsonObject{{"type", "desktop_result"}, {"ok", true},
+            {"id", requests.last()[2].toJsonObject()["id"]}, {"rows", QJsonArray{row, visibility}}}.toVariantMap());
+        QTRY_COMPARE(card->property("caption").toString(), "19");
+        const QString captionOnly = "{{ states('sensor.caption') }}";
+        scene.call("patchWidgetSettings", {id, scene.engine.toScriptValue(QVariantMap{{"caption", captionOnly}})});
+        QTRY_COMPARE(requests.last()[2].toJsonObject()["bindings"].toArray().size(), 3);
+        card->setProperty("collapsed", true);
+        QTRY_COMPARE(requests.last()[2].toJsonObject()["bindings"].toArray().size(), 2);
+        QVERIFY(!requests.last()[2].toJsonObject()["bindings"].toArray().contains(QJsonObject{{"template", captionOnly}}));
+        card->setProperty("collapsed", false);
+        QTRY_COMPARE(requests.last()[2].toJsonObject()["bindings"].toArray().size(), 3);
+        scene.call("patchWidgetSettings", {id, scene.engine.toScriptValue(settings)});
         scene.object->setProperty("editMode", true);
         QVERIFY(scene.call("selectedWidgetYaml").toString().contains(source));
         QQmlComponent component(&scene.engine, QUrl(WHAT_DESKTOP_QML_URL "WidgetTemplateEditor.qml"));
@@ -870,17 +1466,61 @@ private slots:
         QVERIFY2(board.warnings.isEmpty(), qPrintable(board.warnings.join('\n')));
     }
 
+    void slowAutosavesKeepOnlyTheLatestRevisionPerProfile()
+    {
+        QTemporaryDir directory;
+        DesktopSettingsStore store(nullptr, directory.path());
+        QVERIFY(store.flushPendingWrites());
+        QSemaphore release;
+        QMetaObject::invokeMethod(store.writer_, [&release] { release.acquire(); }, Qt::QueuedConnection);
+        QList<int> observed;
+        bool accepted = true;
+        for (int revision = 1; revision <= 5; ++revision) {
+            for (const auto &name : {QStringLiteral("A"), QStringLiteral("B")}) {
+                auto document = profile(name);
+                document["settings"] = QVariantMap{{"revision", revision}};
+                accepted &= store.queueProfileSave(name, document);
+            }
+            store.dispatchPendingWrites();
+            QMetaObject::invokeMethod(store.writer_, [&] {
+                for (const auto &name : {QStringLiteral("A"), QStringLiteral("B")}) {
+                    QString error;
+                    const auto path = store.profileFilePathForName(name);
+                    const auto doc = DesktopLayoutYaml::decodeProfile(DesktopLayoutYaml::read(path, error), error);
+                    observed.append(doc["settings"].toObject()["revision"].toInt());
+                }
+            }, Qt::QueuedConnection);
+        }
+        release.release();
+        QVERIFY(store.flushPendingWrites());
+        QVERIFY(accepted);
+        QCOMPARE(observed, QList<int>(10, 5));
+        QVERIFY(store.deleteProfile("A"));
+        QVERIFY(store.flushPendingWrites());
+        QVERIFY(!QFile::exists(store.profileFilePathForName("A")));
+    }
+
     void hiddenPerformanceWidgetStopsSampling()
     {
         QTemporaryDir directory;
         DesktopBackend backend(nullptr, directory.path());
         Scene scene(backend, "widgets/HUDPerformanceWidget.qml");
         QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_VERIFY(scene.object->property("sampling").toBool());
+        scene.window.update();
+        QTRY_VERIFY(scene.object->property("presentedFrames").toInt() > 0);
+        QCOMPARE(scene.object->property("renderedFrames").toInt(), 0);
+        auto *benchmark = visualChild(scene.window.contentItem(), "toggleFrameBenchmark");
+        QVERIFY(benchmark);
+        QVERIFY(QMetaObject::invokeMethod(benchmark, "clicked"));
         QTRY_VERIFY(scene.object->property("renderedFrames").toInt() > 0);
         scene.object->setProperty("visible", false);
         const auto frames = scene.object->property("renderedFrames").toInt();
         QTest::qWait(100);
         QCOMPARE(scene.object->property("renderedFrames").toInt(), frames);
+        scene.object->setProperty("visible", true);
+        QTRY_VERIFY(scene.object->property("sampling").toBool());
+        QVERIFY(!scene.object->property("benchmarking").toBool());
     }
 
 
@@ -951,17 +1591,218 @@ private slots:
         QVERIFY(backend.saveProfile("default", document));
         Scene scene(backend);
         QVERIFY2(scene.object, qPrintable(scene.errors));
+        QVERIFY(!visualChild(scene.window.contentItem(), "card-distant-card"));
+        scene.call("centerOnWorldPoint", {5100, 100});
         auto *card = visualChild(scene.window.contentItem(), "card-distant-card");
         QVERIFY(card);
         auto *loader = visualChild(card, "widgetContent");
         QVERIFY(loader);
-        QTest::qWait(50);
-        QVERIFY(!loader->property("active").toBool());
-        QVERIFY(!loader->property("item").value<QObject *>());
-        scene.call("centerOnWorldPoint", {5100, 100});
         QTRY_VERIFY(loader->property("item").value<QObject *>());
+        card->setProperty("collapsed", true);
+        scene.call("panBy", {5000, 5000});
+        QTRY_VERIFY(!visualChild(scene.window.contentItem(), "card-distant-card"));
+        QCOMPARE(scene.call("getWidgetsSnapshot").toVariant().toList().first().toMap()["state"].toMap()["collapsed"], true);
+        scene.call("centerOnWorldPoint", {5100, 100});
+        auto *restored = visualChild(scene.window.contentItem(), "card-distant-card");
+        QVERIFY(restored && restored->property("collapsed").toBool());
+        QCOMPARE(restored->height(), restored->property("headerHeight").toDouble());
     }
 
+    void largeProfilesBoundInactiveCardShells()
+    {
+        QTemporaryDir directory;
+        DesktopBackend backend(nullptr, directory.path());
+        Scene scene(backend);
+        QVariantList widgets;
+        auto card = profile("default", "seed")["widgets"].toList().first().toMap();
+        for (int i = 0; i < backend.maximumWidgets(); ++i) {
+            card["idKey"] = QString::number(i);
+            card["posX"] = i < 20 ? 5000 : 20000 + i * 400;
+            widgets.append(card);
+        }
+        scene.call("applyWidgetsSnapshot", {scene.engine.toScriptValue(widgets), false});
+        QCOMPARE(scene.object->property("widgetCount").toInt(), backend.maximumWidgets());
+        const auto nearbyShells = [&] {
+            int loaded = 0;
+            for (int i = 0; i < 20; ++i)
+                if (visualChild(scene.window.contentItem(), "card-" + QString::number(i))) ++loaded;
+            return loaded;
+        };
+        QCOMPARE(nearbyShells(), 0);
+        scene.call("centerOnWorldPoint", {5100, 100});
+        QCOMPARE(nearbyShells(), 20);
+        scene.call("centerOnWorldPoint", {100, 100});
+        QTRY_VERIFY_WITH_TIMEOUT(nearbyShells() <= 8, 500);
+        QTRY_COMPARE(nearbyShells(), 0);
+        scene.call("requestRemoveWidget", {"100"});
+        QCOMPARE(scene.object->property("widgetCount").toInt(), backend.maximumWidgets() - 1);
+        QVERIFY(scene.call("flushAutoSave").toBool());
+        QVERIFY(backend.flushPendingWrites());
+        DesktopBackend reopened(nullptr, directory.path());
+        QCOMPARE(reopened.loadProfile("default")["widgets"].toList().size(), backend.maximumWidgets() - 1);
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void offscreenActionOutcomeSurvivesShellEviction()
+    {
+        QTemporaryDir directory;
+        DesktopHomeAssistant home;
+        const QString installation = "home", route = "test-route";
+        home.setInstallations({QVariantMap{{"id", installation}, {"enabled", true}, {"connected", true}}});
+        home.setRoute(installation, route);
+        DesktopBackend backend(nullptr, directory.path(), &home);
+        Scene scene(backend);
+        const auto id = scene.call("addWidget", {"HaEntity"}).toString();
+        const QVariantMap binding{{"installationId", installation}, {"entityId", "switch.desk"}};
+        scene.call("patchWidgetSettings", {id, scene.engine.toScriptValue(QVariantMap{{"display", binding}})});
+        const auto card = [&] { return visualChild(scene.window.contentItem(), "card-" + id); };
+        const auto tile = [&]() -> QObject * {
+            const auto *loader = card() ? visualChild(card(), "widgetContent") : nullptr;
+            return loader ? loader->property("item").value<QObject *>() : nullptr;
+        };
+        QTRY_VERIFY(tile());
+        const auto request = home.act(installation, {{"entity_id", "switch.desk"}}, "switch.turn_on", {});
+        tile()->setProperty("pending", request);
+        scene.call("centerOnWorldPoint", {8000, 8000});
+        QTest::qWait(1100);
+        QVERIFY(tile());
+        QCOMPARE(tile()->property("pending").toString(), request);
+        const QString error = "Device declined this request.";
+        home.receiveMessage(installation, route, {{"type", "desktop_result"}, {"id", request},
+                                                  {"ok", false}, {"message", error}});
+        QCOMPARE(tile()->property("actionFeedback").toString(), error);
+        QTRY_VERIFY(!card());
+        scene.call("centerOnWidgetId", {id});
+        QTRY_VERIFY(tile());
+        QCOMPARE(tile()->property("actionFeedback").toString(), error);
+        QVERIFY(tile()->property("actionFailed").toBool());
+        QCOMPARE(tile()->property("pending").toString(), QString());
+        scene.call("centerOnWorldPoint", {8000, 8000});
+        QTRY_VERIFY(!card());
+        scene.call("patchWidgetSettings", {id, scene.engine.toScriptValue(QVariantMap{
+            {"display", QVariantMap{{"installationId", installation}, {"entityId", "switch.another"}}}})});
+        scene.call("centerOnWidgetId", {id});
+        QTRY_VERIFY(tile());
+        QCOMPARE(tile()->property("actionFeedback").toString(), QString());
+        QVERIFY(!tile()->property("actionFailed").toBool());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void layoutUsesExpandedHeightAndPreservesNominalSize()
+    {
+        QTemporaryDir directory;
+        DesktopBackend backend(nullptr, directory.path());
+        Scene scene(backend);
+        auto tall = profile("default", "tall")["widgets"].toList().first().toMap();
+        tall["posX"] = 0;
+        tall["posY"] = 0;
+        tall["w"] = 1000;
+        tall["h"] = 240;
+        tall["state"] = QVariantMap{{"collapsed", false}, {"expandedHeight", 700}};
+        scene.call("applyWidgetsSnapshot", {scene.engine.toScriptValue(QVariantList{tall}), false});
+        const auto id = scene.call("addWidget", {"Performance", 0, 0,
+            scene.engine.toScriptValue(QVariantMap{{"x", 0}, {"y", 0}}), false}).toString();
+        QVERIFY(!id.isEmpty());
+        const auto placed = scene.call("getWidgetsSnapshot", {true}).toVariant().toList();
+        QCOMPARE(placed.first().toMap()["h"].toDouble(), 700.0);
+        const auto next = placed.last().toMap();
+        QVERIFY(!QRectF(0, 0, 1000, 700).intersects(QRectF(next["posX"].toDouble(), next["posY"].toDouble(),
+            next["w"].toDouble(), next["h"].toDouble())));
+        scene.call("tidyLayout");
+        scene.call("undoTidyLayout");
+        QCOMPARE(scene.call("getWidgetsSnapshot").toVariant().toList().first().toMap()["h"].toDouble(), 240.0);
+        QCOMPARE(scene.call("getWidgetsSnapshot", {true}).toVariant().toList().first().toMap()["h"].toDouble(), 700.0);
+    }
+
+    void recoverPreviouslySnappedLocalCoordinates()
+    {
+        QTemporaryDir directory;
+        QString path;
+        { DesktopSettingsStore store(nullptr, directory.path()); path = store.profileFilePathForName("default"); }
+        auto doc = profile("default", "unaffected");
+        auto widgets = doc["widgets"].toList();
+        auto broken = widgets.first().toMap();
+        broken["idKey"] = "snapped";
+        broken["posX"] = 10000008;
+        broken["posY"] = -10000008;
+        widgets.append(broken);
+        doc["widgets"] = widgets;
+        auto layout = DesktopLayoutYaml::profileDocument(QJsonObject::fromVariantMap(doc));
+        QVERIFY(DesktopLayoutYaml::write(path, layout).isEmpty());
+        const auto original = bytes(path);
+        QString error;
+        QVERIFY(DesktopLayoutYaml::decodeProfile(layout, error).isEmpty());
+        QVERIFY(!error.isEmpty()); // The editor and portable import still reject out-of-range coordinates.
+        {
+            DesktopSettingsStore store(nullptr, directory.path());
+            const auto loaded = store.loadProfile("default")["widgets"].toList();
+            QCOMPARE(loaded.size(), 2);
+            QCOMPARE(loaded[0].toMap()["idKey"].toString(), QString("unaffected"));
+            QCOMPARE(loaded[0].toMap()["posX"].toInt(), 40);
+            QCOMPARE(loaded[1].toMap()["posX"].toInt(), 10000000);
+            QCOMPARE(loaded[1].toMap()["posY"].toInt(), -10000000);
+            QCOMPARE(bytes(path), original);
+            QVERIFY(store.save("board.gridSize", 24));
+            QVERIFY(store.flushPendingWrites());
+        }
+        error.clear();
+        QVERIFY(!DesktopLayoutYaml::decodeProfile(DesktopLayoutYaml::read(path, error), error).isEmpty());
+        QVERIFY(error.isEmpty());
+        auto invalid = layout["widgets"].toArray();
+        auto first = invalid[0].toObject();
+        first["location"] = QJsonObject{{"x", 10001001}, {"y", 40}};
+        invalid[0] = first;
+        layout["widgets"] = invalid;
+        QVERIFY(DesktopLayoutYaml::write(path, layout).isEmpty());
+        const auto invalidBytes = bytes(path);
+        {
+            DesktopSettingsStore store(nullptr, directory.path());
+            QVERIFY(store.loadProfile("default").isEmpty());
+            QVERIFY(!store.lastError().isEmpty());
+        }
+        QCOMPARE(bytes(path), invalidBytes);
+    }
+
+    void validExtremeCoordinatesReopenAfterSnapping()
+    {
+        QTemporaryDir directory;
+        DesktopBackend backend(nullptr, directory.path());
+        Scene scene(backend);
+        const auto id = scene.call("addWidget", {"Performance"}).toString();
+        scene.call("selectWidget", {id});
+        scene.object->setProperty("gridSize", 24);
+        scene.object->setProperty("snapToGrid", true);
+        scene.call("moveSelected", {10000000, -10000000});
+        QVERIFY(scene.call("flushAutoSave").toBool());
+        QVERIFY(backend.flushPendingWrites());
+        DesktopBackend reopened(nullptr, directory.path());
+        const auto widgets = reopened.loadProfile("default")["widgets"].toList();
+        QCOMPARE(widgets.size(), 1);
+        QCOMPARE(widgets.first().toMap()["posX"].toDouble(), 10000000.0);
+        QCOMPARE(widgets.first().toMap()["posY"].toDouble(), -10000000.0);
+    }
+
+
+    void selectingAnInactiveProfileCannotOverwriteIt()
+    {
+        QTemporaryDir directory;
+        DesktopBackend backend(nullptr, directory.path());
+        QVERIFY(backend.saveProfile("Gallery", profile("Gallery", "keep-me")));
+        Scene board(backend);
+        Scene profiles(backend, "widgets/ProfilesWidget.qml", {{"board", QVariant::fromValue(board.object.get())}});
+        QVERIFY2(profiles.object, qPrintable(profiles.errors));
+        auto *name = profiles.object->findChild<QObject *>("desktopProfileName");
+        auto *save = profiles.object->findChild<QObject *>("desktopSaveProfile");
+        QVERIFY(name && save);
+        name->setProperty("text", "Gallery");
+        QVERIFY(!save->property("enabled").toBool());
+        profiles.call("saveProfile", {"Gallery"});
+        QVERIFY(profiles.object->property("toastError").toBool());
+        QVERIFY(backend.flushPendingWrites());
+        DesktopBackend reopened(nullptr, directory.path());
+        QCOMPARE(reopened.loadSetting("profile.current", "default").toString(), QString("default"));
+        QCOMPARE(firstId(reopened.loadProfile("Gallery")), QString("keep-me"));
+    }
 
     void profileNamesAreCanonicalBeforeOverwriteChecks()
     {
@@ -1138,6 +1979,53 @@ private slots:
                 const QRectF rb(b["posX"].toDouble(), b["posY"].toDouble(), b["w"].toDouble(), b["h"].toDouble());
                 QVERIFY2(!ra.intersects(rb), "New widgets must not overlap existing cards");
             }
+        }
+    }
+
+    void tidyPreservesCompactCardDimensionsOnDisk()
+    {
+        QTemporaryDir directory;
+        DesktopBackend backend(nullptr, directory.path());
+        Scene scene(backend);
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        const auto id = scene.call("addWidget", {"HaLight"}).toString();
+        scene.call("selectWidget", {id});
+        scene.call("sizeSelected", {376, 152});
+        scene.call("tidyLayout");
+        QVERIFY(scene.call("flushAutoSave").toBool());
+        QVERIFY(backend.flushPendingWrites());
+        DesktopBackend reopened(nullptr, directory.path());
+        const auto item = reopened.loadProfile("default")["widgets"].toList().first().toMap();
+        QCOMPARE(item["w"].toInt(), 376);
+        QCOMPARE(item["h"].toInt(), 152);
+    }
+
+    void validHomeShortcutDoesNotScheduleMigrationAgain()
+    {
+        QTest::failOnWarning(QRegularExpression(".*invalid context.*"));
+        QTemporaryDir directory;
+        DesktopBackend backend(nullptr, directory.path());
+        Scene scene(backend);
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        const auto home = scene.call("addWidget", {"HomeMarker"}).toString();
+        const auto jump = scene.call("addWidget", {"JumpLink"}).toString();
+        scene.call("patchWidgetSettings", {jump, scene.engine.toScriptValue(QVariantMap{{"targetIdKey", home}})});
+        scene.call("refreshJumpWidths");
+        QVERIFY(scene.call("flushAutoSave").toBool());
+        QVERIFY(backend.flushPendingWrites());
+        const auto document = backend.loadProfile("default");
+        for (int pass = 0; pass < 2; ++pass) {
+            scene.call("applyProfileData", {scene.engine.toScriptValue(document), "default"});
+            QCoreApplication::processEvents();
+            QCOMPARE(scene.object->property("_autoSaveProfileName").toString(), QString());
+        }
+        for (const auto &id : {home, jump}) {
+            auto *card = visualChild(scene.window.contentItem(), "card-" + id);
+            QVERIFY(card);
+            auto *loader = visualChild(card, "widgetContent");
+            QVERIFY(loader);
+            QTRY_VERIFY(loader->property("item").value<QObject *>());
+            QCOMPARE(loader->property("item").value<QObject *>()->property("widgetIdKey").toString(), id);
         }
     }
 
@@ -1750,6 +2638,12 @@ private slots:
         QTest::mouseClick(&scene.window, Qt::LeftButton, Qt::NoModifier, chip->mapToScene(QPointF(60, 22)).toPoint());
         QTRY_COMPARE(scene.object->property("currentCenterX").toDouble(), target->x() + target->width()/2);
         QTRY_COMPARE(scene.object->property("currentCenterY").toDouble(), target->y() + target->height()/2);
+        scene.call("selectWidget", {targetId});
+        scene.call("sizeSelected", {320, 1600});
+        target->setProperty("collapsed", true);
+        QTRY_COMPARE(target->height(), target->property("headerHeight").toDouble());
+        scene.call("centerOnWidgetId", {targetId});
+        QCOMPARE(scene.object->property("currentCenterY").toDouble(), target->y() + target->height()/2);
         QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
     }
 
@@ -2221,6 +3115,59 @@ private slots:
         QVERIFY2(device.warnings.isEmpty(), qPrintable(device.warnings.join('\n')));
     }
 
+    void namedSwitchUsesTheConfiguredAction() {
+        QTemporaryDir dir;
+        DesktopBackend backend(nullptr, dir.path());
+        Scene scene(backend, "widgets/homeassistant/controls/ToggleTile.qml");
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        auto *button = visualChild(scene.window.contentItem(), "desktopDirectionalSwitch");
+        auto *toggle = visualChild(scene.window.contentItem(), "desktopToggleSwitch");
+        QVERIFY(button && toggle);
+        const QVariantMap off{{"id","switch.turn_off"},{"label","Turn off"}};
+        const QVariantMap flip{{"id","switch.toggle"},{"label","Toggle"}};
+        QVariantMap tile{{"canAct",true},{"hasReading",true},{"valueText","off"},
+            {"actionRow",QVariantMap{{"state","off"},{"actions",QVariantList{flip, off}}}},
+            {"descriptor",off},{"run",QVariant::fromValue(scene.engine.evaluate("((a) => { sent = a.id; })"))}};
+        scene.engine.globalObject().setProperty("sent", "");
+        scene.object->setProperty("tile", tile);
+        QVERIFY(button->isVisible() && button->isEnabled() && !toggle->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(button, "clicked"));
+        QCOMPARE(scene.engine.globalObject().property("sent").toString(), QString("switch.turn_off"));
+        tile["descriptor"] = flip;
+        scene.object->setProperty("tile", tile);
+        QVERIFY(toggle->isVisible() && toggle->isEnabled() && !button->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(toggle, "clicked"));
+        QCOMPARE(scene.engine.globalObject().property("sent").toString(), QString("switch.toggle"));
+        tile["descriptor"] = QVariantMap{};
+        scene.object->setProperty("tile", tile);
+        QVERIFY(!toggle->isEnabled() && !button->isEnabled());
+        tile["descriptor"] = QVariantMap{{"id","switch.reload"}};
+        scene.object->setProperty("tile", tile);
+        QVERIFY(!toggle->isEnabled() && !button->isEnabled());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void activeTimerCountsDownAndPausedTimerKeepsItsReportedValue() {
+        QTemporaryDir dir;
+        DesktopBackend backend(nullptr, dir.path());
+        Scene scene(backend, "widgets/homeassistant/DeviceFace.qml");
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        const auto end = QDateTime::currentDateTimeUtc().addMSecs(2500).toString(Qt::ISODateWithMs);
+        QVariantMap row{{"domain","timer"},{"state","active"},
+                        {"attributes",QVariantMap{{"remaining","0:10:00"},{"finishes_at",end}}}};
+        QVariantMap tile{{"displayRow",row},{"valueText","Active"},{"activeOnBoard",true},{"hasReading",true}};
+        scene.object->setProperty("tile", tile);
+        const auto initial = scene.object->property("headline").toString();
+        QVERIFY2(initial.startsWith("0:00:0") && initial != "0:00:00", qPrintable(initial));
+        QTRY_COMPARE_WITH_TIMEOUT(scene.object->property("headline").toString(), QString("0:00:00"), 6000);
+        row["state"] = "paused";
+        row["attributes"] = QVariantMap{{"remaining","0:00:17"}};
+        tile["displayRow"] = row;
+        scene.object->setProperty("tile", tile);
+        QCOMPARE(scene.object->property("headline").toString(), QString("0:00:17"));
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
     void compactSwitchUsesItsOwnSizeOnCreateResizeAndReload()
     {
         QTemporaryDir dir;
@@ -2230,14 +3177,14 @@ private slots:
         const auto id = scene.call("addWidget", {"HaToggle"}).toString();
         auto *card = visualChild(scene.window.contentItem(), "card-" + id);
         QVERIFY(card);
-        QCOMPARE(card->height(), 120.0);
+        QCOMPARE(card->height(), 104.0);
         scene.call("sizeSelected", {320, 20});
-        QCOMPARE(card->height(), 112.0);
+        QCOMPARE(card->height(), 88.0);
         const auto snapshot = scene.call("getWidgetsSnapshot");
         scene.call("applyWidgetsSnapshot", {snapshot});
         card = visualChild(scene.window.contentItem(), "card-" + id);
         QVERIFY(card);
-        QCOMPARE(card->height(), 112.0);
+        QCOMPARE(card->height(), 88.0);
         QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
     }
 
@@ -2317,6 +3264,17 @@ private slots:
         QTest::mouseRelease(&slider.window, Qt::LeftButton, Qt::NoModifier, at(0.80));
         QCOMPARE(committed.count(), 1);
         QCOMPARE(committed.first().first().toDouble(), dragged);
+        const auto checkReportedValue = [&](const QString &domain, const QString &field,
+                                            const QString &attribute, double reported) {
+            cover["primaryField"] = QVariantMap{{"name", field}, {"min", 0}, {"max", 100}};
+            cover["actionRow"] = QVariantMap{{"domain", domain}, {"attributes", QVariantMap{{attribute, reported}}}};
+            cover["actionContext"] = field;
+            slider.object->setProperty("tile", cover);
+            QCOMPARE(slider.object->property("reading").toDouble(), reported);
+            QTRY_COMPARE(level->property("value").toDouble(), reported);
+        };
+        checkReportedValue("cover", "tilt_position", "current_tilt_position", 68);
+        checkReportedValue("media_player", "seek_position", "media_position", 76);
         const auto checkOption = [&](const QString &domain, const QString &field,
                                      const QString &state, const QVariantMap &attributes) {
             const QStringList options{"Other","Selected"};
@@ -2346,7 +3304,31 @@ private slots:
         checkOption("fan","preset_mode","on",{{"preset_mode","Selected"}});
         checkOption("climate","hvac_mode","Selected",{});
         checkOption("input_select","option","Selected",{});
+        checkOption("remote","activity","on",{{"current_activity","Selected"}});
         QVERIFY2(slider.warnings.isEmpty(),qPrintable(slider.warnings.join('\n')));
+    }
+
+    void newLightWidgetsUseTheCompactLightHeight()
+    {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        const QVariantMap site{{"id", "home"}, {"name", "Home"}, {"enabled", true}};
+        home.setInstallations({site});
+        home.setRoute("home", "route");
+        Scene scene(backend);
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        const QVariantMap light{{"entity_id", "light.desk"}, {"domain", "light"}, {"name", "Desk light"}};
+        const auto fromMenu = scene.call("addWidget", {"HaLight"}).toString();
+        const auto fromBrowser = scene.call("addEntityWidget", {scene.engine.toScriptValue(site),
+            scene.engine.toScriptValue(light), QJSValue(), false}).toString();
+        auto *menuCard = visualChild(scene.window.contentItem(), "card-" + fromMenu);
+        auto *browserCard = visualChild(scene.window.contentItem(), "card-" + fromBrowser);
+        QVERIFY(menuCard && browserCard);
+        QCOMPARE(menuCard->height(), browserCard->height());
+        QVERIFY(menuCard->height() <= 160 && menuCard->height() >= menuCard->property("minimumCardHeight").toInt());
+        const QVariantMap thermostat{{"entity_id", "climate.radiator"}, {"domain", "climate"}};
+        QVERIFY(scene.call("initialEntityHeight", {scene.engine.toScriptValue(thermostat)}).toNumber() > menuCard->height());
     }
 
     void automaticWidgetTitleFollowsHomeUntilRenamed()
@@ -2367,6 +3349,7 @@ private slots:
         auto *card = visualChild(scene.window.contentItem(), "card-" + id);
         QVERIFY(card);
         QCOMPARE(card->property("title").toString(), "Door");
+        QVERIFY(card->height() >= scene.call("minimumCardHeight", {"HaEntity"}).toNumber());
         QTRY_COMPARE(requests.size(), 1);
         const auto subscription = requests.first()[2].toJsonObject()["id"].toString();
         auto update = [&](const QString &type, const QString &name) {
@@ -2419,6 +3402,71 @@ private slots:
         QCOMPARE(widget.object->property("statusText").toString(), QStringLiteral("Waiting for entity…"));
         nextSubscription("second", "off");
         QVERIFY2(widget.warnings.isEmpty(), qPrintable(widget.warnings.join('\n')));
+    }
+
+    void historyHoverUsesRecordedSamples()
+    {
+        QTemporaryDir dir;
+        DesktopBackend backend(nullptr, dir.path());
+        Scene scene(backend, "widgets/homeassistant/details/HistoryTile.qml",
+                    {{"width", 300}, {"height", 110}, {"showReading", false}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        auto *plot = scene.object->findChild<QQuickItem *>("historyPlot");
+        auto *label = scene.object->findChild<QQuickItem *>("historyHoverLabel");
+        QVERIFY(plot && label);
+        QVERIFY(QTest::qWaitForWindowExposed(&scene.window));
+        QTRY_VERIFY(plot->width() >= 290 && plot->height() > 0);
+        const auto setPoints = [&](const QVariantList &points) {
+            scene.object->setProperty("detailData", QVariantMap{{"points", points},
+                {"start", "2026-12-04T12:00:00Z"}, {"end", "2026-12-04T13:00:00Z"}});
+        };
+        const auto move = [&](double fraction) {
+            QTest::mouseMove(&scene.window, plot->mapToScene({plot->width() * fraction, plot->height() / 2}).toPoint());
+        };
+        const QString start = "2026-12-04T12:00:00Z", middle = "2026-12-04T12:08:00Z", end = "2026-12-04T12:59:00Z";
+        const QVariantMap first{{"time", start}, {"value", -2.5}, {"unit", "°C"}};
+        const QVariantMap second{{"time", middle}, {"value", 0}, {"unit", "°F"}};
+        const QVariantMap last{{"time", end}, {"value", "317"}};
+        const auto expected = [](const QString &value, const QString &iso) {
+            return value + " · " + QDateTime::fromString(iso, Qt::ISODate).toLocalTime().toString("HH:mm:ss");
+        };
+        setPoints({first, second, last});
+        QTest::mouseMove(&scene.window, QPoint(800, 600));
+        move(0.02);
+        QTRY_COMPARE(label->property("text").toString(), expected("-2.5 °C", start));
+        move(0.1); // Irregular sample times put zero here despite its early position in the array.
+        QTRY_COMPARE(label->property("text").toString(), expected("0 °F", middle));
+        move(0.99);
+        QTRY_COMPARE(label->property("text").toString(), expected("317", end));
+        auto *bubble = label->parentItem();
+        QVERIFY(bubble->x() >= 0 && bubble->x() + bubble->width() <= plot->width());
+        setPoints({second});
+        move(8.0 / 60);
+        QTRY_COMPARE(label->property("text").toString(), expected("0 °F", middle));
+        move(0.9);
+        QTRY_VERIFY(!label->isVisible());
+        const QVariantMap freezeC{{"time", start}, {"value", 0}, {"unit", "°C"}};
+        const QVariantMap freezeF{{"time", middle}, {"value", 32}, {"unit", "°F"}};
+        setPoints({QVariantMap{{"time", start}, {"value", 20}, {"unit", "°C"}, {"temperature_delta", true}},
+                   QVariantMap{{"time", middle}, {"value", 36}, {"unit", "°F"}, {"temperature_delta", true}},
+                   QVariantMap{{"time", end}, {"value", 20}, {"unit", "K"}, {"temperature_delta", true}}});
+        const auto margins = scene.object->property("history").value<QJSValue>().property("segments").property(0);
+        QCOMPARE(margins.property("length").toInt(), 3);
+        for (int i = 0; i < 3; ++i)
+            QCOMPARE(margins.property(i).property("y").toNumber(), 20.0);
+        setPoints({freezeC, freezeF, QVariantMap{{"time", "2026-12-04T12:11:00Z"}, {"value", QVariant()}},
+                   QVariantMap{{"time", end}, {"value", 10}, {"unit", "°C"}}});
+        const auto segments = scene.object->property("history").value<QJSValue>().property("segments");
+        QCOMPARE(segments.property("length").toInt(), 2);
+        QCOMPARE(segments.property(0).property(0).property("y").toNumber(),
+                 segments.property(0).property(1).property("y").toNumber());
+        move(0.5);
+        QTRY_VERIFY(!label->isVisible());
+        QTest::mouseMove(&scene.window, QPoint(800, 600));
+        QTRY_VERIFY(!label->isVisible());
+        setPoints({});
+        move(0.5);
+        QTRY_VERIFY(!label->isVisible());
     }
 
     void homeAssistantLightShowsStateOrReason()
@@ -3037,6 +4085,51 @@ private slots:
         QVERIFY2(widget.warnings.isEmpty(), qPrintable(widget.warnings.join('\n')));
     }
 
+    void subscriptionsRecoverWithoutDroppingLiveStateOrReplayingActions()
+    {
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id", "home"}, {"enabled", true}}});
+        home.setRoute("home", "route");
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const QVariantMap first{{"entity_id", "sensor.first"}}, second{{"entity_id", "sensor.second"}};
+        auto deliver = [&](const QString &type, const QString &id, const QString &value) {
+            const QVariantList rows{QVariantMap{{"entity_id", "sensor.first"}, {"state", value}}};
+            home.receiveMessage("home", "route", {{"type", type}, {"id", id}, {"ok", true}, {"rows", rows}});
+        };
+        home.watch("home", first);
+        QTRY_COMPARE(requests.size(), 1);
+        const auto initial = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        deliver("desktop_result", initial, "42");
+        home.watch("home", second);
+        QTRY_COMPARE(requests.size(), 1);
+        const auto missed = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        deliver("desktop_states", initial, "43");
+        QCOMPARE(home.state("home", first)["state"].toString(), QString("43"));
+
+        const auto action = home.act("home", {{"entity_id", "button.identify"}}, "button.press", {});
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(requests.takeFirst()[2].toJsonObject()["id"].toString(), action);
+        QVERIFY(home.pending_.contains(missed));
+        QVERIFY(home.pending_.contains(action));
+        home.pending_[missed].deadline = QDeadlineTimer(0);
+        home.pending_[action].deadline = QDeadlineTimer(0);
+        QTRY_COMPARE(requests.size(), 1);
+        const auto replacement = requests.takeFirst()[2].toJsonObject();
+        QCOMPARE(replacement["op"].toString(), QString("subscribe"));
+        QCOMPARE(replacement["bindings"].toArray().size(), 2);
+        const auto newId = replacement["id"].toString();
+        QVERIFY(newId != missed);
+        deliver("desktop_result", missed, "stale");
+        deliver("desktop_states", initial, "44");
+        QCOMPARE(home.state("home", first)["state"].toString(), QString("44"));
+        deliver("desktop_result", newId, "45");
+        deliver("desktop_states", initial, "stale");
+        QCOMPARE(home.state("home", first)["state"].toString(), QString("45"));
+        deliver("desktop_states", newId, "46");
+        QCOMPARE(home.state("home", first)["state"].toString(), QString("46"));
+        QVERIFY(requests.isEmpty());
+    }
+
     void automaticClimateControlsUseLiveCapabilitiesAndGrants()
     {
         QTemporaryDir dir;
@@ -3311,8 +4404,71 @@ private slots:
             QCOMPARE(query.value("op").toString(), "detail");
             QCOMPARE(query.value("kind").toString(), detail);
             QCOMPARE(query.value("binding").toObject().value("entity_id").toString(), entityId);
+            if (domain == "camera") {
+                const QString png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC";
+                home.receiveMessage("house", "route", QJsonObject{{"type", "desktop_result"}, {"id", query["id"]},
+                    {"ok", true}, {"data", QJsonObject{{"image", png}}}}.toVariantMap());
+                auto *loader = visualChild(widget.window.contentItem(), "desktopEntityDetail");
+                QVERIFY(loader);
+                auto *camera = loader->property("item").value<QObject *>();
+                QVERIFY(camera && QMetaObject::invokeMethod(camera, "reload"));
+                QTRY_COMPARE(requests.size(), 1);
+                const auto refresh = requests.takeFirst()[2].toJsonObject();
+                home.receiveMessage("house", "route", QJsonObject{{"type", "desktop_result"}, {"id", refresh["id"]},
+                    {"ok", false}, {"code", "timeout"}, {"message", "Timed out"}}.toVariantMap());
+                auto *notice = camera->findChild<QQuickItem *>("cameraStaleNotice");
+                QVERIFY(notice);
+                QTRY_VERIFY(notice->isVisible());
+                QVERIFY(!camera->property("receivedAt").toString().isEmpty());
+            }
         }
         QVERIFY2(widget.warnings.isEmpty(), qPrintable(widget.warnings.join('\n')));
+    }
+
+    void historyKeepsSamplesThroughAnOutageAndClearsOnRevocation()
+    {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id", "home"}, {"enabled", true}}});
+        home.setRoute("home", "route");
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const QVariantMap binding{{"installationId", "home"}, {"entityId", "sensor.test"}};
+        Scene widget(backend, "widgets/homeassistant/EntityWidget.qml",
+                     {{"definition", QVariantMap{{"kind", "HaGraph"}, {"body", "details/HistoryTile.qml"}}},
+                      {"board", QVariantMap{{"editing", false}}}, {"activeOnBoard", true}, {"width", 330}, {"height", 224},
+                      {"widgetSettings", QVariantMap{{"display", binding}}}});
+        QVERIFY2(widget.object, qPrintable(widget.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto id = requests.takeFirst()[2].toJsonObject().value("id");
+        QJsonObject row{{"entity_id", "sensor.test"}, {"domain", "sensor"}, {"state", "20"}, {"available", true}};
+        const auto send = [&](const QString &type) {
+            home.receiveMessage("home", "route", QJsonObject{{"type", type}, {"ok", true},
+                {"id", id}, {"rows", QJsonArray{row}}}.toVariantMap());
+        };
+        send("desktop_result");
+        QTRY_COMPARE(requests.size(), 1);
+        const auto detail = requests.takeFirst()[2].toJsonObject();
+        QCOMPARE(detail["kind"].toString(), QString("history"));
+        QJsonArray points{QJsonObject{{"time", "2026-12-10T10:00:00Z"}, {"value", 20}}};
+        home.receiveMessage("home", "route", QJsonObject{{"type", "desktop_result"}, {"ok", true},
+            {"id", detail["id"]}, {"data", QJsonObject{{"points", points}}}}.toVariantMap());
+        auto *loader = visualChild(widget.window.contentItem(), "desktopEntityBody");
+        QVERIFY(loader);
+        auto *graph = loader->property("item").value<QObject *>();
+        QVERIFY(graph);
+        const auto segments = [&] {
+            return graph->property("history").value<QJSValue>().property("segments").property("length").toInt();
+        };
+        QTRY_COMPARE(segments(), 1);
+        row["state"] = "unavailable";
+        row["available"] = false;
+        send("desktop_states");
+        QTRY_VERIFY(!widget.object->property("hasReading").toBool());
+        QCOMPARE(segments(), 1);
+        row.remove("domain");
+        send("desktop_states");
+        QTRY_COMPARE(segments(), 0);
     }
 
     void automaticAirConditionerKeepsPermissionsSeparateAcrossHomes()
@@ -3466,6 +4622,834 @@ private slots:
         QVERIFY2(feed.warnings.isEmpty(), qPrintable(feed.warnings.join('\n')));
     }
 
+    void activeScriptReviewTracksFieldsPerHome()
+    {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id","a"},{"enabled",true}},
+                               QVariantMap{{"id","b"},{"enabled",true}}});
+        home.setRoute("a", "route-a");
+        home.setRoute("b", "route-b");
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        auto properties = [](const QString &site) {
+            const QVariantMap binding{{"installationId",site},{"entityId","script.example"},
+                                      {"service","script.example"},{"variant","morning,shared"},
+                                      {"data",QVariantMap{{"shared","old default"}}}};
+            const QVariantMap definition{{"kind","HaButton"},{"control",true},{"body","controls/ButtonTile.qml"}};
+            return QVariantMap{{"definition",definition},{"board",QVariantMap{{"editing",false}}},{"activeOnBoard",true},
+                               {"widgetSettings",QVariantMap{{"action",binding}}}};
+        };
+        Scene a(backend, "widgets/homeassistant/EntityWidget.qml", properties("a"));
+        Scene b(backend, "widgets/homeassistant/EntityWidget.qml", properties("b"));
+        QVERIFY2(a.object && b.object, qPrintable(a.errors + b.errors));
+        QTRY_COMPARE(requests.size(), 2);
+        QHash<QString, QString> subscriptions;
+        for (const auto &request : requests)
+            subscriptions.insert(request[0].toString(), request[2].toJsonObject()["id"].toString());
+        requests.clear();
+        auto publish = [&](const QString &site, const QString &field, bool initial = false) {
+            QJsonArray fields;
+            if (!field.isEmpty()) {
+                fields.append(QJsonObject{{"name",field},{"type","text"},{"required",true}});
+                fields.append(QJsonObject{{"name","shared"},{"type","text"},{"required",false}});
+            }
+            const QJsonObject run{{"id","script.example"},{"fields",fields}};
+            const QJsonObject row{{"entity_id","script.example"},{"domain","script"},{"state","off"},
+                                  {"available",true},{"actions",QJsonArray{run}}};
+            home.receiveMessage(site, "route-" + site,
+                QJsonObject{{"type",initial ? "desktop_result" : "desktop_states"},{"id",subscriptions[site]},
+                            {"ok",true},{"rows",QJsonArray{row}}}.toVariantMap());
+        };
+        auto start = [](Scene &scene) {
+            const auto tile = scene.engine.newQObject(scene.object.get());
+            scene.call("run", {tile.property("descriptor"),scene.engine.newObject()});
+        };
+        auto draft = [](Scene &scene, const QString &key, const QString &value) {
+            auto review = scene.engine.newQObject(visualChild(scene.window.contentItem(), "desktopActionReviewFields"));
+            review.property("changed").callWithInstance(review, {key,value});
+        };
+        auto staged = [](Scene &scene) {
+            return scene.engine.newQObject(scene.object.get()).property("staged").toVariant().toMap();
+        };
+        publish("a","morning",true);
+        publish("b","morning",true);
+        for (auto *scene : {&a,&b}) {
+            QTRY_VERIFY(scene->object->property("canAct").toBool());
+            start(*scene);
+            QVERIFY(scene->object->property("reviewing").toBool());
+            QCOMPARE(staged(*scene)["shared"].toString(), "old default");
+            draft(*scene,"morning","coffee");
+            QCOMPARE(staged(*scene)["morning"].toString(), "coffee");
+        }
+        publish("a","morning");
+        QVERIFY(a.object->property("reviewing").toBool());
+        publish("a","evening");
+        QTRY_VERIFY(!a.object->property("reviewing").toBool());
+        QVERIFY(staged(a).isEmpty());
+        QVERIFY(b.object->property("reviewing").toBool());
+        QCOMPARE(staged(b)["morning"].toString(), "coffee");
+        start(a);
+        QVERIFY(a.object->property("reviewing").toBool());
+        QVERIFY(staged(a).isEmpty());
+        draft(a,"evening","tea");
+        a.call("submit");
+        QCOMPARE(requests.size(), 1);
+        const auto action = requests.takeFirst();
+        QCOMPARE(action[0].toString(), "a");
+        const auto sent = action[2].toJsonObject();
+        QCOMPARE(sent["data"].toObject(), QJsonObject({{"evening","tea"}}));
+        home.receiveMessage("a","route-a",QJsonObject{{"type","desktop_result"},{"id",sent["id"]},
+                            {"ok",true}}.toVariantMap());
+        publish("a","");
+        start(a);
+        QVERIFY(a.object->property("reviewing").toBool());
+        QVERIFY(requests.isEmpty());
+        a.call("submit");
+        QCOMPARE(requests.size(), 1);
+        QVERIFY(requests.first()[2].toJsonObject()["data"].toObject().isEmpty());
+        QCOMPARE(staged(b)["morning"].toString(), "coffee");
+        QVERIFY2(a.warnings.isEmpty(), qPrintable(a.warnings.join('\n')));
+        QVERIFY2(b.warnings.isEmpty(), qPrintable(b.warnings.join('\n')));
+    }
+
+    void savedButtonRechecksEntityFields_data()
+    {
+        QTest::addColumn<QString>("domain");
+        QTest::addColumn<QJsonObject>("initial");
+        QTest::addColumn<QJsonObject>("revised");
+        QTest::addColumn<QJsonValue>("saved");
+        QTest::addColumn<QJsonValue>("corrected");
+        QTest::newRow("removed-option") << QString("input_select")
+            << QJsonObject{{"options",QJsonArray{"dawn","night"}}} << QJsonObject{{"options",QJsonArray{"day","night"}}}
+            << QJsonValue("dawn") << QJsonValue("day");
+        QTest::newRow("smaller-range") << QString("input_number")
+            << QJsonObject{{"max",10}} << QJsonObject{{"max",5}} << QJsonValue(7) << QJsonValue(0);
+        QTest::newRow("shorter-text") << QString("input_text")
+            << QJsonObject{{"max_length",50}} << QJsonObject{{"max_length",3}} << QJsonValue("dawn") << QJsonValue("day");
+    }
+
+    void savedButtonRechecksEntityFields()
+    {
+        QFETCH(QString, domain);
+        QFETCH(QJsonObject, initial);
+        QFETCH(QJsonObject, revised);
+        QFETCH(QJsonValue, saved);
+        QFETCH(QJsonValue, corrected);
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        home.setRoute("home","route");
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const auto entity = domain + ".helper";
+        const bool select = domain == "input_select";
+        const auto service = domain + (select ? ".select_option" : ".set_value");
+        const QString key = select ? "option" : "value";
+        const QVariantMap binding{{"installationId","home"},{"entityId",entity},{"service",service},{"variant",key},
+                                  {"data",QVariantMap{{key,saved.toVariant()}}}};
+        const QVariantMap definition{{"kind","HaButton"},{"control",true},{"filter","button"},{"body","controls/ButtonTile.qml"}};
+        Scene scene(backend, "widgets/homeassistant/EntityWidget.qml",
+                    {{"definition",definition},{"board",QVariantMap{{"editing",false}}},{"activeOnBoard",true},
+                     {"widgetSettings",QVariantMap{{"action",binding}}}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto subscription = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        const auto tile = scene.engine.newQObject(scene.object.get());
+        auto publish = [&](QJsonObject spec, bool first) {
+            spec["type"] = domain.section('_', 1);
+            spec["name"] = key;
+            spec["required"] = true;
+            const QJsonObject action{{"id",service},{"fields",QJsonArray{spec}}};
+            const QJsonObject row{{"entity_id",entity},{"domain",domain},{"state","1"},{"available",true},
+                                  {"actions",QJsonArray{action}}};
+            home.receiveMessage("home","route",QJsonObject{{"type",first ? "desktop_result" : "desktop_states"},
+                {"id",subscription},{"ok",true},{"rows",QJsonArray{row}}}.toVariantMap());
+        };
+        auto run = [&] { scene.call("run", {tile.property("descriptor"),scene.engine.newObject()}); };
+        publish(initial,true);
+        QTRY_VERIFY(tile.property("canAct").toBool());
+        run();
+        QCOMPARE(requests.size(), 1);
+        const auto sent = requests.takeFirst()[2].toJsonObject();
+        QCOMPARE(sent["data"].toObject(), QJsonObject({{key,saved}}));
+        home.receiveMessage("home","route",QJsonObject{{"type","desktop_result"},{"id",sent["id"]},{"ok",true}}.toVariantMap());
+        publish(revised,false);
+        run();
+        QVERIFY(tile.property("reviewing").toBool());
+        QVERIFY(tile.property("staged").property(key).isUndefined());
+        QVERIFY(requests.isEmpty());
+        auto *form = visualChild(scene.window.contentItem(), "desktopActionReviewFields");
+        QVERIFY(form && form->isVisible());
+        auto review = scene.engine.newQObject(form);
+        auto edit = [&](const QJsonValue &value) {
+            review.property("changed").callWithInstance(review, {key,scene.engine.toScriptValue(value.toVariant())});
+        };
+        edit(saved);
+        QVERIFY(!tile.property("valid").toBool());
+        scene.call("submit");
+        QVERIFY(requests.isEmpty());
+        edit(corrected);
+        QVERIFY(tile.property("valid").toBool());
+        publish(initial,false);
+        QVERIFY(!tile.property("reviewing").toBool());
+        scene.call("submit");
+        QVERIFY(requests.isEmpty());
+        publish(revised,false);
+        run();
+        edit(corrected);
+        scene.call("submit");
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(requests.first()[2].toJsonObject()["data"].toObject(), QJsonObject({{key,corrected}}));
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void numericActionOnlyTracksReportedValues_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<QString>("domain");
+        QTest::newRow("script-slider") << QString("HaSlider") << QString("script");
+        QTest::newRow("script-number") << QString("HaNumber") << QString("script");
+        QTest::newRow("stateful-number") << QString("HaSlider") << QString("input_number");
+    }
+
+    void numericActionOnlyTracksReportedValues()
+    {
+        QFETCH(QString, kind);
+        QFETCH(QString, domain);
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        home.setRoute("home","route");
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const bool script = domain == "script";
+        const auto entity = domain + ".example";
+        const auto service = script ? entity : domain + ".set_value";
+        const QVariantMap binding{{"installationId","home"},{"entityId",entity},{"service",service},{"field","value"}};
+        const QVariantMap definition{{"kind",kind},{"control",true},{"filter","slider"},{"body","controls/SliderTile.qml"}};
+        Scene scene(backend, "widgets/homeassistant/EntityWidget.qml",
+                    {{"definition",definition},{"board",QVariantMap{{"editing",false}}},{"activeOnBoard",true},
+                     {"widgetSettings",QVariantMap{{"action",binding}}}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto subscription = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        const QJsonObject field{{"name","value"},{"type","number"},{"required",true},{"min",0},{"max",10}};
+        const QJsonObject descriptor{{"id",service},{"fields",QJsonArray{field}}};
+        const QJsonObject row{{"entity_id",entity},{"domain",domain},{"state",script ? "off" : "2"},
+                              {"available",true},{"actions",QJsonArray{descriptor}}};
+        home.receiveMessage("home","route",QJsonObject{{"type","desktop_result"},{"id",subscription},
+                            {"ok",true},{"rows",QJsonArray{row}}}.toVariantMap());
+        const auto tile = scene.engine.newQObject(scene.object.get());
+        QTRY_VERIFY(tile.property("canAct").toBool());
+        const auto action = tile.property("descriptor");
+        scene.call("run", {action,scene.engine.toScriptValue(QVariantMap{{"value",7}})});
+        QCOMPARE(requests.size(), 1);
+        const auto sent = requests.takeFirst()[2].toJsonObject();
+        QCOMPARE(sent["data"].toObject(), QJsonObject({{"value",7}}));
+        home.receiveMessage("home","route",QJsonObject{{"type","desktop_result"},{"id",sent["id"]},
+                            {"ok",true},{"message","Accepted"}}.toVariantMap());
+        // An untracked dispatch cannot time out later. Stateful sliders keep
+        // their pending value until the updated reading arrives.
+        QCOMPARE(scene.call("previewValue", {action,"value",2}).toInt(), script ? 2 : 7);
+        QCOMPARE(tile.property("feedback").toString().isEmpty(), !script);
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void optionalActionEditorsRejectInvalidDrafts()
+    {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        home.setRoute("home","route");
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const QVariantMap binding{{"installationId","home"},{"entityId","script.scene"}};
+        const QVariantMap definition{{"kind","HaEntity"},{"control",true}};
+        Scene scene(backend, "widgets/homeassistant/EntityWidget.qml",
+                    {{"definition",definition},{"board",QVariantMap{{"editing",false}}},{"activeOnBoard",true},
+                     {"widgetSettings",QVariantMap{{"display",binding}}}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto subscription = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        const QJsonArray fields{
+            QJsonObject{{"name","level"},{"type","number"},{"required",false},{"min",0},{"max",5}},
+            QJsonObject{{"name","constructor"},{"type","text"},{"required",false}},
+            QJsonObject{{"name","toString"},{"type","text"},{"required",false}},
+            QJsonObject{{"name","__proto__"},{"type","text"},{"required",false}},
+            QJsonObject{{"name","colour"},{"type","color"},{"required",false}}};
+        const QJsonObject action{{"id","script.scene"},{"fields",fields}};
+        const QJsonObject row{{"entity_id","script.scene"},{"domain","script"},{"state","off"},
+                              {"available",true},{"actions",QJsonArray{action}}};
+        home.receiveMessage("home","route",QJsonObject{{"type","desktop_result"},{"id",subscription},
+                            {"ok",true},{"rows",QJsonArray{row}}}.toVariantMap());
+        QTRY_VERIFY(scene.object->property("canAct").toBool());
+        QVERIFY(scene.call("runEntityAction",{scene.engine.toScriptValue(action.toVariantMap()),
+                                             scene.engine.newObject(),true}).toBool());
+        auto *level = visualChild(scene.window.contentItem(),"desktopActionInput-level");
+        auto *colour = visualChild(scene.window.contentItem(),"desktopActionInput-colour");
+        QVERIFY(level && colour);
+        level->forceActiveFocus();
+        QTest::keyClick(&scene.window, Qt::Key_8);
+        QVERIFY(!scene.object->property("valid").toBool());
+        scene.call("submit");
+        QVERIFY(requests.isEmpty());
+        QTest::keyClick(&scene.window, Qt::Key_Backspace);
+        QVERIFY(scene.object->property("valid").toBool());
+        QTest::keyClick(&scene.window, Qt::Key_0);
+        colour->forceActiveFocus();
+        colour->setProperty("text","#ff");
+        QVERIFY(QMetaObject::invokeMethod(colour,"textEdited"));
+        QVERIFY(!scene.object->property("valid").toBool());
+        scene.call("submit");
+        QVERIFY(requests.isEmpty());
+        colour->setProperty("text","#00ff33");
+        QVERIFY(QMetaObject::invokeMethod(colour,"textEdited"));
+        scene.call("submit");
+        QCOMPARE(requests.size(),1);
+        const QJsonObject expected{{"level",0},{"colour",QJsonArray{0,255,51}}};
+        QCOMPARE(requests.first()[2].toJsonObject()["data"].toObject(),expected);
+        const auto sent = requests.takeFirst()[2].toJsonObject();
+        home.receiveMessage("home","route",{{"type","desktop_result"},{"id",sent["id"].toString()},{"ok",true}});
+        QVERIFY(scene.call("runEntityAction",{scene.engine.toScriptValue(action.toVariantMap()),
+                                             scene.engine.newObject(),true}).toBool());
+        auto *review = visualChild(scene.window.contentItem(),"desktopActionReviewFields");
+        QVERIFY(review);
+        auto api = scene.engine.newQObject(review);
+        QJsonObject supplied;
+        for (const QString name : {QString("constructor"),QString("toString"),QString("__proto__")}) {
+            api.property("changed").callWithInstance(api,{name,"provided"});
+            supplied.insert(name,"provided");
+        }
+        scene.call("submit");
+        QCOMPARE(requests.size(),1);
+        QCOMPARE(requests.first()[2].toJsonObject()["data"].toObject(),supplied);
+        QVERIFY2(scene.warnings.isEmpty(),qPrintable(scene.warnings.join('\n')));
+
+        Scene defaults(backend,"widgets/homeassistant/ActionFields.qml",
+                       {{"fields",fields.toVariantList()},{"values",QVariantMap{{"level",3}}}});
+        QVERIFY2(defaults.object,qPrintable(defaults.errors));
+        QSignalSpy changed(defaults.object.get(),SIGNAL(changed(QString,QVariant)));
+        QVERIFY(changed.isValid());
+        auto *input = visualChild(defaults.window.contentItem(),"desktopActionInput-level");
+        QVERIFY(input);
+        input->forceActiveFocus();
+        input->setProperty("text","8");
+        QVERIFY(QMetaObject::invokeMethod(input,"textEdited"));
+        QVERIFY(QMetaObject::invokeMethod(input,"editingFinished"));
+        QVERIFY(changed.isEmpty());
+        input->setProperty("text","0");
+        QVERIFY(QMetaObject::invokeMethod(input,"textEdited"));
+        QVERIFY(QMetaObject::invokeMethod(input,"editingFinished"));
+        QCOMPARE(changed.size(),1);
+        QCOMPARE(changed.first()[1].toInt(),0);
+        QVERIFY2(defaults.warnings.isEmpty(),qPrintable(defaults.warnings.join('\n')));
+    }
+
+    void namedScriptInputsPreservePropertyNames_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<QString>("name");
+        QTest::newRow("constructor-text") << QString("HaText") << QString("constructor");
+        QTest::newRow("toString-text") << QString("HaText") << QString("toString");
+        QTest::newRow("proto-text") << QString("HaText") << QString("__proto__");
+        QTest::newRow("proto-selector") << QString("HaSelect") << QString("__proto__");
+        QTest::newRow("proto-slider") << QString("HaSlider") << QString("__proto__");
+        QTest::newRow("ordinary-selector") << QString("HaSelect") << QString("mode");
+    }
+
+    void namedScriptInputsPreservePropertyNames()
+    {
+        QFETCH(QString, kind);
+        QFETCH(QString, name);
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        home.setRoute("home","route");
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const bool select = kind == "HaSelect", slider = kind == "HaSlider";
+        const QString service = "script.scene";
+        const QVariantMap binding{{"installationId","home"},{"entityId",service},{"service",service},
+                                  {"variant",name},{"field",name}};
+        const QVariantMap definition{{"kind",kind},{"control",true},
+            {"filter",select ? "selector" : slider ? "slider" : "text"},
+            {"body",select ? "controls/SelectTile.qml" : slider ? "controls/SliderTile.qml" : "controls/InputTile.qml"}};
+        Scene scene(backend, "widgets/homeassistant/EntityWidget.qml",
+                    {{"definition",definition},{"board",QVariantMap{{"editing",false}}},{"activeOnBoard",true},
+                     {"widgetSettings",QVariantMap{{"action",binding}}}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto subscription = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        QJsonObject field{{"name",name},{"type",select ? "select" : slider ? "number" : "text"},{"required",false}};
+        if (select) field["options"] = QJsonArray{"other","provided"};
+        const QJsonObject action{{"id",service},{"fields",QJsonArray{field}}};
+        const QJsonObject row{{"entity_id",service},{"domain","script"},{"state","off"},
+                              {"available",true},{"actions",QJsonArray{action}}};
+        home.receiveMessage("home","route",QJsonObject{{"type","desktop_result"},{"id",subscription},
+            {"ok",true},{"rows",QJsonArray{row}}}.toVariantMap());
+        QTRY_VERIFY(scene.object->property("canAct").toBool());
+        auto child = [&](const QString &id) { return visualChild(scene.window.contentItem(), id); };
+        if (select) {
+            auto *choice = child("desktopEntityChoice");
+            QVERIFY(choice && choice->isEnabled());
+            QCOMPARE(choice->property("currentIndex").toInt(), -1);
+            QVERIFY(QMetaObject::invokeMethod(choice, "activated", Q_ARG(int, 1)));
+        } else if (slider) {
+            auto *level = child("desktopEntitySlider");
+            QVERIFY(level && level->isEnabled());
+            QVERIFY(QMetaObject::invokeMethod(level, "committed", Q_ARG(double, 7.0)));
+        } else {
+            auto *input = child("desktopActionInput-" + name);
+            auto *apply = child("desktopNamedInputApply");
+            QVERIFY(input && apply);
+            QCOMPARE(input->property("text").toString(), QString());
+            QVERIFY(!apply->isEnabled());
+            input->forceActiveFocus();
+            input->setProperty("text", "provided");
+            QVERIFY(QMetaObject::invokeMethod(input, "textEdited"));
+            QVERIFY(apply->isEnabled());
+            QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        }
+        QCOMPARE(requests.size(), 1);
+        const QJsonObject expected{{name, slider ? QJsonValue(7) : QJsonValue("provided")}};
+        QCOMPARE(requests.first()[2].toJsonObject()["data"].toObject(), expected);
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void conflictingActionInputsOpenReview_data()
+    {
+        QTest::addColumn<bool>("light");
+        QTest::addColumn<QVariantMap>("saved");
+        QTest::addColumn<QVariantMap>("live");
+        const QVariantList red{255,0,0};
+        QTest::newRow("saved-light") << true << QVariantMap{{"rgb_color",red},{"color_temp_kelvin",3000}} << QVariantMap{};
+        QTest::newRow("light-template") << true << QVariantMap{{"rgb_color","{{ '[255, 0, 0]' }}"}}
+                                        << QVariantMap{{"color_temp_kelvin",3000}};
+        QTest::newRow("saved-range") << false << QVariantMap{{"target_temp_low",25},{"target_temp_high",20}} << QVariantMap{};
+        QTest::newRow("live-range") << false << QVariantMap{{"target_temp_high",20}} << QVariantMap{{"target_temp_low",25}};
+        QTest::newRow("missing-bound") << false << QVariantMap{{"target_temp_high",20}} << QVariantMap{};
+    }
+
+    void conflictingActionInputsOpenReview()
+    {
+        QFETCH(bool, light);
+        QFETCH(QVariantMap, saved);
+        QFETCH(QVariantMap, live);
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr,dir.path(),&home);
+        home.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        home.setRoute("home","route");
+        home.receiveMessage("home","route",{{"type","desktop_ready"},{"widget_templates",true}});
+        QSignalSpy requests(&home,&DesktopHomeAssistant::request);
+        const QString domain = light ? "light" : "climate";
+        const QString service = light ? "light.turn_on" : "climate.set_temperature_range";
+        const QString first = light ? "rgb_color" : "target_temp_low";
+        const QString second = light ? "color_temp_kelvin" : "target_temp_high";
+        const QVariantMap binding{{"installationId","home"},{"entityId",domain + ".desk"},{"service",service},
+                                  {"variant",first + "," + second},{"data",saved}};
+        Scene scene(backend,"widgets/homeassistant/EntityWidget.qml",
+                    {{"definition",QVariantMap{{"kind","HaButton"},{"control",true},{"body","controls/ButtonTile.qml"}}},
+                     {"board",QVariantMap{{"editing",false}}},{"activeOnBoard",true},
+                     {"widgetSettings",QVariantMap{{"action",binding}}}});
+        QVERIFY2(scene.object,qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(),1);
+        const auto subscription = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        const QJsonArray fields{QJsonObject{{"name",first},{"type",light ? "color" : "number"},{"required",!light}},
+                                QJsonObject{{"name",second},{"type","number"},{"required",!light}}};
+        const QJsonObject action{{"id",service},{"fields",fields}};
+        const QJsonObject row{{"entity_id",domain + ".desk"},{"domain",domain},{"state","on"},
+                              {"available",true},{"actions",QJsonArray{action}}};
+        home.receiveMessage("home","route",QJsonObject{{"type","desktop_result"},{"id",subscription},
+                            {"ok",true},{"rows",QJsonArray{row}}}.toVariantMap());
+        const auto tile = scene.engine.newQObject(scene.object.get());
+        QTRY_VERIFY(tile.property("canAct").toBool());
+        scene.call("run",{tile.property("descriptor"),scene.engine.toScriptValue(live)});
+        QVERIFY(tile.property("reviewing").toBool());
+        QVERIFY(!tile.property("valid").toBool());
+        QVERIFY(visualChild(scene.window.contentItem(),"desktopActionInput-" + first));
+        QVERIFY(visualChild(scene.window.contentItem(),"desktopActionInput-" + second));
+        auto *review = visualChild(scene.window.contentItem(),"desktopActionReviewFields");
+        QVERIFY(review);
+        auto api = scene.engine.newQObject(review);
+        if (!light)
+            api.property("changed").callWithInstance(api,{first,25});
+        QVERIFY(!tile.property("inputConflict").toString().isEmpty());
+        scene.call("submit");
+        QVERIFY(requests.isEmpty());
+        // Omitting one optional colour mode and equal temperature bounds are both valid.
+        api.property("changed").callWithInstance(api,{first,light ? QJSValue(QJSValue::UndefinedValue) : QJSValue(20)});
+        QVERIFY(tile.property("valid").toBool());
+        scene.call("submit");
+        QCOMPARE(requests.size(),1);
+        const auto sent = requests.first()[2].toJsonObject();
+        QVERIFY(!sent.contains("templates"));
+        const auto expected = light ? QJsonObject{{second,3000}} : QJsonObject{{first,20},{second,20}};
+        QCOMPARE(sent["data"].toObject(),expected);
+        QVERIFY2(scene.warnings.isEmpty(),qPrintable(scene.warnings.join('\n')));
+    }
+
+    void actionRangeTemplatePreviewChecksBothBounds()
+    {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr,dir.path(),&home);
+        home.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        home.setRoute("home","route");
+        home.receiveMessage("home","route",{{"type","desktop_ready"},{"widget_templates",true}});
+        QSignalSpy requests(&home,&DesktopHomeAssistant::request);
+        const QString low = "{{ states('sensor.low') }}", high = "{{ states('sensor.high') }}";
+        const QVariantList fields{QVariantMap{{"name","target_temp_low"},{"type","number"}},
+                                  QVariantMap{{"name","target_temp_high"},{"type","number"}}};
+        Scene scene(backend,"widgets/homeassistant/ActionFields.qml",
+                    {{"templateBridge",QVariant::fromValue(&home)},{"templateHome","home"},
+                     {"service","climate.set_temperature_range"},{"fields",fields},
+                     {"values",QVariantMap{{"target_temp_low",low},{"target_temp_high",high}}}});
+        QVERIFY2(scene.object,qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(),1);
+        const auto subscription = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        auto result = [&](const QString &source, const QString &value) {
+            return QVariantMap{{"template_id",home.bindingKey({{"template",source}})},{"state",value},{"available",true}};
+        };
+        home.receiveMessage("home","route",{{"type","desktop_result"},{"id",subscription},{"ok",true},
+                            {"rows",QVariantList{result(low,"25"),result(high,"20")}}});
+        QTRY_VERIFY(!scene.object->property("previewConflict").toString().isEmpty());
+        home.receiveMessage("home","route",{{"type","desktop_states"},{"id",subscription},
+                            {"rows",QVariantList{result(low,"20")}}});
+        QTRY_VERIFY(scene.object->property("previewConflict").toString().isEmpty());
+        QVERIFY2(scene.warnings.isEmpty(),qPrintable(scene.warnings.join('\n')));
+    }
+
+    void automaticInputUsesActionContract_data()
+    {
+        QTest::addColumn<QString>("domain");
+        QTest::addColumn<QString>("invalid");
+        QTest::addColumn<QString>("valid");
+        QTest::newRow("date") << QString("date") << QString("2025-02-29") << QString("2026-W53-1");
+        QTest::newRow("time") << QString("time") << QString("29:00") << QString("16:20:00+01:00");
+        QTest::newRow("time-offset-seconds") << QString("time") << QString("12:34:00+05:3015") << QString("12:34:00+05:30:15");
+        QTest::newRow("datetime-lowercase-t") << QString("datetime") << QString("2025-02-29t12:30:00Z")
+                                              << QString("2025-12-12t12:30:00Z");
+        QTest::newRow("unicode") << QString("input_text") << QString("abc") << QStringLiteral("\U0001F600a");
+    }
+
+    void automaticInputUsesActionContract()
+    {
+        QFETCH(QString,domain);
+        QFETCH(QString,invalid);
+        QFETCH(QString,valid);
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr,dir.path(),&home);
+        home.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        home.setRoute("home","route");
+        QSignalSpy requests(&home,&DesktopHomeAssistant::request);
+        const auto entity = domain + ".example", service = domain + ".set_value";
+        const QVariantMap binding{{"installationId","home"},{"entityId",entity}};
+        Scene scene(backend,"widgets/homeassistant/EntityWidget.qml",
+                    {{"definition",QVariantMap{{"kind","HaEntity"},{"control",true}}},
+                     {"board",QVariantMap{{"editing",false}}},{"activeOnBoard",true},
+                     {"widgetSettings",QVariantMap{{"display",binding}}}});
+        QVERIFY2(scene.object,qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(),1);
+        const auto subscription = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        QJsonObject field{{"name","value"},{"type",domain},{"required",true}};
+        if (domain == "input_text") {
+            field["type"] = "text";
+            field["max_length"] = 2;
+        }
+        const QJsonObject descriptor{{"id",service},{"fields",QJsonArray{field}}};
+        const QJsonObject row{{"entity_id",entity},{"domain",domain},{"state","unknown"},
+                              {"available",true},{"actions",QJsonArray{descriptor}}};
+        home.receiveMessage("home","route",QJsonObject{{"type","desktop_result"},{"id",subscription},
+                            {"ok",true},{"rows",QJsonArray{row}}}.toVariantMap());
+        QQuickItem *input = nullptr;
+        QTRY_VERIFY((input = visualChild(scene.window.contentItem(),"desktopActionInput-value")));
+        auto *apply = visualChild(scene.window.contentItem(),"desktopApply-" + service);
+        QVERIFY(apply);
+        input->forceActiveFocus();
+        input->setProperty("text",invalid);
+        QVERIFY(QMetaObject::invokeMethod(input,"textEdited"));
+        QVERIFY(!apply->isEnabled());
+        input->setProperty("text",valid);
+        QCOMPARE(input->property("text").toString(),valid);
+        QVERIFY(QMetaObject::invokeMethod(input,"textEdited"));
+        QVERIFY(apply->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(apply,"clicked"));
+        QCOMPARE(requests.size(),1);
+        QCOMPARE(requests.first()[2].toJsonObject()["data"].toObject()["value"].toString(),valid);
+        QVERIFY2(scene.warnings.isEmpty(),qPrintable(scene.warnings.join('\n')));
+    }
+
+    void actionTemplatePreviewUsesFieldContract()
+    {
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQml
+            import "widgets/homeassistant/Bindings.js" as Bindings
+            QtObject {
+                function valid(type, text) { return Bindings.validActionResult({type: type}, text); }
+            })", QUrl(WHAT_DESKTOP_QML_URL "TemplateProbe.qml"));
+        std::unique_ptr<QObject> object(component.create());
+        QVERIFY2(object, qPrintable(component.errorString()));
+        const auto probe = engine.newQObject(object.get());
+        auto valid = [&](const QString &type, const QString &value) {
+            return probe.property("valid").callWithInstance(probe, {type,value}).toBool();
+        };
+        QVERIFY(valid("date","2024-02-29"));
+        QVERIFY(!valid("date","2025-02-29"));
+        QVERIFY(valid("time","23:59:59"));
+        QVERIFY(valid("time","12:34:00+05:30:15.5"));
+        QVERIFY(valid("time","12:34:00-053015"));
+        QVERIFY(!valid("time","12:34:00+05:3015"));
+        QVERIFY(!valid("time","12:34:00-24:00:00"));
+        QVERIFY(!valid("time","99:99"));
+        QVERIFY(valid("datetime","2026-12-11T16:20:00+01:00"));
+        QVERIFY(valid("datetime","2025-12-12t12:30:00Z"));
+        QVERIFY(valid("datetime","2025-12-12T12:30:00+00:00:00"));
+        QVERIFY(!valid("datetime","2025-12-12t29:00:00Z"));
+        QVERIFY(!valid("datetime","2026-12-11 29:00"));
+        QVERIFY(valid("number","1.6e1"));
+        QVERIFY(!valid("number","0x10"));
+        QVERIFY(valid("color","[255, 0, 0]"));
+        QVERIFY(!valid("color","[255.0, 0, 0]"));
+        QVERIFY(!valid("color","[1e2, 0, 0]"));
+        QVERIFY(!valid("color","[256, 0, 0]"));
+    }
+
+    void namedScriptRechecksSavedValuesAndLiveDrafts()
+    {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        home.setRoute("home", "route");
+        home.receiveMessage("home", "route", {{"type","desktop_ready"},{"widget_templates",true}});
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const QString source = "{{ states('sensor.scene') }}";
+        const QVariantMap data{{"mode","dawn"},{"level",8},{"active",false},{"other",source}};
+        const QVariantMap binding{{"installationId","home"},{"entityId","script.scene"},{"service","script.scene"},
+                                  {"variant","mode,level,active,other"},{"data",data}};
+        const QVariantMap definition{{"kind","HaButton"},{"control",true},{"body","controls/ButtonTile.qml"}};
+        Scene scene(backend, "widgets/homeassistant/EntityWidget.qml",
+                    {{"definition",definition},{"board",QVariantMap{{"editing",false}}},{"activeOnBoard",true},
+                     {"widgetSettings",QVariantMap{{"action",binding}}}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto subscription = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        const auto tile = scene.engine.newQObject(scene.object.get());
+        auto publish = [&](const QString &choice, int maximum, bool granted = true, bool initial = false) {
+            const QJsonArray fields{
+                QJsonObject{{"name","mode"},{"type","select"},{"required",true},{"options",QJsonArray{choice,"night"}}},
+                QJsonObject{{"name","level"},{"type","number"},{"required",false},{"min",0},{"max",maximum}},
+                QJsonObject{{"name","active"},{"type","boolean"},{"required",true}},
+                QJsonObject{{"name","other"},{"type","select"},{"required",true},{"options",QJsonArray{"night"}}}};
+            const QJsonArray actions{QJsonObject{{"id","script.scene"},{"fields",fields}}};
+            const QJsonObject row{{"entity_id","script.scene"},{"domain","script"},{"state","off"},{"available",true},
+                                  {"actions",granted ? actions : QJsonArray{}},{"capabilities",actions}};
+            home.receiveMessage("home","route",
+                QJsonObject{{"type",initial ? "desktop_result" : "desktop_states"},{"id",subscription},
+                            {"ok",true},{"rows",QJsonArray{row}}}.toVariantMap());
+        };
+        auto start = [&] { scene.call("run", {tile.property("descriptor"),scene.engine.newObject()}); };
+        auto draft = [&](QString key, QJSValue value) {
+            auto review = scene.engine.newQObject(visualChild(scene.window.contentItem(), "desktopActionReviewFields"));
+            review.property("changed").callWithInstance(review, {key,value});
+        };
+        auto sent = [&] {
+            const auto request = requests.takeFirst()[2].toJsonObject();
+            home.receiveMessage("home","route",QJsonObject{{"type","desktop_result"},{"id",request["id"]},
+                                {"ok",true}}.toVariantMap());
+            return request;
+        };
+        publish("dawn",10,true,true);
+        QTRY_VERIFY(tile.property("canAct").toBool());
+        start();
+        QCOMPARE(requests.size(), 1);
+        const auto original = sent();
+        QCOMPARE(original["data"].toObject(), QJsonObject({{"mode","dawn"},{"level",8},{"active",false}}));
+        QCOMPARE(original["templates"].toObject(), QJsonObject({{"other",source}}));
+
+        publish("day",10);
+        start();
+        QVERIFY(tile.property("reviewing").toBool());
+        QVERIFY(tile.property("staged").property("mode").isUndefined());
+        QCOMPARE(tile.property("staged").property("level").toInt(), 8);
+        QVERIFY(!tile.property("valid").toBool());
+        draft("mode","dawn");
+        scene.call("submit");
+        QVERIFY(requests.isEmpty());
+        draft("mode","day");
+        QVERIFY(tile.property("valid").toBool());
+        publish("dawn",5);
+        QVERIFY(!tile.property("reviewing").toBool());
+        scene.call("submit");
+        QVERIFY(requests.isEmpty());
+
+        start();
+        QVERIFY(tile.property("reviewing").toBool());
+        QVERIFY(tile.property("staged").property("level").isUndefined());
+        QCOMPARE(tile.property("staged").property("mode").toString(), "dawn");
+        draft("level",8);
+        scene.call("submit");
+        QVERIFY(requests.isEmpty());
+        draft("level",0);
+        scene.call("submit");
+        QCOMPARE(requests.size(), 1);
+        const auto corrected = sent();
+        QCOMPARE(corrected["data"].toObject(), QJsonObject({{"mode","dawn"},{"level",0},{"active",false}}));
+        QCOMPARE(corrected["templates"].toObject(), QJsonObject({{"other",source}}));
+        start();
+        QVERIFY(tile.property("reviewing").toBool());
+        publish("day",5,false);
+        QVERIFY(!tile.property("canAct").toBool());
+        QVERIFY(!tile.property("reviewing").toBool());
+        start();
+        scene.call("submit");
+        QVERIFY(requests.isEmpty());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void namedScriptInvalidLiveInputOpensReview_data()
+    {
+        QTest::addColumn<bool>("slider");
+        QTest::addColumn<bool>("required");
+        QTest::newRow("slider-changed-to-choice") << true << true;
+        QTest::newRow("slider-changed-to-optional-choice") << true << false;
+        QTest::newRow("invalid-date") << false << true;
+        QTest::newRow("invalid-optional-date") << false << false;
+    }
+
+    void namedScriptInvalidLiveInputOpensReview()
+    {
+        QFETCH(bool, slider);
+        QFETCH(bool, required);
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        home.setRoute("home","route");
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const QVariantMap binding{{"installationId","home"},{"entityId","script.scene"},{"service","script.scene"},
+                                  {"variant","mode"},{"field","mode"}};
+        const QVariantMap definition{{"kind",slider ? "HaSlider" : "HaDate"},{"control",true},
+                                     {"filter",slider ? "slider" : "date"},
+                                     {"body",slider ? "controls/SliderTile.qml" : "controls/InputTile.qml"}};
+        Scene scene(backend, "widgets/homeassistant/EntityWidget.qml",
+                    {{"definition",definition},{"board",QVariantMap{{"editing",false}}},{"activeOnBoard",true},
+                     {"widgetSettings",QVariantMap{{"action",binding}}}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto subscription = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        QVERIFY(!subscription.isEmpty());
+        const auto tile = scene.engine.newQObject(scene.object.get());
+        auto publish = [&](QJsonObject field, bool initial) {
+            field["name"] = "mode";
+            field["required"] = required;
+            const QJsonObject action{{"id","script.scene"},{"fields",QJsonArray{field}}};
+            const QJsonObject row{{"entity_id","script.scene"},{"domain","script"},{"state","off"},
+                                  {"available",true},{"actions",QJsonArray{action}}};
+            home.receiveMessage("home","route",
+                QJsonObject{{"type",initial ? "desktop_result" : "desktop_states"},{"id",subscription},
+                            {"ok",true},{"rows",QJsonArray{row}}}.toVariantMap());
+        };
+        publish({{"type",slider ? "number" : "date"}},true);
+        QTRY_VERIFY(tile.property("canAct").toBool());
+        if (slider) {
+            QCOMPARE(tile.property("bodyPath").toString(), "controls/SliderTile.qml");
+            publish({{"type","select"},{"options",QJsonArray{"low","high"}}},false);
+            QCOMPARE(tile.property("bodyPath").toString(), "controls/ButtonTile.qml");
+            QVERIFY(tile.property("primaryField").property("name").isUndefined());
+            // A pending slider commit can still carry the old numeric value.
+            scene.call("run", {tile.property("descriptor"),scene.engine.toScriptValue(QVariantMap{{"mode",7}})});
+        } else {
+            auto *form = visualChild(scene.window.contentItem(),"desktopNamedInputFields");
+            auto *apply = visualChild(scene.window.contentItem(),"desktopNamedInputApply");
+            QVERIFY(form && apply);
+            auto input = scene.engine.newQObject(form);
+            input.property("changed").callWithInstance(input, {"mode","2025-02-29"});
+            QVERIFY(apply->isEnabled());
+            QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        }
+        QVERIFY(tile.property("reviewing").toBool());
+        QVERIFY(!tile.property("valid").toBool());
+        QVERIFY(!tile.property("actionStatus").toString().isEmpty());
+        scene.call("submit");
+        QVERIFY(requests.isEmpty());
+        auto *form = visualChild(scene.window.contentItem(), "desktopActionReviewFields");
+        QVERIFY(form && form->isVisible());
+        auto review = scene.engine.newQObject(form);
+        QCOMPARE(review.property("fields").property(0).property("name").toString(), "mode");
+        if (!slider) {
+            review.property("changed").callWithInstance(review, {"mode","2025-W53-1"});
+            QVERIFY(!tile.property("valid").toBool());
+            review.property("changed").callWithInstance(review, {"mode","2026-W53-1"});
+            QVERIFY(tile.property("valid").toBool());
+        }
+        const QString corrected = slider ? "high" : "2025-02-28";
+        review.property("changed").callWithInstance(review, {"mode",corrected});
+        QVERIFY(tile.property("valid").toBool());
+        scene.call("submit");
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(requests.first()[2].toJsonObject()["data"].toObject(), QJsonObject({{"mode",corrected}}));
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void namedDateTimeReviewKeepsDraft()
+    {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        home.setRoute("home", "route");
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const QString entity = "input_datetime.example", service = "input_datetime.set_datetime";
+        const QVariantMap binding{{"installationId","home"},{"entityId",entity},{"service",service},{"field","date"}};
+        const QVariantMap definition{{"kind","HaDate"},{"control",true},{"body","controls/InputTile.qml"}};
+        Scene scene(backend, "widgets/homeassistant/EntityWidget.qml",
+                    {{"definition", definition}, {"board", QVariantMap{{"editing",false}}}, {"activeOnBoard",true},
+                     {"widgetSettings", QVariantMap{{"display",binding},{"action",binding}}}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto subscription = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        const QJsonArray fields{QJsonObject{{"name","date"},{"type","date"},{"required",true}},
+                                QJsonObject{{"name","time"},{"type","time"},{"required",true}}};
+        const QJsonObject descriptor{{"id",service},{"fields",fields}};
+        const QJsonObject row{{"entity_id",entity},{"domain","input_datetime"},{"state","2026-01-01 09:30:00"},
+                              {"available",true},{"actions",QJsonArray{descriptor}}};
+        home.receiveMessage("home", "route", QJsonObject{{"type","desktop_result"},{"id",subscription},
+                            {"ok",true},{"rows",QJsonArray{row}}}.toVariantMap());
+        auto item = [&](const QString &name) { return visualChild(scene.window.contentItem(), name); };
+        QTRY_VERIFY(item("desktopNamedInputFields"));
+        auto form = scene.engine.newQObject(item("desktopNamedInputFields"));
+        form.property("changed").callWithInstance(form, {"date","2026-05-06"});
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            QCOMPARE(form.property("values").property("date").toString(), "2026-05-06");
+            auto *apply = item("desktopNamedInputApply");
+            QVERIFY(apply && apply->isEnabled());
+            QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+            QVERIFY(scene.object->property("reviewing").toBool());
+            QVERIFY(requests.isEmpty());
+            if (!attempt) {
+                scene.call("resetInput");
+                continue;
+            }
+            QTRY_VERIFY(item("desktopActionReviewFields"));
+            auto review = scene.engine.newQObject(item("desktopActionReviewFields"));
+            review.property("changed").callWithInstance(review, {"time","10:20:00"});
+            scene.call("submit");
+            QCOMPARE(requests.size(), 1);
+            const auto action = requests.takeFirst()[2].toJsonObject();
+            QCOMPARE(action["data"].toObject(), QJsonObject({{"date","2026-05-06"},{"time","10:20:00"}}));
+            home.receiveMessage("home", "route", QJsonObject{{"type","desktop_result"},{"id",action["id"]},
+                                {"ok",attempt == 2}}.toVariantMap());
+        }
+        QVERIFY(item("desktopNamedInputApply") && !item("desktopNamedInputApply")->isEnabled());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
     void namedInputShowsLiveStateAfterApply_data()
     {
         QTest::addColumn<QString>("domain");
@@ -3473,6 +5457,7 @@ private slots:
         QTest::newRow("number") << QStringLiteral("number") << false;
         QTest::newRow("empty-text") << QStringLiteral("input_text") << false;
         QTest::newRow("automatic-text") << QStringLiteral("input_text") << true;
+        QTest::newRow("automatic-box") << QStringLiteral("number") << true;
     }
 
     void namedInputShowsLiveStateAfterApply()
@@ -3498,9 +5483,10 @@ private slots:
                      {"widgetSettings", QVariantMap{{"display",binding},{"action",binding}}}});
         QVERIFY2(scene.object, qPrintable(scene.errors));
         QTRY_COMPARE(requests.size(), 1);
-        const auto subscription = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        auto subscription = requests.takeFirst()[2].toJsonObject()["id"].toString();
         const auto reading = [&](const QString &type, const QString &value) {
             const QJsonObject row{{"entity_id",entity},{"domain",domain},{"state",value},{"available",true},
+                                  {"attributes", QJsonObject{{"mode", number ? "box" : "text"}}},
                                   {"actions",QJsonArray{descriptor}}};
             home.receiveMessage("home", "route", QJsonObject{{"type", type},{"id",subscription},
                                 {"ok",true},{"rows",QJsonArray{row}}}.toVariantMap());
@@ -3510,13 +5496,32 @@ private slots:
         QTRY_VERIFY((form = visualChild(scene.window.contentItem(), automatic ? "desktopEntityInputFields" : "desktopNamedInputFields")));
         auto *apply = visualChild(scene.window.contentItem(), automatic ? "desktopApply-" + service : QStringLiteral("desktopNamedInputApply"));
         QVERIFY(apply);
-        const auto jsForm = scene.engine.newQObject(form);
+        auto jsForm = scene.engine.newQObject(form);
         auto values = [&] { return jsForm.property("values").property("value").toString(); };
         QCOMPARE(values(), "8");
         jsForm.property("changed").callWithInstance(jsForm, {"value", number ? QJSValue(5) : QJSValue()});
         QVERIFY(apply->isEnabled());
         reading("desktop_states", "9");
         QCOMPARE(values(), number ? "5" : "");
+        if (automatic) {
+            // Pan, collapse and minimise all suspend this subscription and destroy its editor.
+            scene.object->setProperty("activeOnBoard", false);
+            QTRY_VERIFY(!visualChild(scene.window.contentItem(), "desktopEntityInputFields"));
+            auto saved = scene.engine.newQObject(scene.object.get()).property("sessionState");
+            QVERIFY(saved.isObject());
+            scene.object->setProperty("activeOnBoard", true);
+            QTRY_VERIFY(!requests.isEmpty() && !requests.last()[2].toJsonObject()["bindings"].toArray().isEmpty());
+            for (const auto &request : requests)
+                QCOMPARE(request[2].toJsonObject()["op"].toString(), QString("subscribe"));
+            subscription = requests.last()[2].toJsonObject()["id"].toString();
+            requests.clear();
+            reading("desktop_result", "10");
+            QTRY_VERIFY((form = visualChild(scene.window.contentItem(), "desktopEntityInputFields")));
+            apply = visualChild(scene.window.contentItem(), "desktopApply-" + service);
+            QVERIFY(apply && apply->isEnabled());
+            jsForm = scene.engine.newQObject(form);
+            QCOMPARE(values(), number ? "5" : "");
+        }
         QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
         QCOMPARE(requests.size(), 1);
         const auto rejected = requests.takeFirst()[2].toJsonObject();
@@ -3533,6 +5538,18 @@ private slots:
         reading("desktop_states", "7");
         QCOMPARE(values(), "7");
         QVERIFY(!apply->isEnabled());
+        if (automatic) {
+            jsForm.property("changed").callWithInstance(jsForm, {"value", number ? QJSValue(4) : QJSValue("draft")});
+            QVERIFY(apply->isEnabled());
+            const auto tile = scene.engine.newQObject(scene.object.get());
+            auto saved = tile.property("sessionState");
+            QVERIFY(saved.isObject());
+            auto other = binding;
+            other["installationId"] = "another-home";
+            scene.object->setProperty("widgetSettings", QVariantMap{{"display", other}});
+            scene.call("restoreSessionState", {saved});
+            QVERIFY(tile.property("inputDrafts").toVariant().toMap().isEmpty());
+        }
         QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
     }
 
@@ -4966,7 +6983,8 @@ private slots:
         Scene scene(backend);
         QVERIFY2(scene.object, qPrintable(scene.errors));
         const auto id = scene.call("addWidget", {"Performance"}).toString();
-        for (const auto &title : {QString("Widget temperatures"), QString("Widgets upstairs"), QString("Widget-maker")}) {
+        for (const auto &title : {QString("Widget"), QString("Title"), QString("Widget #7"),
+                                  QString("Widget temperatures"), QString("Widgets upstairs"), QString("Widget-maker")}) {
             scene.call("updateWidgetTitle", {id, title});
             const auto snapshot = scene.call("getWidgetsSnapshot");
             scene.call("applyWidgetsSnapshot", {snapshot, false});

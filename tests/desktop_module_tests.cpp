@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJSValue>
+#include <QQmlComponent>
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickItem>
@@ -15,7 +16,9 @@
 #include <QFont>
 #include <QFontDatabase>
 #include <QScreen>
+#include <QScopeGuard>
 #include <QSignalSpy>
+#include <qpa/qplatformnativeinterface.h>
 #include <QTemporaryDir>
 #include <QtTest>
 #ifdef Q_OS_WIN
@@ -33,6 +36,115 @@ private slots:
             QFontDatabase::addApplicationFont(fonts + name);
 #endif
     }
+    void widgetDetailsQueuePerHomeAndRetryOnlyBusyReads() {
+        DesktopHomeAssistant bridge;
+        const QVariantMap home{{"id", "home"}, {"enabled", true}};
+        const QVariantMap away{{"id", "away"}, {"enabled", true}};
+        bridge.setInstallations({home, away});
+        bridge.setRoute("home", "first");
+        bridge.setRoute("away", "second");
+        const QVariantMap sensor{{"entity_id", "sensor.temperature"}};
+        QSignalSpy requests(&bridge, &DesktopHomeAssistant::request);
+        QSignalSpy results(&bridge, &DesktopHomeAssistant::result);
+        QStringList ids;
+        for (int i = 0; i < 24; ++i)
+            ids.append(bridge.detail("home", sensor, "history", {}));
+        bridge.cancel(ids.takeLast()); // Still queued, so it needs no wire cancellation.
+        const auto otherId = bridge.detail("away", sensor, "history", {});
+        QTRY_COMPARE(requests.size(), 5);
+        QTest::qWait(100);
+        QCOMPARE(requests.size(), 5);
+        auto reply = [&](const QString &installation, const QString &route, const QString &id, bool ok, const QString &code) {
+            bridge.receiveMessage(installation, route, {{"type", "desktop_result"}, {"id", id},
+                                  {"ok", ok}, {"code", code}});
+        };
+        reply("away", "second", otherId, true, {});
+        const auto busyId = ids.first();
+        reply("home", "first", busyId, false, "busy");
+        QCOMPARE(results.size(), 1);
+        QSet<QString> returned;
+        int busyIdSends = 0;
+        QTRY_VERIFY_WITH_TIMEOUT(([&] {
+            while (!requests.isEmpty()) {
+                const auto frame = requests.takeFirst();
+                const auto message = frame[2].toJsonObject();
+                const auto id = message["id"].toString();
+                if (id == otherId) continue;
+                if (id == busyId && ++busyIdSends == 1) continue;
+                if (frame[0] != "home" || frame[1] != "first" || message["op"] != "detail" ||
+                    !ids.contains(id) || returned.contains(id)) return false;
+                returned.insert(id);
+                reply("home", "first", id, true, {});
+            }
+            return returned.size() == ids.size();
+        })(), 6000);
+        QCOMPARE(busyIdSends, 2);
+        QCOMPARE(results.size(), ids.size() + 1);
+        const auto denied = bridge.detail("home", sensor, "history", {});
+        QTRY_COMPARE(requests.size(), 1);
+        reply("home", "first", denied, false, "forbidden");
+        QCOMPARE(results.last().first().toString(), denied);
+        QVERIFY(!results.last()[1].toBool());
+        for (int i = 0; i < 8; ++i)
+            bridge.detail("home", sensor, "history", {});
+        bridge.setRoute("home", "replacement");
+        QTRY_COMPARE(results.size(), ids.size() + 10);
+        QTest::qWait(80);
+        QCOMPARE(requests.size(), 1);
+    }
+
+    void widgetKeepsDetailDataOnTransientErrorsAndClearsItOnDenial() {
+        DesktopHomeAssistant bridge;
+        bridge.setInstallations({QVariantMap{{"id", "home"}, {"enabled", true}}});
+        bridge.setRoute("home", "route");
+        QSignalSpy requests(&bridge, &DesktopHomeAssistant::request);
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl("qrc:/qt/qml/WHAT/Desktop/widgets/homeassistant/details/DetailView.qml"));
+        const QVariantMap binding{{"installationId", "home"}, {"entityId", "sensor.desk"}};
+        const QVariantMap tile{{"bridge", QVariant::fromValue(&bridge)}, {"activeOnBoard", true},
+                               {"historyAccessible", true}, {"sourceBinding", binding}};
+        std::unique_ptr<QObject> view(component.createWithInitialProperties({{"kind", "history"}, {"tile", tile}}));
+        QVERIFY2(view, qPrintable(component.errorString()));
+        QVERIFY(view->property("ready").toBool());
+        const auto script = engine.newQObject(view.get());
+        const auto data = [&] { return script.property("detailData").toVariant().toMap(); };
+        const auto reply = [&](bool ok, QVariantMap payload) {
+            QTRY_COMPARE(requests.size(), 1);
+            const auto id = requests.takeFirst()[2].toJsonObject().value("id").toString();
+            QCOMPARE(view->property("pending").toString(), id);
+            payload.insert("type", "desktop_result");
+            payload.insert("id", id);
+            payload.insert("ok", ok);
+            bridge.receiveMessage("home", "route", payload);
+            QVERIFY(view->property("pending").toString().isEmpty());
+        };
+        const QVariantMap original{{"sample", 21}};
+        QVERIFY(QMetaObject::invokeMethod(view.get(), "reload"));
+        reply(true, {{"data", original}});
+        QCOMPARE(data(), original);
+
+        for (const auto &response : {QVariantMap{{"message", "Read timed out."}, {"code", "timeout"}},
+                                     QVariantMap{{"message", "Home Assistant did not respond in time."}}}) {
+            QVERIFY(QMetaObject::invokeMethod(view.get(), "reload"));
+            reply(false, response);
+            QCOMPARE(data(), original);
+            QCOMPARE(view->property("message"), response.value("message"));
+        }
+
+        QStringList queued;
+        for (int i = 0; i < 512; ++i)
+            queued.append(bridge.detail("home", {{"entity_id", "sensor.desk"}}, "history", {}));
+        QVERIFY(QMetaObject::invokeMethod(view.get(), "reload"));
+        for (const auto &id : queued) bridge.cancel(id);
+        QTRY_VERIFY(view->property("pending").toString().isEmpty());
+        QCOMPARE(view->property("message").toString(), QString("Too many detail reads are waiting for this installation."));
+        QCOMPARE(data(), original);
+
+        QVERIFY(QMetaObject::invokeMethod(view.get(), "reload"));
+        reply(false, {{"message", "Sharing changed. Request the current selection again."}});
+        QVERIFY(data().isEmpty());
+    }
+
     void importedHomeAssistantBindingsRequireReview() {
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
@@ -302,6 +414,9 @@ private slots:
         QVERIFY(module.addEntityWidget("away", entity));
         auto *window = module.window();
         QVERIFY(window);
+        QTRY_VERIFY(window->property("introStarted").toBool());
+        QVERIFY(!window->flags().testFlag(Qt::WindowStaysOnTopHint));
+        QVERIFY(!window->flags().testFlag(Qt::WindowDoesNotAcceptFocus));
         auto *board = window->property("workspaceBoard").value<QQuickItem *>();
         QVERIFY(board);
         QTRY_VERIFY_WITH_TIMEOUT(!window->property("introRunning").toBool(), 8000);
@@ -410,7 +525,10 @@ private slots:
         auto *sameWindow = module.window();
         QVERIFY(module.open(false));
         QCOMPARE(module.window(), sameWindow);
-        module.close();
+        auto *closeButton = sameWindow->findChild<QQuickItem *>("sidebarCloseDesktopButton");
+        QVERIFY(closeButton && closeButton->isVisible() && closeButton->isEnabled());
+        QTest::mouseClick(sameWindow, Qt::LeftButton, Qt::NoModifier,
+                          closeButton->mapToScene(closeButton->boundingRect().center()).toPoint());
         QTRY_VERIFY_WITH_TIMEOUT(!module.running(), 8000);
         QCOMPARE(quitting.size(), 0);
         QVERIFY(module.enabled());
@@ -429,6 +547,38 @@ private slots:
         QCOMPARE(quitting.size(), 0);
     }
 
+    void applicationExitWaitsForDesktopSaveAndAllowsRetry() {
+        QTemporaryDir dir;
+        QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
+        WhatDesktop module(settings, dir.path(), true);
+        module.setEnabled(true);
+        auto *window = module.window();
+        QVERIFY(window);
+        QTRY_VERIFY_WITH_TIMEOUT(!window->property("introRunning").toBool(), 8000);
+        auto *board = window->property("workspaceBoard").value<QQuickItem *>();
+        QVERIFY(board);
+        auto js = qmlEngine(window)->newQObject(board);
+        const auto path = dir.filePath("desktop/profiles/default.yaml");
+        // A directory blocks atomic replacement even when tests run as administrator.
+        QVERIFY(QFile::remove(path));
+        QVERIFY(QDir().mkdir(path));
+        const auto id = js.property("addWidget").callWithInstance(js, {"Performance"}).toString();
+        QVERIFY(!id.isEmpty());
+        QVERIFY(!module.prepareForExit());
+        QCOMPARE(module.window(), window);
+        QVERIFY(window->property("exitBlocked").toBool());
+        QVERIFY(!window->property("saveError").toString().isEmpty());
+        QVERIFY(!window->property("quitting").toBool());
+        QCOMPARE(board->property("widgetCount").toInt(), 1);
+        QVERIFY(QDir().rmdir(path));
+        QVERIFY(module.prepareForExit());
+        module.shutdown();
+        DesktopBackend reopened(nullptr, module.profileDirectory());
+        const auto widgets = reopened.loadProfile("default").value("widgets").toList();
+        QCOMPARE(widgets.size(), 1);
+        QCOMPARE(widgets.first().toMap().value("idKey").toString(), id);
+    }
+
     void failedProfileDirectoryReportsIssue() {
         QTemporaryDir dir;
         QFile obstruction(dir.filePath("desktop"));
@@ -443,6 +593,97 @@ private slots:
         QVERIFY(!module.running());
         QVERIFY(obstruction.open(QIODevice::ReadOnly));
         QCOMPARE(obstruction.readAll(), QByteArray("preserve me"));
+    }
+
+    void monitorSelectionMovesTheOpenCanvasAndSurvivesRestart() {
+        QTemporaryDir dir;
+        QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
+        WhatDesktop module(settings, dir.path(), true);
+        auto *primary = QGuiApplication::primaryScreen();
+        QVERIFY(primary);
+        QCOMPARE(module.monitor(), QString());
+        QCOMPARE(module.monitors().size(), QGuiApplication::screens().size() + 1);
+        module.setEnabled(true);
+        auto *canvas = module.window();
+        QVERIFY(canvas);
+        QCOMPARE(canvas->screen(), primary);
+        QCOMPARE(canvas->geometry(), primary->availableGeometry());
+
+        QString selected;
+        for (int i = 0; i < QGuiApplication::screens().size(); ++i) {
+            auto *screen = QGuiApplication::screens().at(i);
+            selected = module.monitors().at(i + 1).toMap().value("id").toString();
+            QVERIFY(!selected.isEmpty());
+            module.setMonitor(selected);
+            QCOMPARE(module.window(), canvas);
+            QTRY_COMPARE(canvas->screen(), screen);
+            QTRY_COMPARE(canvas->geometry(), screen->availableGeometry());
+        }
+        auto *last = canvas->screen();
+        QVERIFY(module.open(true));
+        QTRY_COMPARE(canvas->screen(), last);
+        QVERIFY(last->availableGeometry().contains(canvas->geometry()));
+        module.setMonitor("nonexistent");
+        QCOMPARE(module.monitor(), selected);
+        module.shutdown();
+        {
+            WhatDesktop restored(settings, dir.path(), true);
+            QCOMPARE(restored.monitor(), selected);
+            QVERIFY(restored.open());
+            QTRY_COMPARE(restored.window()->screen(), last);
+            restored.setMonitor({});
+            QTRY_COMPARE(restored.window()->screen(), primary);
+        }
+        settings.setValue("modules/desktop/monitor", "previously-connected");
+        settings.setValue("modules/desktop/monitor_name", "Side display");
+        WhatDesktop disconnected(settings, dir.path(), true);
+        QVERIFY(disconnected.open());
+        QCOMPARE(disconnected.window()->screen(), primary);
+        QCOMPARE(disconnected.monitor(), QString("previously-connected"));
+        QCOMPARE(disconnected.monitors().last().toMap().value("label").toString(), QString("Side display (disconnected)"));
+    }
+
+    void selectedMonitorReturnsAfterHotplug() {
+        if (QGuiApplication::platformName() != "offscreen")
+            QSKIP("Monitor hotplug uses virtual displays on Qt's offscreen platform");
+        auto *platform = QGuiApplication::platformNativeInterface();
+        const auto getConfig = reinterpret_cast<QJsonObject (*)(QPlatformNativeInterface *)>(
+            platform->nativeResourceForIntegration("configuration"));
+        const auto setConfig = reinterpret_cast<void (*)(const QJsonObject &, QPlatformNativeInterface *)>(
+            platform->nativeResourceForIntegration("setConfiguration"));
+        QVERIFY(getConfig && setConfig);
+        const auto original = getConfig(platform);
+        const auto restore = qScopeGuard([&] { setConfig(original, platform); });
+        auto extended = original;
+        auto screens = original["screens"].toArray();
+        screens.append(QJsonObject{{"name", "Left monitor"}, {"x", -1920}, {"y", -180}, {"width", 1920},
+                                   {"height", 1080}, {"logicalDpi", 144}, {"logicalBaseDpi", 96}});
+        extended["screens"] = screens;
+        QTemporaryDir dir;
+        QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
+        WhatDesktop module(settings, dir.path(), true);
+        auto *primary = QGuiApplication::primaryScreen();
+        module.setEnabled(true);
+        auto *canvas = module.window();
+        QVERIFY(canvas);
+        setConfig(extended, platform);
+        const auto selected = module.monitors().last().toMap().value("id").toString();
+        module.setMonitor(selected);
+        QTRY_COMPARE(canvas->screen()->name(), QString("Left monitor"));
+        QCOMPARE(canvas->geometry(), canvas->screen()->availableGeometry());
+        QVERIFY(canvas->x() < 0);
+        QVERIFY(canvas->screen()->devicePixelRatio() > 1);
+        setConfig(original, platform);
+        QTRY_COMPARE(canvas->screen(), primary);
+        QTRY_COMPARE(canvas->geometry(), primary->availableGeometry());
+        QVERIFY(canvas->isVisible());
+        QCOMPARE(module.monitor(), selected);
+        QCOMPARE(module.monitors().last().toMap().value("label").toString(), QString("Left monitor (disconnected)"));
+        setConfig(extended, platform);
+        QTRY_COMPARE(canvas->screen()->name(), QString("Left monitor"));
+        QCOMPARE(canvas->geometry(), canvas->screen()->availableGeometry());
+        QVERIFY(canvas->isVisible());
+        QCOMPARE(module.window(), canvas);
     }
 
     void nativeDesktopFocusAndTaskbar() {

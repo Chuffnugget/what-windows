@@ -99,24 +99,39 @@ private:
     void place() {
         if (!window)
             return;
-        shell = GetShellWindow();
+        // A private desktop or a restarting Explorer may have no local shell.
+        // Only use an Explorer handle found on this window's own desktop.
+        struct ShellSearch {
+            HWND candidate = GetShellWindow();
+            HWND local = nullptr;
+        } search;
         EnumWindows(
             [](HWND hwnd, LPARAM result) -> BOOL {
-                if (!FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr))
-                    return TRUE;
-                *reinterpret_cast<HWND *>(result) = hwnd;
-                return FALSE;
+                auto &search = *reinterpret_cast<ShellSearch *>(result);
+                if (FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr)) {
+                    search.local = hwnd;
+                    return FALSE;
+                }
+                if (hwnd == search.candidate)
+                    search.local = hwnd;
+                return TRUE;
             },
-            reinterpret_cast<LPARAM>(&shell));
+            reinterpret_cast<LPARAM>(&search));
+        shell = search.local;
         own = reinterpret_cast<HWND>(window->winId());
-        if (!IsWindow(shell))
-            return;
         const auto foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
         // Keep the canvas in front during interaction. The next foreground
         // change returns it to its place above the wallpaper.
         if (allowForegroundActivation && foreground == own)
             return;
-        if (foreground == shell || foreground == GetShellWindow())
+        if (!IsWindow(shell)) {
+            showingDesktop = false;
+            const QScopedValueRollback lower(placing, true);
+            SetWindowPos(own, HWND_BOTTOM, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+            return;
+        }
+        if (foreground && (foreground == shell || foreground == search.candidate))
             showingDesktop = true;
         else if (foreground && foreground != own && foreground != FindWindowW(L"Shell_TrayWnd", nullptr))
             showingDesktop = false;
@@ -152,7 +167,8 @@ private:
     }
 
     bool eventFilter(QObject *, QEvent *event) override {
-        if (event->type() == QEvent::Hide || event->type() == QEvent::WindowStateChange ||
+        if (event->type() == QEvent::Show || event->type() == QEvent::Hide ||
+            event->type() == QEvent::WindowStateChange ||
             event->type() == QEvent::PlatformSurface)
             pending.start(0);
         return false;

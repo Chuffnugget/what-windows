@@ -91,7 +91,7 @@ Flow {
                 }
 
                 BrowserButton {
-                    ToolTip.text: "Make this monitor the primary Windows display. Confirm the resulting arrangement to keep it."
+                    help: "Make this the primary display immediately. If verification fails, use Restore Previous manually."
                     text: displayLoader.row.primary ? "Primary" : "Make primary"
                     enabled: displayLoader.row.available
                         && displayLoader.row.desktopEnabled

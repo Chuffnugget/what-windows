@@ -39,9 +39,11 @@ Timer {
                 const key = ["rgb_color", "color_temp_kelvin"].includes(field) ? "colour" : field;
                 additions.push({light: true, key, field, expected});
             }
-        } else {
+        } else if (!action.id.startsWith("script.")) {
+            // Script arguments have no corresponding state. Other actions can
+            // also be write-only, so wait only for an observable reading.
             for (const field of sliderFields) {
-                if (typeof data[field] !== "number") continue;
+                if (typeof data[field] !== "number" || !Presentation.validNumber(Presentation.fieldValue(row, field))) continue;
                 // Devices may report a quantized volume or setpoint within one slider increment.
                 const step = action.fields.find(spec => spec.name === field)?.step || 0;
                 additions.push({light: false, key: action.id + "/" + field, field, expected: data[field],

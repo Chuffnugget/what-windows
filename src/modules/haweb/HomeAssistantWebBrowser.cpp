@@ -118,7 +118,10 @@ void HomeAssistantWeb::navigationFailed(int error, int httpStatus) {
         emit diagnostic(
             "Home Assistant Web: primary address unavailable; trying the configured cloud address.");
         d->message = "Primary address unavailable. Trying Home Assistant Cloud…";
-        QTimer::singleShot(0, this, [this] { navigateDashboard(true); });
+        QTimer::singleShot(0, this, [this, generation = d->generation] {
+            if (d->generation == generation && d->usingCloud)
+                navigateDashboard(true);
+        });
         emit browserChanged();
     } else {
         scheduleRecovery();
@@ -210,8 +213,9 @@ void HomeAssistantWeb::stopBrowser() {
     d->browserPid = 0;
     d->creating = d->loading = d->loaded = d->clearing = false;
     d->failed = false;
-    d->suspendRequested = false;
-    d->suspended = d->back = d->forward = false;
+    d->suspensionRetry.stop();
+    d->suspension = {};
+    d->back = d->forward = false;
     d->signingIn = false;
     d->permissionBusy = false;
     d->permissions.clear();
@@ -276,7 +280,8 @@ void HomeAssistantWeb::attachBrowser() {
                     owner->d->signingIn = QUrl(url).path().startsWith("/auth/");
                 owner->d->recovery.stop();
                 owner->d->source = url;
-                owner->d->suspended = false;
+                owner->d->suspensionRetry.stop();
+                owner->d->suspension.resume();
                 owner->d->loading = true;
                 owner->d->loaded = false;
                 args->get_NavigationId(&owner->d->navigation);
@@ -548,12 +553,13 @@ void HomeAssistantWeb::syncBrowser() {
     ComPtr<ICoreWebView2_3> suspend;
     if (SUCCEEDED(d->web.As(&suspend))) {
         if (keepRunning) {
-            if (d->suspendRequested)
+            if (d->suspension.pending || d->suspension.suspended)
                 suspend->Resume();
-            d->suspendRequested = false;
-            d->suspended = false;
-        } else if (!d->suspendRequested && d->loaded && !d->clearing) {
-            d->suspendRequested = true;
+            d->suspensionRetry.stop();
+            d->suspension.resume();
+        } else if (!d->suspension.pending && !d->suspension.suspended &&
+                   !d->suspensionRetry.isActive() && d->loaded && !d->clearing) {
+            d->suspension.pending = true;
             const QPointer<HomeAssistantWeb> owner(this);
             const auto generation = d->generation;
             // A page can be shown again before suspension completes. Resume
@@ -564,20 +570,27 @@ void HomeAssistantWeb::syncBrowser() {
                                                                                BOOL suspended) -> HRESULT {
                     if (!owner || owner->d->generation != generation)
                         return S_OK;
-                    owner->d->suspended = SUCCEEDED(error) && suspended;
-                    if (owner->d->presented || owner->d->options["keepAudio"].toBool()) {
-                        ComPtr<ICoreWebView2_3> current;
-                        if (SUCCEEDED(owner->d->web.As(&current)))
-                            current->Resume();
-                        owner->d->suspended = false;
-                    }
-                    emit owner->browserChanged();
+                    owner->finishSuspension(SUCCEEDED(error) && suspended);
                     return S_OK;
                 }).Get());
-            if (FAILED(result))
-                d->suspendRequested = false;
+            if (FAILED(result) && owner && owner->d->generation == generation)
+                owner->finishSuspension(false);
         }
     }
+}
+
+void HomeAssistantWeb::finishSuspension(bool success) {
+    const bool shouldSuspend = !d->presented && !d->options["keepAudio"].toBool() &&
+                               d->loaded && !d->clearing && !d->shuttingDown;
+    d->suspension.complete(success, shouldSuspend);
+    if (!shouldSuspend && success) {
+        ComPtr<ICoreWebView2_3> current;
+        if (SUCCEEDED(d->web.As(&current)))
+            current->Resume();
+    } else if (d->suspension.retryMs) {
+        d->suspensionRetry.start(d->suspension.retryMs);
+    }
+    emit browserChanged();
 }
 
 void HomeAssistantWeb::setPresented(bool presented) {
@@ -672,8 +685,8 @@ void HomeAssistantWeb::clearBrowsingData() {
     ComPtr<ICoreWebView2_3> suspended;
     if (SUCCEEDED(d->web.As(&suspended)))
         suspended->Resume();
-    d->suspendRequested = false;
-    d->suspended = false;
+    d->suspensionRetry.stop();
+    d->suspension.resume();
     d->web->Stop();
     const auto kinds =
         d->clearLogin ? COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_PROFILE

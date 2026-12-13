@@ -1,6 +1,7 @@
 #pragma once
 #include <QObject>
 #include <QHash>
+#include <QMutex>
 #include <QSet>
 #include <QThread>
 #include <QTimer>
@@ -28,6 +29,7 @@ public:
     bool deleteProfile(const QString &name);
     QVariantMap activeProfileSettings() const { return profileMap_; }
     QString currentProfileName() const { return currentProfile_; }
+    bool configurationReadable() const { return !readOnly_; }
     QString lastError() const { return lastError_; }
     bool flushPendingWrites();
 
@@ -37,11 +39,12 @@ signals:
     void persistenceError(const QString &message);
 
 private:
+    friend class ChuffHudTests;
     static bool isGlobalKey(const QString &key);
     static QVariantMap profileDefaults();
     bool ensureProfile(const QString &name);
     bool switchCurrentProfile(const QString &name);
-    bool storeDocument(const QString &name, const QVariantMap &document);
+    bool storeDocument(const QString &name, const QVariantMap &document, bool commitNow);
     bool saveGlobal(const QVariantMap &settings);
     void dispatchPendingWrites();
     void reportError(const QString &message);
@@ -58,6 +61,8 @@ private:
     QTimer saveTimer_;
     QThread writerThread_;
     QObject *writer_ = nullptr;
+    QMutex writeQueueMutex_;
+    QHash<QString, QVariantMap> queuedDocuments_;
     // Only touched by the writer thread, including the flush barrier.
     std::shared_ptr<QHash<QString, QString>> writeErrors_;
 };

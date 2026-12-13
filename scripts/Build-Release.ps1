@@ -95,7 +95,7 @@ try {
     # Run tests beside exactly the deployed libraries, without leaving test EXEs in portable.
     $tests = Join-Path $release 'test-runtime'
     Copy-Item -LiteralPath $runtime -Destination $tests -Recurse
-    foreach ($name in @('controller_tests.exe','desktop_tests.exe','desktop_border_tests.exe','desktop_grid_tests.exe','desktop_module_tests.exe','reader_tests.exe','update_tests.exe','settings_tests.exe','diagnostic_crash_fixture.exe','icue_sdk_fixture.dll')) { Copy-Item -LiteralPath "$build/$name" -Destination $tests }
+    foreach ($name in @('controller_tests.exe','desktop_tests.exe','desktop_border_tests.exe','desktop_grid_tests.exe','desktop_module_tests.exe','reader_tests.exe','flux_controls_tests.exe','update_tests.exe','settings_tests.exe','diagnostic_crash_fixture.exe','icue_sdk_fixture.dll')) { Copy-Item -LiteralPath "$build/$name" -Destination $tests }
     Copy-Item -LiteralPath "$ProjectRoot/tests/fixtures" -Destination "$tests/fixtures" -Recurse
     Copy-Item -LiteralPath "$($tools.Qt)/bin/Qt6Test.dll" -Destination $tests
     # Private render targets need this platform only in the test deployment.

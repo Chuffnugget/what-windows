@@ -32,6 +32,8 @@ public:
     }
 
     void setReadings(const QVariantList &rows);
+    void setReadingIndex(const QHash<QString, QVariantMap> &rows, const QHash<QString, QVariantMap> &choices);
+    void setChoices(const QHash<QString, QVariantMap> &available) { choices = available; }
     void attachMainWindow(QWindow *window);
 
     void setBrowsing(bool value) {
@@ -77,6 +79,7 @@ private:
     bool testMode;
     QVariantList configuration;
     QHash<QString, QVariantMap> readings;
+    QHash<QString, QVariantMap> choices;
     QVariantMap displayValues;
     QHash<QString, QWidget *> panels;
     QHash<QString, QIcon> cachedIcons;

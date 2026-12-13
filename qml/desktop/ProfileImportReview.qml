@@ -77,8 +77,9 @@ GridPopup {
                         }
                         ChoiceBox {
                             id: houseChoice
+                            objectName: "desktopImportInstallation-" + slotGroup.modelData.slot
                             width: parent.width
-                            model: [qsTr("Leave unassigned")].concat(review.houses.map(house => house.name))
+                            model: [qsTr("Leave unassigned")].concat(review.houses.map(house => house.displayName))
                             currentIndex: 1 + review.houses.findIndex(house => house.id === review.destinations[slotGroup.modelData.slot])
                             onActivated: index => {
                                 const result = Object.assign({}, review.destinations);

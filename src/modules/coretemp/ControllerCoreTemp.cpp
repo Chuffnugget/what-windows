@@ -10,19 +10,19 @@ void Controller::pollCoreTemp() {
         return;
     const auto generation = coretempGeneration;
     coretempJob.submit([] { return CoreTemp::read(); },
-                       [this, generation](QJsonObject data) {
+                       [this, generation, started = sampleStart()](QJsonObject data) {
                            if (generation == coretempGeneration && moduleEnabled("coretemp"))
-                               acceptCoreTemp(data);
+                               acceptCoreTemp(data, started);
                        });
 }
 
-void Controller::acceptCoreTemp(QJsonObject data) {
+void Controller::acceptCoreTemp(QJsonObject data, QElapsedTimer started) {
     if (!moduleEnabled("coretemp"))
         data = {{"connected", false}, {"status", "Disabled"}};
     if (coretempData["status"] != data["status"])
         log("Core Temp: " + data["status"].toString());
     coretempData = data;
-    coretempClock.restart();
+    coretempClock = started;
     mergeReadings("coretemp", data["readings"].toArray());
     publish();
     emit changed();

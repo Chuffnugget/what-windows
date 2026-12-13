@@ -4,6 +4,8 @@
 #include <QtConcurrent/QtConcurrentRun>
 #include <QFutureWatcher>
 #include "BeacnBackend.h"
+#include <utility>
+#include <QDeadlineTimer>
 
 #include <QByteArray>
 #include <QDateTime>
@@ -1089,12 +1091,11 @@ BeacnBackend::BeacnBackend(QObject *parent) : QObject(parent), m_dllPath(default
     m_recordTimer->start();
 
     m_reconnectTimer = new QTimer(this);
-    m_reconnectTimer->setInterval(3000);
+    m_reconnectTimer->setSingleShot(true);
     connect(m_reconnectTimer, &QTimer::timeout, this, [this] {
         if (m_reconnectPending)
             connectDriver();
     });
-    m_reconnectTimer->start();
     QSettings settings;
     settings.beginGroup("modules/beacn/backend");
     m_exePath =
@@ -1154,6 +1155,14 @@ void BeacnBackend::setExePath(const QString &path) {
     ++m_installationGeneration;
     m_installation.clear();
     QSettings().setValue("modules/beacn/backend/exePath", m_exePath);
+    emit installationChanged();
+}
+
+void BeacnBackend::configureInstalledFiles(QVariantMap files) {
+    setExePath(files.value("appPath").toString());
+    setDllPath(files.value("driverPath").toString());
+    files["helperPresent"] = QFileInfo::exists(QCoreApplication::applicationDirPath() + "/beacn-volume-hook.dll");
+    m_installation = std::move(files);
     emit installationChanged();
 }
 
@@ -1218,6 +1227,37 @@ void BeacnBackend::setWritesArmed(bool armed) {
 }
 
 bool BeacnBackend::connectDriver() {
+    m_reconnectTimer->stop();
+    m_retrying = m_reconnectPending;
+    const bool connectedNow = tryConnectDriver();
+    m_retrying = false;
+    if (m_reconnectPending) {
+        scheduleDriverRetry();
+    } else {
+        m_retryDelay = 3000;
+        m_lastRetryStatus.clear();
+    }
+    return connectedNow;
+}
+
+void BeacnBackend::retryAfterDeviceChange() {
+    // Let Windows finish enumerating devices. Preserve the backoff for unrelated
+    // changes and never revive a manually stopped or uncertain connection.
+    if (m_reconnectPending && !m_connected && !m_globalUncertain &&
+        m_reconnectTimer->remainingTime() > 750)
+        m_reconnectTimer->start(750);
+}
+
+void BeacnBackend::scheduleDriverRetry() {
+    if (m_status != m_lastRetryStatus) {
+        appendLog(m_status);
+        m_lastRetryStatus = m_status;
+    }
+    m_reconnectTimer->start(m_retryDelay);
+    m_retryDelay = qMin(60000, 2 * m_retryDelay);
+}
+
+bool BeacnBackend::tryConnectDriver() {
     if (m_connected)
         return true;
 
@@ -1225,7 +1265,8 @@ bool BeacnBackend::connectDriver() {
         updateStatus("Wait for file verification to finish.");
         return false;
     }
-    updateStatus(QStringLiteral("Loading driver API…"));
+    if (!m_retrying)
+        updateStatus(QStringLiteral("Loading driver API…"));
     appendLog(QStringLiteral("Connect requested"));
 
     if (!loadApi())
@@ -1267,7 +1308,7 @@ bool BeacnBackend::connectDriver() {
         disconnectDriver();
         m_reconnectPending = true;
         emit connectedChanged();
-        updateStatus("Device unavailable; retrying connection every 3 seconds.");
+        updateStatus("Device unavailable. Retrying automatically.");
         return false;
     }
     refreshProfile();
@@ -1286,7 +1327,15 @@ bool BeacnBackend::connectDriver() {
 }
 
 void BeacnBackend::disconnectDriver() {
+    m_reconnectTimer->stop();
+    m_nativeCache = {};
+    if (!m_retrying) {
+        m_retryDelay = 3000;
+        m_lastRetryStatus.clear();
+    }
     ++m_connectionGeneration;
+    m_nativeScanStop->store(true);
+    m_scanSchedule = {};
     ++m_globalSequence;
     m_reconnectPending = false;
     stopNotificationMonitor();
@@ -2368,6 +2417,16 @@ void BeacnBackend::closeDevice() {
     m_device = nullptr;
 }
 
+void BeacnBackend::refreshSampleRate() {
+    std::uint32_t rate = 0;
+    if (!m_device || !m_api.getCurrentSampleRate || m_api.getCurrentSampleRate(m_device, &rate) != 0)
+        rate = 0;
+    if (rate != m_sampleRate) {
+        m_sampleRate = rate;
+        emit deviceInfoChanged();
+    }
+}
+
 bool BeacnBackend::refreshDeviceInfo() {
     if (!m_connected || !m_device)
         return false;
@@ -2382,13 +2441,10 @@ bool BeacnBackend::refreshDeviceInfo() {
                   .arg(m_apiVersion)
                   .arg(version, 8, 16, QLatin1Char('0')));
 
-    std::uint32_t rate = 0;
-    const Status rateStatus = m_api.getCurrentSampleRate(m_device, &rate);
-    if (rateStatus == 0)
-        m_sampleRate = rate;
-    else
+    refreshSampleRate();
+    if (!m_sampleRate)
         ok = false;
-    appendLog(QStringLiteral("GetCurrentSampleRate -> %1, %2 Hz").arg(statusHex(rateStatus)).arg(rate));
+    appendLog(QStringLiteral("Sample rate: %1 Hz").arg(m_sampleRate));
 
     std::uint32_t mixerMajor = 0;
     std::uint32_t mixerMinor = 0;
@@ -3499,15 +3555,9 @@ void BeacnBackend::refreshNativeStates(bool allowDiscovery) {
         states.append(QVariantMap{{QStringLiteral("valid"), false}});
 #ifdef Q_OS_WIN
     // Cache addresses only; revalidate the object and its model on every sample.
-    static thread_local DWORD cachedPid = 0;
-    static thread_local quint64 cachedBirth = 0;
-    static thread_local quintptr base = 0;
-    static thread_local bool verified = false;
-    static thread_local QString verificationError;
-    static thread_local QString cachedSelectedPath;
-    static thread_local QVector<quintptr> objects, globalMixers, globalProfiles, globalAssignments,
-        globalOsds, globalSettings;
-    static thread_local QElapsedTimer scanAge;
+    auto &base = m_nativeCache.base;
+    auto &verified = m_nativeCache.verified;
+    auto &verificationError = m_nativeCache.error;
     const DWORD pid = m_connected ? findBeacnProcessId() : 0;
     HANDLE process = pid ? OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid) : nullptr;
     if (pid && !process)
@@ -3517,17 +3567,9 @@ void BeacnBackend::refreshNativeStates(bool allowDiscovery) {
         FILETIME birth{}, exit{}, kernel{}, user{};
         const bool identity = GetProcessTimes(process, &birth, &exit, &kernel, &user);
         const quint64 born = (quint64(birth.dwHighDateTime) << 32) | birth.dwLowDateTime;
-        if (!identity || pid != cachedPid || born != cachedBirth || cachedSelectedPath != m_exePath) {
-            cachedSelectedPath = m_exePath;
-            cachedPid = pid;
-            cachedBirth = born;
-            objects.clear();
-            globalMixers.clear();
-            globalProfiles.clear();
-            globalAssignments.clear();
-            globalOsds.clear();
-            globalSettings.clear();
-            scanAge.invalidate();
+        if (m_nativeCache.beginCheck(pid, born, m_exePath, QDeadlineTimer::current().deadline())) {
+            m_nativeScanStop->store(true);
+            m_scanSchedule = {};
             verified = false;
             verificationError =
                 "Cannot identify the running BEACN executable. Reconnect after restarting BEACN.";
@@ -3537,12 +3579,13 @@ void BeacnBackend::refreshNativeStates(bool allowDiscovery) {
             QString error;
             if (identity && QueryFullProcessImageNameW(process, 0, path, &count)) {
                 const auto runningPath = QString::fromWCharArray(path, count);
+                QByteArray sha256;
                 if (QFileInfo(runningPath)
                         .canonicalFilePath()
                         .compare(QFileInfo(m_exePath).canonicalFilePath(), Qt::CaseInsensitive) != 0)
                     verificationError =
                         "The running BEACN app differs from the selected executable. Use Auto-detect in Modules > BEACN.";
-                else if (!compatibleBeacnAppFile(runningPath))
+                else if (!compatibleBeacnAppFile(runningPath, nullptr, &sha256))
                     verificationError =
                         "The running BEACN app " + beacnFileVersion(runningPath) +
                         " is not compatible with this native bridge. App controls remain unavailable.";
@@ -3551,6 +3594,12 @@ void BeacnBackend::refreshNativeStates(bool allowDiscovery) {
                 else {
                     verified = true;
                     verificationError.clear();
+                    // A selected app can appear or change after initial discovery.
+                    // Reuse the process check's digest, never rehash on each snapshot.
+                    const auto previous = m_installation;
+                    recordCompatibleBeacnApp(m_installation, sha256, beacnFileVersion(runningPath));
+                    if (m_installation != previous)
+                        emit installationChanged();
                 }
             }
         }
@@ -3561,12 +3610,12 @@ void BeacnBackend::refreshNativeStates(bool allowDiscovery) {
         if (verified) {
             // Rediscovery can read a large heap. Run it separately so neither
             // sliders nor the serialized vendor command worker wait for a scan.
-            if (allowDiscovery && !m_nativeScanPending &&
-                (!scanAge.isValid() || scanAge.elapsed() >= 5000)) {
+            const auto discover = [&] {
                 struct Objects {
                     QVector<quintptr> faders, mixers, profiles, assignments, osds, settings;
                 };
                 m_nativeScanPending = true;
+                m_nativeScanStop = std::make_shared<std::atomic_bool>(false);
                 auto watcher = new QFutureWatcher<Objects>(this);
                 const auto generation = m_connectionGeneration;
                 const auto scanBase = base;
@@ -3577,16 +3626,17 @@ void BeacnBackend::refreshNativeStates(bool allowDiscovery) {
                     watcher->deleteLater();
                     m_nativeScanPending = false;
                     // A late result from an old process/profile configuration is unusable.
-                    if (generation != m_connectionGeneration || cachedPid != pid ||
-                        cachedBirth != born || base != scanBase || m_exePath != selectedPath)
+                    if (generation != m_connectionGeneration || m_nativeCache.pid != pid ||
+                        m_nativeCache.birth != born || m_nativeCache.base != scanBase ||
+                        !m_nativeCache.verified || m_exePath != selectedPath)
                         return;
-                    objects = found.faders;
-                    globalMixers = found.mixers;
-                    globalProfiles = found.profiles;
-                    globalAssignments = found.assignments;
-                    globalOsds = found.osds;
-                    globalSettings = found.settings;
-                    scanAge.restart();
+                    m_nativeCache.faders = found.faders;
+                    m_nativeCache.mixers = found.mixers;
+                    m_nativeCache.profiles = found.profiles;
+                    m_nativeCache.assignments = found.assignments;
+                    m_nativeCache.osds = found.osds;
+                    m_nativeCache.settings = found.settings;
+                    m_scanSchedule.completed(QDeadlineTimer::current().deadline());
                     refreshNativeStates(false);
                 });
                 watcher->setFuture(QtConcurrent::run([pid, born, scanBase, stop = m_nativeScanStop] {
@@ -3641,15 +3691,15 @@ void BeacnBackend::refreshNativeStates(bool allowDiscovery) {
                     }
                     return found;
                 }));
-            }
+            };
             m_globalPid = pid;
-            readGlobalState(process, base, globalMixers, globalProfiles, globalAssignments, globalOsds,
-                            globalSettings);
+            readGlobalState(process, base, m_nativeCache.mixers, m_nativeCache.profiles,
+                            m_nativeCache.assignments, m_nativeCache.osds, m_nativeCache.settings);
             m_nativeBase = base;
             m_nativeBirth = born;
             m_nativeFaders.fill(0, states.size());
             QVector<int> matches(states.size(), 0);
-            for (quintptr obj : objects) {
+            for (quintptr obj : std::as_const(m_nativeCache.faders)) {
                 quint64 table = 0, data = 0, name = 0;
                 unsigned char fields[0x5a]{};
                 if (!readRemoteValue(process, obj, table) || table != base + BeacnLayout::FaderTable ||
@@ -3692,6 +3742,14 @@ void BeacnBackend::refreshNativeStates(bool allowDiscovery) {
                     states[i] = QVariantMap{{QStringLiteral("valid"), false}};
                     m_nativeFaders[i] = 0; // Never select an ambiguous or stale row.
                 }
+            bool complete = m_globalMixer && m_globalProfiles && m_globalAssignments &&
+                            m_globalOsd && m_globalSettings;
+            for (int i = 0; complete && i < matches.size(); ++i)
+                if (!nativeSourceName(i).isEmpty() && matches[i] != 1)
+                    complete = false;
+            if (allowDiscovery && !m_nativeScanPending &&
+                m_scanSchedule.due(complete, QDeadlineTimer::current().deadline()))
+                discover();
         }
         CloseHandle(process);
     }
@@ -4004,6 +4062,8 @@ void BeacnBackend::recordTick() {
     elapsed.start();
     m_recordTick = true;
     const bool ok = refreshMatrix();
+    if (ok)
+        refreshSampleRate();
     m_recordTick = false;
     const qint64 duration = elapsed.elapsed();
     refreshNativeStates();
@@ -4013,7 +4073,9 @@ void BeacnBackend::recordTick() {
         m_recording = false;
         m_reconnectPending = !uncertain;
         m_globalUncertain = uncertain;
-        m_recordingStatus = "Device read failed; reconnecting every 3 seconds. No writes will be replayed.";
+        if (m_reconnectPending)
+            scheduleDriverRetry();
+        m_recordingStatus = "Device read failed. Retrying automatically. No writes will be replayed.";
         if (uncertain)
             m_recordingStatus =
                 "Device read failed after an uncertain command. Check BEACN and reconnect manually.";
@@ -4105,6 +4167,10 @@ void BeacnBackend::exportRecording(bool heartbeat) {
 }
 
 void BeacnBackend::appendLog(const QString &message) {
+    if (m_retrying && !m_verboseLogging)
+        return;
+    if (m_logFile && m_logFile->pos() >= 8 * 1024 * 1024)
+        return;
     const QString line = QStringLiteral("%1  %2").arg(
         QDateTime::currentDateTime().toString(QStringLiteral("yyyy-MM-dd HH:mm:ss.zzz")), message);
 

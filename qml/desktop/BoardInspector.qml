@@ -140,6 +140,7 @@ Rectangle {
         ChoiceBox {
             id: pageChoice
             objectName: "inspectorPageChoice"
+            enabled: panel.board.profileReady
             Layout.fillWidth: true
             model: panel.pages
             textRole: "label"

@@ -158,16 +158,19 @@ QJsonValue collect(const QJsonObject &d, const std::function<bool()> &cancelled,
                            {"command", command},
                            {"timeout", d["timeout"].toInt(10)},
                            {"leave_running", d["mode"] == "action" && d["leave_running"].toBool()}},
-                          cancelled, {}, startBy);
+                          cancelled, {}, startBy, source == "wmi" ? ShellCommand::Origin::GeneratedWmi
+                                                                  : ShellCommand::Origin::UserCommand);
     // Kept in the local preview/status only, never in published sensor metadata.
     execution = result;
+    // The output limit protects the preview. Only sensors consume it as data.
+    const bool incomplete = d["mode"] != "action" && result["truncated"].toBool();
     if (result.contains("error") || result["timed_out"].toBool() || result["cancelled"].toBool() ||
-        result["truncated"].toBool() || result["exit_code"].toInt(-1) != 0) {
+        incomplete || result["exit_code"].toInt(-1) != 0) {
         error = result["error"].toString();
         if (error.isEmpty())
             error = result["timed_out"].toBool()   ? "Execution timed out"
                     : result["cancelled"].toBool() ? "Execution cancelled"
-                    : result["truncated"].toBool()
+                    : incomplete
                         ? "Output exceeded 64 KiB"
                         : "Command failed: " + result["stderr"].toString().trimmed().left(512);
         return {};
@@ -269,9 +272,8 @@ QJsonObject CustomSources::run(const QJsonObject &d, const std::function<bool()>
     if (error.isEmpty() && d["mode"] == "sensor") {
         for (auto row : readings(d, result))
             if (!row.toObject()["available"].toBool()) {
-                result["ok"] = false;
-                result["error"] = "Output '" + row.toObject()["name"].toString() +
-                                  "' is missing or does not match its configured type";
+                result["output_warning"] = "Output '" + row.toObject()["name"].toString() +
+                                           "' is missing or does not match its configured type";
                 break;
             }
     }

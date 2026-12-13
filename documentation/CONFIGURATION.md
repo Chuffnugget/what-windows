@@ -23,6 +23,10 @@ and `version: 1`. WHAT rewrites the file when saving, so custom comments are not
 Binary values use YAML's `!!binary` notation. Pairing tokens and MQTT passwords keep
 their existing Windows account protection; changing the file format does not decrypt them.
 
+WHAT saves discovered sensor names and metadata in `settings.yaml.catalog.jsonl` beside the profile. Live readings are collected again after startup. Older profiles move their embedded catalogue into this file after the first successful cache write. A missing or damaged cache is rebuilt from the sensors as they report.
+
+When a network adapter disappears, WHAT can remove its unused readings from the browser. A reading you set to unshared stays unshared if the adapter returns. Favourites, icon and widget bindings, and custom precision or fast-update settings keep the reading in the catalogue.
+
 The local file contains private identity and cached data. Use **Export Configuration**
 for a portable backup that omits those values. A complete profile backup should also
 include the other files in the profile directory, such as its TLS identity.
@@ -42,12 +46,14 @@ Only one import can be queued; confirming another replaces it. The file is valid
 
 - Module enablement, collection options and Home Assistant control permissions (restored only with the permissions checkbox). This includes the individually opt-in audio, camera activity, printer, update, desktop, location and Bluetooth sources.
 - Live audio sensor update interval (200 to 2000 ms, default 500 ms).
-- Selected sensors, per-sensor Local/Cloud/Fast update policies, favourites and collapsed categories.
-- Sampling/publishing intervals, startup presentation, animation timings and update preferences.
+- Selected sensors, per-sensor Local/Cloud/Fast update policies and favourites. The sensor browser starts each session with its categories collapsed.
+- Sampling intervals, the [publishing preset and per-sensor overrides](USER-GUIDE.md#sensor-updates), startup presentation, animation timings and update preferences.
 - Main and extra system tray/app icons: sensor assignments, custom images, colours, fonts and WHAT Desktop click actions.
 - Valid Home Assistant remote addresses and MQTT broker host, port, TLS choice, scope and username.
 
-Defaults that have never been explicitly saved may be absent. Sensor IDs refer to the original hardware; importing onto another PC does not recreate hardware or guarantee that all saved sensor IDs exist.
+When restoring permissions, a selected sensor without an explicit sharing policy in an older backup resets to Local only with Fast off. This replaces any previous Cloud choice for that sensor on the destination PC. Leaving permissions unchecked preserves the destination’s selection and sharing settings.
+
+Other defaults that have never been explicitly saved may be absent. Sensor IDs refer to the original hardware. Importing onto another PC does not recreate hardware or guarantee that all saved sensor IDs exist.
 
 ## What stays private or local
 
@@ -79,6 +85,8 @@ Prefer editing a WHAT-generated export so the setting names match this version. 
 The full configuration export embeds all Desktop profiles, the current/default
 selection, and widget collapse states. A full import replaces the Desktop profile
 collection after validation and retains a local `desktop.before-import-*` backup.
+Each layout can use up to 16 MiB. The full export, including other settings,
+must fit within 32 MiB. If it exceeds that size, export layouts individually.
 Use Desktop’s **Export Profile** / **Import Profile** actions to share a single
 `.whatdesktop` layout without other WHAT settings. Importing one layout adds it
 under a new name if needed; it does not replace or activate an existing profile.

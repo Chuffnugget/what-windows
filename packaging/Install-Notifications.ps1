@@ -28,12 +28,19 @@ $matching = @($existing | Where-Object { $_.Publisher -eq $identity.Publisher })
 $foreign = @($existing | Where-Object { $_.Publisher -ne $identity.Publisher })
 $mode = 'install'
 $previousVersion = 'none'
+$requiresLowerPackageVersion = $false
 if ($foreign.Count) { $mode = 'publisher-change'; $previousVersion = [string]$foreign[0].Version }
 elseif ($matching.Count -gt 1) { $mode = 'ambiguous' }
 elseif ($matching.Count -eq 1) {
     $previousVersion = [string]$matching[0].Version
-    if ([version]$previousVersion -gt [version]$identity.Version) { $mode = 'downgrade' }
-    elseif ([version]$previousVersion -eq [version]$identity.Version) { $mode = 'reinstall' }
+    $installedVersion = [version]$previousVersion
+    $targetVersion = [version]$identity.Version
+    $requiresLowerPackageVersion = $targetVersion -lt $installedVersion
+    # Revision zero is the stable release following all betas of the same base.
+    if ($installedVersion -eq $targetVersion) { $mode = 'reinstall' }
+    elseif ($installedVersion.ToString(3) -eq $targetVersion.ToString(3) -and $targetVersion.Revision -eq 0) { $mode = 'update' }
+    elseif ($installedVersion.ToString(3) -eq $targetVersion.ToString(3) -and $installedVersion.Revision -eq 0) { $mode = 'downgrade' }
+    elseif ($requiresLowerPackageVersion) { $mode = 'downgrade' }
     else { $mode = 'update' }
 }
 if ($InspectOnly) {
@@ -68,7 +75,7 @@ if (!(Test-Path -LiteralPath ('Cert:\LocalMachine\TrustedPeople\' + $certificate
 $signature = Get-AuthenticodeSignature -LiteralPath $packagePath
 if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ne $certificate.Thumbprint) { throw 'Package signature could not be verified after certificate trust. Installation cancelled.' }
 try {
-    Add-AppxPackage -Path $packagePath -ForceUpdateFromAnyVersion:($mode -eq 'downgrade' -and $AllowDowngrade) -ErrorAction Stop
+    Add-AppxPackage -Path $packagePath -ForceUpdateFromAnyVersion:$requiresLowerPackageVersion -ErrorAction Stop
 } catch {
     Write-Host 'Installation failed. If Windows reports 0x800B010A or 0x800B0109, verify that this MSIX and CER came from the same release and that machine policy permits certificate trust.'
     Write-Host ('Expected signing certificate: ' + $certificate.Subject + ' / ' + $certificate.Thumbprint)

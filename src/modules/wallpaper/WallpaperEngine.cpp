@@ -174,7 +174,8 @@ QStringList WallpaperEngine::arguments(const QJsonObject &a) {
     return result;
 }
 
-QJsonObject WallpaperEngine::execute(const QString &exe, const QJsonObject &args) {
+QJsonObject WallpaperEngine::execute(const QString &exe, const QJsonObject &args,
+                                     const std::function<bool()> &cancelled) {
     auto error = validate(args);
     if (!error.isEmpty())
         return {{"error", error}};
@@ -197,7 +198,10 @@ QJsonObject WallpaperEngine::execute(const QString &exe, const QJsonObject &args
             "-properties RAW~(" +
             QString::fromUtf8(QJsonDocument(args["properties"].toObject()).toJson(QJsonDocument::Compact)) +
             ")~END");
-    process.start(exe, arguments(args));
+    const auto argumentsForLaunch = arguments(args);
+    if (cancelled && cancelled())
+        return {{"error", "Wallpaper command cancelled before launch"}};
+    process.start(exe, argumentsForLaunch);
     if (!process.waitForStarted(1500))
         return {{"error", "Could not start Wallpaper Engine CLI"}};
     if (!process.waitForFinished(5000)) {

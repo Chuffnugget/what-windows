@@ -284,6 +284,7 @@ ApplicationWindow {
             spacing: 0
 
             TitleButton {
+                id: minimiseButton
                 objectName: "windowMinimise"
                 glyph: "minimise"
                 Accessible.name: "Minimise"
@@ -291,6 +292,7 @@ ApplicationWindow {
             }
 
             TitleButton {
+                id: maximiseButton
                 objectName: "windowMaximise"
                 glyph: (window.visibility === Window.Maximized || window.visibility === Window.FullScreen)
                     ? "restore"
@@ -302,10 +304,37 @@ ApplicationWindow {
             }
 
             TitleButton {
+                id: closeButton
                 objectName: "windowClose"
                 glyph: "close"
                 Accessible.name: "Close to system tray"
                 onClicked: window.close()
+            }
+        }
+
+        // Keep the hint inside the title bar's window and outside all button hit areas.
+        Label {
+            id: captionHint
+            objectName: "windowCaptionHint"
+            readonly property Item button: minimiseButton.hovered ? minimiseButton
+                : maximiseButton.hovered ? maximiseButton : closeButton.hovered ? closeButton : null
+            visible: button !== null
+            enabled: false
+            Accessible.ignored: true
+            x: button ? Math.max(0, Math.min(titleBar.width - width,
+                Math.round(button.mapToItem(titleBar, button.width / 2, 0).x - width / 2))) : 0
+            y: titleBar.height + Theme.spaceS
+            text: button ? button.Accessible.name : ""
+            textFormat: Text.PlainText
+            leftPadding: 12
+            rightPadding: 12
+            topPadding: Theme.spaceS
+            bottomPadding: Theme.spaceS
+            font.pixelSize: Theme.fontBody
+            color: Theme.ink
+            background: Rectangle {
+                color: Theme.surface
+                border.color: Theme.outlineStrong
             }
         }
     }
@@ -317,8 +346,6 @@ ApplicationWindow {
         width: 48
         height: 44
         hoverEnabled: true
-        ToolTip.visible: hovered
-        ToolTip.text: Accessible.name
 
         background: Rectangle {
             color: titleControl.down

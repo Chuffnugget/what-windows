@@ -79,6 +79,8 @@ QVariantMap DesktopBackend::currentProfileSettings() const
     return settings_->activeProfileSettings();
 }
 
+bool DesktopBackend::configurationReadable() const { return settings_->configurationReadable(); }
+
 QString DesktopBackend::profilesDir() const
 {
     const QString dir = settings_->profilesDirPath();

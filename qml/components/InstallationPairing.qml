@@ -67,7 +67,7 @@ ColumnLayout {
             objectName: "pairingInstallation"
             Layout.fillWidth: true
             model: pairing.installations
-            textRole: "name"
+            textRole: "displayName"
             valueRole: "id"
             enabled: count > 0
             displayText: count ? currentText : "No Installations Yet"

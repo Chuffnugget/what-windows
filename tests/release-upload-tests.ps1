@@ -2,10 +2,56 @@ param([string]$OutputDirectory = (Join-Path $env:TEMP ('what-release-upload-test
 $ErrorActionPreference = 'Stop'
 New-Item -ItemType Directory -Path $OutputDirectory -Force | Out-Null
 $root = Split-Path $PSScriptRoot -Parent
+# Exercise the production source packager offline, including distribution plugins.
+$sourceFixture = Join-Path $OutputDirectory 'source-fixture'
+$upstream = Join-Path $sourceFixture 'upstream'
+$fixtureScripts = Join-Path $sourceFixture 'scripts'
+$runtime = Join-Path $sourceFixture 'runtime'
+New-Item -ItemType Directory -Path $upstream,$fixtureScripts,"$runtime/licenses" -Force | Out-Null
+Copy-Item -LiteralPath "$root/scripts/Prepare-CorrespondingSource.ps1" -Destination $fixtureScripts -Force
+$imagePlugins = @('qicns','qtiff','qwebp') | ForEach-Object { @{ file="imageformats/$_.dll" } }
+@{ qt='6.11.2'; libraries=@($imagePlugins) } | ConvertTo-Json -Depth 4 | Set-Content "$runtime/licenses/DEPENDENCIES.json"
+$fixtureModules = @('qtbase','qtdeclarative','qtimageformats','qtsvg','qtwebsockets')
+foreach ($module in $fixtureModules) {
+    Set-Content -LiteralPath "$upstream/$module-everywhere-src-6.11.2.tar.xz" -Value $module
+}
+& {
+    function Invoke-WebRequest([uri]$Uri, [string]$OutFile, [switch]$UseBasicParsing) {
+        if ($Uri.Host -ne 'download.qt.io' -or $Uri.AbsolutePath -notlike '/archive/qt/6.11/6.11.2/submodules/*') {
+            throw "Incorrect versioned Qt source URL: $Uri"
+        }
+        $name = $Uri.Segments[-1]
+        if ($name.EndsWith('.sha256')) {
+            return @{ Content=(Get-FileHash -LiteralPath (Join-Path $upstream ($name -replace '\.sha256$',''))).Hash }
+        }
+        Copy-Item -LiteralPath (Join-Path $upstream $name) -Destination $OutFile
+    }
+    & "$fixtureScripts/Prepare-CorrespondingSource.ps1" -Runtime $runtime -Destination $OutputDirectory
+}
+$sourceManifest = Get-Content "$OutputDirectory/Qt-source-SHA256SUMS.json" -Raw | ConvertFrom-Json
+foreach ($module in $fixtureModules) {
+    $archive = "$module-everywhere-src-6.11.2.tar.xz"
+    if ((Get-FileHash -LiteralPath (Join-Path $OutputDirectory $archive)).Hash -ne $sourceManifest.$archive) {
+        throw "Missing or incorrect source for $module."
+    }
+}
+Write-Host 'PASS: Qt release source archives cover deployed image plugins with matching upstream checksums.'
 foreach ($name in @('WHAT-0.0.1-beta.5-Windows-x64-Setup.exe', 'WHAT-0.0.1-beta.5-Windows-x64-UpdatePayload.msix', 'WHAT-0.0.1-beta.5-Windows-x64-Portable.zip', 'WHAT-0.0.1-beta.5-Source.zip')) {
     Set-Content -LiteralPath (Join-Path $OutputDirectory $name) -Value "fixture:$name"
 }
-@{ architecture='x64'; version='0.0.1-beta.5' } | ConvertTo-Json | Set-Content (Join-Path $OutputDirectory 'update.json')
+function Write-FixtureManifest($Directory, $Architecture, $Version) {
+    $payload = "WHAT-$Version-Windows-$Architecture-UpdatePayload.msix"
+    $manifest = @{ version=$Version; architecture=$Architecture; installer=$payload;
+        sha256=(Get-FileHash -LiteralPath (Join-Path $Directory $payload)).Hash; schema=1; minimumUpdaterVersion=1 }
+    if ($Version -like '*-beta.*') {
+        $manifest.schema = 2
+        $manifest.minimumUpdaterVersion = 2
+        $manifest.packageVersion = $Version.Replace('-beta.', '.')
+    }
+    $name = if ($Architecture -eq 'x64') { 'update.json' } else { 'update-arm64.json' }
+    $manifest | ConvertTo-Json | Set-Content (Join-Path $Directory $name)
+}
+Write-FixtureManifest $OutputDirectory 'x64' '0.0.1-beta.5'
 $global:whatUploadFixtureAssets = @(Get-ChildItem -LiteralPath $OutputDirectory -File | ForEach-Object {
     @{
         name = $_.Name
@@ -90,6 +136,31 @@ function global:gh {
     throw "Unexpected fixture CLI call: $($call -join ' ')"
 }
 try {
+    $incomplete = Join-Path $OutputDirectory 'missing-image-sources'
+    New-Item -ItemType Directory -Path $incomplete -Force | Out-Null
+    Get-ChildItem -LiteralPath $OutputDirectory -File | Where-Object Name -notlike 'qtimageformats-*.tar.xz' |
+        Copy-Item -Destination $incomplete
+    $global:whatUploadFixtureCalls = [Collections.Generic.List[string]]::new()
+    $rejected = $false
+    try { & "$root/scripts/Publish-Release.ps1" -ArtifactDirectory $incomplete -Tag 'v0.0.1-beta.5' -Repository 'fixture/what' }
+    catch { $rejected = $_.Exception.Message -like 'Qt source archives*' }
+    if (!$rejected -or $global:whatUploadFixtureCalls.Count) { throw 'Incomplete Qt sources reached the release destination.' }
+    Write-Host 'PASS: missing Qt image plugin source archive is rejected before upload.'
+    $manifestPath = Join-Path $OutputDirectory 'update.json'
+    $originalManifest = [IO.File]::ReadAllBytes($manifestPath)
+    foreach ($invalid in @(@{sha256=('0' * 64)}, @{installer='wrong.msix'}, @{schema=1; minimumUpdaterVersion=1},
+                           @{schema='2'}, @{minimumUpdaterVersion=3}, @{packageVersion='0.0.1.4'})) {
+        $broken = Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json
+        foreach ($key in $invalid.Keys) { $broken.$key = $invalid[$key] }
+        try {
+            $broken | ConvertTo-Json | Set-Content -LiteralPath $manifestPath
+            $rejected = $false
+            try { & "$root/scripts/Publish-Release.ps1" -ArtifactDirectory $OutputDirectory -Tag 'v0.0.1-beta.5' -Repository 'fixture/what' }
+            catch { $rejected = $_.Exception.Message -match 'payload|updater schema' }
+            if (!$rejected -or $global:whatUploadFixtureCalls.Count) { throw "Invalid update manifest reached the release destination: $($invalid.Keys)" }
+        } finally { [IO.File]::WriteAllBytes($manifestPath, $originalManifest) }
+    }
+    Write-Host 'PASS: incorrect payload, checksum, schema and package version are rejected before upload.'
     foreach ($case in @('new', 'draft', 'published', 'destination-lookup-failed', 'destination-invalid-json')) {
         $global:whatUploadFixtureCase = $case
         $global:whatUploadFixtureCalls = [Collections.Generic.List[string]]::new()
@@ -138,7 +209,7 @@ try {
     foreach ($ending in @('Setup.exe', 'UpdatePayload.msix', 'Portable.zip')) {
         Set-Content (Join-Path $OutputDirectory "WHAT-0.0.1-beta.5-Windows-arm64-$ending") 'ARM64 fixture'
     }
-    @{ architecture='arm64'; version='0.0.1-beta.5' } | ConvertTo-Json | Set-Content (Join-Path $OutputDirectory 'update-arm64.json')
+    Write-FixtureManifest $OutputDirectory 'arm64' '0.0.1-beta.5'
     $global:whatUploadFixtureAssets = @(Get-ChildItem -LiteralPath $OutputDirectory -File | ForEach-Object {
         @{ name=$_.Name; size=$_.Length; state='uploaded'; digest=('sha256:' + (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()) }
     })
@@ -162,10 +233,11 @@ try {
         foreach ($ending in @('Setup.exe', 'UpdatePayload.msix', 'Portable.zip')) {
             Set-Content (Join-Path $stableDirectory "WHAT-0.0.1-Windows-$architecture-$ending") "Stable $architecture $ending fixture"
         }
-        $manifestName = if ($architecture -eq 'x64') { 'update.json' } else { 'update-arm64.json' }
-        @{ architecture=$architecture; version='0.0.1' } | ConvertTo-Json | Set-Content (Join-Path $stableDirectory $manifestName)
+        Write-FixtureManifest $stableDirectory $architecture '0.0.1'
     }
     Set-Content (Join-Path $stableDirectory 'WHAT-0.0.1-Source.zip') 'Stable source fixture'
+    Get-ChildItem -LiteralPath $OutputDirectory -File | Where-Object { $_.Name -like '*.tar.xz' -or $_.Name -eq 'Qt-source-SHA256SUMS.json' } |
+        Copy-Item -Destination $stableDirectory
     $global:whatUploadFixtureAssets = @(Get-ChildItem -LiteralPath $stableDirectory -File | ForEach-Object {
         @{ name=$_.Name; size=$_.Length; state='uploaded'; digest=('sha256:' + (Get-FileHash -LiteralPath $_.FullName).Hash.ToLowerInvariant()) }
     })

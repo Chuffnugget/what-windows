@@ -1,5 +1,6 @@
 #include "DesktopLayoutYaml.h"
 #include "DesktopArchive.h"
+#include "app/ConfigurationFile.h"
 #include "app/SettingsStore.h"
 #include <QFile>
 #include <QHash>
@@ -53,9 +54,11 @@ void emitValue(YAML::Emitter &out, const QJsonValue &value) {
     }
 }
 
+constexpr double maximumCoordinate = 10000000;
+
 bool validDimension(const QJsonValue &value, bool positive) {
     return value.isDouble() && std::isfinite(value.toDouble()) &&
-        std::abs(value.toDouble()) <= 10000000 && (!positive || value.toDouble() > 0);
+        std::abs(value.toDouble()) <= maximumCoordinate && (!positive || value.toDouble() > 0);
 }
 
 // Null binding fields are placeholders for a choice the user hasn't made yet.
@@ -172,10 +175,15 @@ QJsonObject DesktopLayoutYaml::decodeWidget(const QJsonObject &doc, QString &err
     const auto defaults = settingDefaults(kind);
     const auto settings = projectSettings(doc["settings"].toObject(), defaults, false);
     if (!allowOmittedGeometry) {
+        static const QRegularExpression expression(QStringLiteral("\\{[\\{%#]"));
+        const auto data = settings["action"].toObject()["data"].toObject();
+        int count = 0;
+        for (const auto &value : data)
+            if (value.isString() && expression.match(value.toString()).hasMatch() && ++count > maximumActionTemplates)
+                return fail(QString("Use at most %1 action templates. Other fields can use literal values.").arg(maximumActionTemplates));
         for (auto it = defaults.begin(); it != defaults.end(); ++it) {
             const auto value = settings.value(it.key());
             if (value.isUndefined()) continue;
-            static const QRegularExpression expression(QStringLiteral("\\{[\\{%#]"));
             const QStringList templateFields{"visible", "caption", "icon", "iconColor", "label", "decimals",
                                               "gaugeMin", "gaugeMax", "warningThreshold"};
             if (value.isString() && expression.match(value.toString()).hasMatch()) {
@@ -247,7 +255,7 @@ QJsonObject DesktopLayoutYaml::decodeProfile(QJsonObject document, QString &erro
     }
     QJsonArray widgets;
     QSet<QString> ids;
-    auto states = document["widgetState"].toObject();
+    auto states = document.value("widgetState").toObject();
     for (const auto &entry : document["widgets"].toArray()) {
         auto widget = decodeWidget(entry.toObject(), error, true);
         const auto id = widget["idKey"].toString();
@@ -268,6 +276,10 @@ QJsonObject DesktopLayoutYaml::decodeProfile(QJsonObject document, QString &erro
 QByteArray DesktopLayoutYaml::encode(const QJsonObject &doc) {
     YAML::Emitter out;
     emitValue(out, doc);
+    // The portable wrapper and saved card state can push an otherwise valid
+    // layout over the reader's limit. Try compact YAML flow syntax first.
+    if (qint64(out.size()) + 1 > DesktopArchive::maximumBytes)
+        return QJsonDocument(doc).toJson(QJsonDocument::Compact);
     return QByteArray(out.c_str(), out.size()) + '\n';
 }
 
@@ -281,11 +293,16 @@ QJsonObject DesktopLayoutYaml::parse(const QByteArray &bytes, QString &error) {
 
 QJsonObject DesktopLayoutYaml::read(const QString &path, QString &error) {
     QFile file(path);
-    if (!file.open(QIODevice::ReadOnly)) { error = file.errorString(); return {}; }
-    const auto bytes = file.read(DesktopArchive::maximumBytes + 1);
+    return read(file, error);
+}
+
+QJsonObject DesktopLayoutYaml::read(QFile &file, QString &error) {
+    QByteArray bytes;
+    error = ConfigurationFile::readComplete(file, bytes, DesktopArchive::maximumBytes);
+    if (!error.isEmpty()) return {};
     // Existing files were written by Qt's JSON encoder. Keep its exact string
     // and number handling for legacy documents, including escaped Unicode.
-    if (bytes.size() <= DesktopArchive::maximumBytes && bytes.trimmed().startsWith('{')) {
+    if (bytes.trimmed().startsWith('{')) {
         const auto json = QJsonDocument::fromJson(bytes);
         if (json.isObject() && !json.object().contains("layout_version")
             && (json.object().contains("widgets") || json.object()["version"] == QJsonValue(1)))
@@ -294,9 +311,43 @@ QJsonObject DesktopLayoutYaml::read(const QString &path, QString &error) {
     return parse(bytes, error);
 }
 
+QJsonObject DesktopLayoutYaml::readLocalProfile(const QString &path, QString &error) {
+    auto document = read(path, error);
+    if (!error.isEmpty()) return {};
+    if (document.value("layout_version") == QJsonValue(1)) {
+        // Earlier boards snapped an accepted position after clamping it. The largest
+        // selectable grid step is 2000, so the rounded integer can overshoot by at most 1000.
+        auto widgets = document["widgets"].toArray();
+        for (qsizetype i = 0; i < widgets.size(); ++i) {
+            auto widget = widgets[i].toObject();
+            auto location = widget["location"].toObject();
+            bool repaired = false;
+            for (const auto *axis : {"x", "y"}) {
+                const auto value = location.value(axis);
+                const auto number = value.toDouble();
+                if (value.isDouble() && number == std::trunc(number) && std::abs(number) > maximumCoordinate
+                        && std::abs(number) <= maximumCoordinate + 1000) {
+                    location[axis] = std::copysign(maximumCoordinate, number);
+                    repaired = true;
+                }
+            }
+            if (repaired) {
+                widget["location"] = location;
+                widgets[i] = widget;
+            }
+        }
+        if (document["widgets"].isArray()) document["widgets"] = widgets;
+    }
+    return decodeProfile(document, error);
+}
+
 QString DesktopLayoutYaml::write(const QString &path, const QJsonObject &document) {
     const auto bytes = encode(document);
-    if (bytes.size() > DesktopArchive::maximumBytes) return "Desktop YAML exceeds the 16 MiB limit.";
+    // The profile and archive wrappers also consume the reader's depth and value budgets.
+    // Check the actual bytes before replacing a working file.
+    QString error;
+    parse(bytes, error);
+    if (!error.isEmpty()) return error;
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) return file.errorString();
     return {};

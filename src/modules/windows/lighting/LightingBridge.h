@@ -73,12 +73,13 @@ inline int lightingServer() {
     auto snapshot = [&] {
         JsonArray result;
         for (auto &[id, device] : devices) {
-            if (!available(device.lamps))
+            const bool hasControl = available(device.lamps);
+            if (!hasControl)
                 device.known = false;
             JsonObject row;
             row.SetNamedValue(L"id", JsonValue::CreateStringValue(id));
             row.SetNamedValue(L"name", text(device.name));
-            row.SetNamedValue(L"available", JsonValue::CreateBooleanValue(available(device.lamps)));
+            row.SetNamedValue(L"available", JsonValue::CreateBooleanValue(hasControl));
             row.SetNamedValue(L"lamp_count",
                               JsonValue::CreateNumberValue(device.lamps ? device.lamps.LampCount() : 0));
             row.SetNamedValue(L"rgb", device.known ? static_cast<IJsonValue>(device.rgb)
@@ -101,20 +102,26 @@ inline int lightingServer() {
             continue;
         }
         JsonObject reply;
+        IJsonValue unknownDevice{nullptr};
         try {
             const auto request = JsonObject::Parse(to_hstring(line));
             reply.SetNamedValue(L"request", request.GetNamedValue(L"request"));
             const auto operation = request.GetNamedString(L"operation");
             if (operation == L"scan")
                 scan();
-            else if (operation == L"set") {
+            else if (operation == L"set" || operation == L"guarded_set") {
                 auto it = devices.find(std::wstring(request.GetNamedString(L"device")));
                 if (it == devices.end())
                     throw hresult_invalid_argument(L"Lighting device disconnected. Refresh devices.");
                 auto &device = it->second;
-                if (!available(device.lamps))
+                const auto deviceId = request.GetNamedValue(L"device");
+                if (!available(device.lamps)) {
+                    device.known = false;
+                    unknownDevice = deviceId;
+                    reply.SetNamedValue(L"unavailable", JsonValue::CreateBooleanValue(true));
                     throw hresult_access_denied(
                         L"Windows has not granted lighting control. Check Dynamic Lighting priority.");
+                }
                 const auto rgb = request.GetNamedArray(L"rgb");
                 const double brightness = request.GetNamedNumber(L"brightness");
                 if (rgb.Size() != 3 || !std::isfinite(brightness) || brightness < 0 || brightness > 100)
@@ -125,6 +132,24 @@ inline int lightingServer() {
                         std::floor(channel) != channel)
                         throw hresult_invalid_argument(L"Invalid RGB channel.");
                 }
+                if (operation == L"guarded_set") {
+                    // Device availability may block. Obtain fresh approval from
+                    // WHAT immediately before the first native change.
+                    JsonObject ready;
+                    ready.SetNamedValue(L"request", request.GetNamedValue(L"request"));
+                    ready.SetNamedValue(L"ready", JsonValue::CreateBooleanValue(true));
+                    const auto frame = to_string(ready.Stringify()) + "\n";
+                    char approval = 0;
+                    if (!WriteFile(output, frame.data(), DWORD(frame.size()), &count, nullptr) ||
+                        count != frame.size() || !ReadFile(input, &approval, 1, &count, nullptr) || count != 1)
+                        break; // Parent exited or revoked access. Release handles below.
+                    if (approval != 'Y')
+                        throw hresult_access_denied(L"Lighting command cancelled: connection, permission or deadline changed.");
+                }
+                // A partial write has no reliable colour readback. Preserve the
+                // previous value only when the command was rejected before I/O.
+                device.known = false;
+                unknownDevice = deviceId;
                 device.lamps.IsEnabled(true);
                 device.lamps.BrightnessLevel(brightness / 100.0);
                 device.lamps.SetColor(Windows::UI::Color{255, uint8_t(rgb.GetNumberAt(0)),
@@ -140,6 +165,7 @@ inline int lightingServer() {
                                 text(devices.empty() ? L"No compatible Dynamic Lighting devices found."
                                                      : L"Dynamic Lighting devices detected."));
             reply.SetNamedValue(L"devices", snapshot());
+            unknownDevice = nullptr;
         } catch (const hresult_error &error) {
             reply.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(false));
             reply.SetNamedValue(L"status", text(L"Windows Dynamic Lighting: " + error.message()));
@@ -147,6 +173,8 @@ inline int lightingServer() {
             reply.SetNamedValue(L"ok", JsonValue::CreateBooleanValue(false));
             reply.SetNamedValue(L"status", text(L"Windows lighting request failed."));
         }
+        if (unknownDevice)
+            reply.SetNamedValue(L"unknown_device", unknownDevice);
         line.clear();
         auto data = to_string(reply.Stringify()) + "\n";
         DWORD written = 0;

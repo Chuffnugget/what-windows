@@ -8,12 +8,27 @@ $source = Join-Path $work 'openssl-3.5.9'
 New-Item -ItemType Directory -Path $work -Force | Out-Null
 
 function Get-VerifiedArchive([string]$Url, [string]$Path, [string]$Hash) {
-    if (!(Test-Path -LiteralPath $Path)) {
+    if ((Test-Path -LiteralPath $Path -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -eq $Hash) { return }
+
+    $partial = "$Path.$([guid]::NewGuid().ToString('N')).partial"
+    try {
         Write-Host "Downloading $(Split-Path $Path -Leaf)..."
-        Invoke-WebRequest $Url -OutFile $Path -UseBasicParsing
-    }
-    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Hash) {
-        throw "Archive checksum differs: $Path. Remove it and retry."
+        Invoke-WebRequest $Url -OutFile $partial -UseBasicParsing -ErrorAction Stop
+        if ((Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash -ne $Hash) {
+            throw "Downloaded archive checksum differs: $Url."
+        }
+        if ([IO.File]::Exists($Path)) {
+            [IO.File]::Replace($partial, $Path, [NullString]::Value)
+        } else {
+            try { [IO.File]::Move($partial, $Path) }
+            catch [IO.IOException] {
+                # Another architecture may have finished the same download first.
+                if (![IO.File]::Exists($Path) -or (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Hash) { throw }
+            }
+        }
+    } finally {
+        if ([IO.File]::Exists($partial)) { [IO.File]::Delete($partial) }
     }
 }
 
@@ -37,6 +52,16 @@ function Expand-PerlRuntime([string]$Archive, [string]$Destination) {
     Set-Content -LiteralPath $completed -Value '5.40.0.1' -Encoding ASCII
 }
 
+function Expand-OpenSSLSource([string]$Archive, [string]$SourceDirectory) {
+    $ready = Join-Path $SourceDirectory '.what-source-ready'
+    $configure = Join-Path $SourceDirectory 'Configure'
+    if ((Test-Path -LiteralPath $ready -PathType Leaf) -and (Test-Path -LiteralPath $configure -PathType Leaf)) { return }
+    if (Test-Path -LiteralPath $ready) { Remove-Item -LiteralPath $ready -Force }
+    Invoke-Checked 'tar.exe' @('-xf', $Archive, '-C', (Split-Path -Parent $SourceDirectory))
+    if (!(Test-Path -LiteralPath $configure -PathType Leaf)) { throw "OpenSSL extraction did not produce $configure." }
+    Set-Content -LiteralPath $ready -Value 'complete' -Encoding ASCII
+}
+
 # A portable build tool, installed only under this checkout. MSYS Perl cannot
 # generate a native MSVC build, so do not pick Git's perl.exe from PATH.
 if (!$Perl) {
@@ -48,9 +73,7 @@ if (!$Perl) {
 }
 $archive = Join-Path $root 'openssl-3.5.9.tar.gz'
 Get-VerifiedArchive 'https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz' $archive '603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a'
-if (!(Test-Path -LiteralPath "$source/Configure")) {
-    Invoke-Checked 'tar.exe' @('-xf', $archive, '-C', $work)
-}
+Expand-OpenSSLSource $archive $source
 $vswhere = Find-Tool 'vswhere.exe' @('C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe')
 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$vs) { throw 'Install the Visual Studio Desktop C++ build tools.' }

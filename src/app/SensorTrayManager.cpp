@@ -126,8 +126,8 @@ QString SensorTrayManager::compact(const QVariantMap &reading) {
 
 QString SensorTrayManager::moduleName(const QString &source) {
     static const QMap<QString, QString> names{{"windows", "Windows"}, {"hwinfo", "HWiNFO"},
-        {"icue", "iCUE"}, {"nvidia", "NVIDIA"}, {"beacn", "BEACN"},
-        {"coretemp", "Core Temp"}, {"wallpaper", "Wallpaper Engine"}, {"custom", "Custom"}};
+        {"icue", "iCUE"}, {"nvidia", "NVIDIA"}, {"beacn", "BEACN"}, {"voicemeeter", "Voicemeeter"},
+        {"coretemp", "Core Temp"}, {"flux", "f.lux"}, {"wallpaper", "Wallpaper Engine"}, {"custom", "Custom"}};
     return names.value(source, source);
 }
 
@@ -140,7 +140,8 @@ QString SensorTrayManager::tooltip(const QVariantMap &reading) {
         return title + "\nUnavailable";
     QString value;
     if (reading["kind"] == "number") {
-        const bool temperature = QStringList{"C", "°C", "F", "°F", "K"}.contains(reading["unit"].toString());
+        const bool temperature = reading["source"] != "flux" &&
+                                 QStringList{"C", "°C", "F", "°F", "K"}.contains(reading["unit"].toString());
         value = QString::number(reading["value"].toDouble(), temperature ? 'f' : 'g', temperature ? 1 : 15);
     }
     else if (reading["kind"] == "binary")
@@ -198,16 +199,71 @@ QImage SensorTrayManager::render(const QString &text, const QVariantMap &style, 
 }
 
 void SensorTrayManager::setReadings(const QVariantList &rows, bool complete) {
-    taskbar->setReadings(rows);
-    readings.clear();
-    for (auto value : rows) {
-        auto row = value.toMap();
-        readings.insert(row["id"].toString(), row);
+    setReadingIndex(indexReadings(rows), complete);
+}
+
+QHash<QString, QVariantMap> SensorTrayManager::indexReadings(const QVariantList &rows) {
+    QHash<QString, QVariantMap> index;
+    index.reserve(rows.size());
+    for (const auto &value : rows) {
+        const auto row = value.toMap();
+        if (!row.value("controlOnly").toBool() && !row.value("id").toString().isEmpty())
+            index.insert(row.value("id").toString(), row);
     }
-    // Icon-only batches are incomplete; a search waits for the full browsing catalogue.
-    readingsComplete = complete;
+    return index;
+}
+
+void SensorTrayManager::setReadingIndex(const QHash<QString, QVariantMap> &rows, bool complete) {
+    readings = rows;
+    // Keep the full picker index across live icon-only samples while its dialog is open.
+    if (complete) {
+        choices = rows;
+        readingsComplete = true;
+    }
+    taskbar->setReadingIndex(rows, availableChoices());
+    QVariantMap visible;
+    for (const auto &id : pickerPreviewIds()) {
+        const auto row = rows.value(id);
+        visible.insert(id, usable(row) ? tooltip(row).section('\n', 0, 0) : QStringLiteral("Unavailable"));
+    }
+    if (visible != pickerPreviews) {
+        pickerPreviews = std::move(visible);
+        emit pickerPreviewsChanged();
+    }
     preparePicker();
     refresh();
+}
+
+void SensorTrayManager::setPickerViewport(int first, int count) {
+    pickerFirst = qMax(0, first);
+    pickerCount = qBound(0, count, 128);
+}
+
+QSet<QString> SensorTrayManager::pickerPreviewIds() const {
+    QSet<QString> ids;
+    if (!pickerActive)
+        return ids;
+    const int first = qMin(pickerFirst, pickerModelData.rowCount());
+    const int count = qMin(pickerCount, pickerModelData.rowCount() - first);
+    for (int i = first; i < first + count; ++i) {
+        const auto row = pickerModelData.data(pickerModelData.index(i), BrowserModel::Row).toMap();
+        const auto id = row.value("id").toString();
+        if (!id.isEmpty())
+            ids.insert(id);
+    }
+    return ids;
+}
+
+void SensorTrayManager::invalidatePickerCatalogue() {
+    readingsComplete = false;
+    choices.clear();
+    taskbar->setChoices({});
+    if (pickerActive) {
+        ++pickerGeneration;
+        pickerPending = true;
+        pickerModelData.replace({});
+        emit pickerChanged();
+    }
 }
 
 namespace {
@@ -269,6 +325,7 @@ QVariantList pickerRows(const QHash<QString, QVariantMap> &readings, const QStri
 
 void SensorTrayManager::searchPicker(const QString &query, const QVariantMap &collapsed) {
     pickerActive = true;
+    taskbar->setChoices(availableChoices());
     pickerQuery = query;
     pickerCollapsed = collapsed;
     pickerPending = true;
@@ -279,6 +336,11 @@ void SensorTrayManager::searchPicker(const QString &query, const QVariantMap &co
 
 void SensorTrayManager::closePicker() {
     pickerActive = false;
+    taskbar->setChoices(readings);
+    if (!pickerPreviews.isEmpty()) {
+        pickerPreviews.clear();
+        emit pickerPreviewsChanged();
+    }
     pickerPending = false;
     ++pickerGeneration;
     pickerModelData.replace({});
@@ -291,7 +353,7 @@ void SensorTrayManager::preparePicker() {
     pickerPending = false;
     const auto generation = pickerGeneration;
     // Copy-on-write snapshots keep sorting, grouping and text formatting off the GUI thread.
-    const auto snapshot = readings;
+    const auto snapshot = choices;
     const auto query = pickerQuery;
     const auto collapsed = pickerCollapsed;
     pickerJob.submit([snapshot, query, collapsed] { return pickerRows(snapshot, query, collapsed); },
@@ -315,12 +377,12 @@ void SensorTrayManager::attachMainTray(QSystemTrayIcon *icon) {
 }
 
 void SensorTrayManager::setSensor(const QString &id, const QString &sensor) {
-    if (!readings.contains(sensor)) return;
+    if (!availableChoices().contains(sensor)) return;
     for (qsizetype i = 0; i < configuration.size(); ++i) {
         auto entry = configuration[i].toMap();
         if (entry["id"] != id || (id != "main" && !DesktopIconOptions::isDesktop(entry))) continue;
         entry["sensor"] = sensor;
-        entry["source"] = readings[sensor]["source"];
+        entry["source"] = availableChoices().value(sensor).value("source");
         entry["image"] = "";
         if (DesktopIconOptions::isDesktop(entry)) entry["symbol"] = "";
         configuration[i] = entry;
@@ -408,9 +470,9 @@ void SensorTrayManager::addSelected(const QStringList &ids) {
     for (const auto &id : ids) {
         if (configuration.size() >= 65)
             break;
-        if (existing.contains(id) || !readings.contains(id))
+        if (existing.contains(id) || !availableChoices().contains(id))
             continue;
-        configuration << defaults(id, readings[id]["name"].toString());
+        configuration << defaults(id, availableChoices().value(id).value("name").toString());
         existing.insert(id);
         changed = true;
     }
@@ -419,13 +481,14 @@ void SensorTrayManager::addSelected(const QStringList &ids) {
 }
 
 void SensorTrayManager::add(const QString &id) {
-    if (!readings.contains(id) || configuration.size() >= 65)
+    if (!availableChoices().contains(id) || configuration.size() >= 65)
         return;
     for (auto item : configuration)
         if (item.toMap()["id"] == id)
             return;
-    auto entry = defaults(id, readings[id]["name"].toString());
-    entry["source"] = readings[id]["source"];
+    const auto reading = availableChoices().value(id);
+    auto entry = defaults(id, reading.value("name").toString());
+    entry["source"] = reading.value("source");
     configuration << entry;
     save();
 }
@@ -539,7 +602,7 @@ void SensorTrayManager::refresh() {
         if (artwork) {
             preview = artwork->preview;
             const bool hasTarget = icon || (id == "main" && mainTray);
-            if (hasTarget && (!rendered.contains(id) || rendered.value(id) != text)) {
+            if (hasTarget && (!rendered.contains(id) || rendered.value(id) != artwork->request.text)) {
                 QIcon image;
                 for (const auto &pixels : artwork->images)
                     image.addPixmap(QPixmap::fromImage(pixels));
@@ -549,7 +612,7 @@ void SensorTrayManager::refresh() {
                     mainTray->setIcon(sensor.isEmpty() && s["image"].toString().isEmpty()
                                           ? QIcon(":/assets/app-icon.ico")
                                           : image);
-                rendered[id] = text;
+                rendered[id] = artwork->request.text;
             }
         }
         if (id == "main" && mainTray && mainTray->toolTip() != tip)

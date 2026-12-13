@@ -95,7 +95,7 @@ ColumnLayout {
             id: live
             clip: true
             function snapshot(feed) {
-                const result = {installation: feed.installation.name || feed.binding.installationName || feed.binding.installationId,
+                const result = {installation: feed.installation.displayName || feed.binding.installationName || feed.binding.installationId,
                                 entity_id: feed.binding.entityId};
                 if (!feed.online) result.status = qsTr("Home Assistant disconnected or sharing unavailable");
                 else if (feed.limitReached) result.status = qsTr("Subscription limit reached");

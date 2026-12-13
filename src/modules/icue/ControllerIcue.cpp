@@ -35,7 +35,7 @@ void Controller::setIcueOption(const QString &option, bool enabled) {
         acceptIcue({});
     }
     if (option == "automation" && !enabled)
-        acceptIcueAutomation({});
+        resetIcueAutomation();
     log("iCUE " + option + (enabled ? " enabled" : " disabled"));
     pollIcue();
     browserPending = true;
@@ -65,14 +65,21 @@ QJsonObject Controller::icueAutomationState() const {
     return data;
 }
 
-void Controller::acceptIcueAutomation(QJsonObject data) {
+void Controller::resetIcueAutomation() {
+    // Clear profiles, routes and Lighting Link inventory on their owner thread.
+    // FIFO ordering puts the reset after a pending poll and before a rapid re-enable.
+    icueAutomationJob.post([automation = icueAutomation] { automation->poll(false); });
+    acceptIcueAutomation({});
+}
+
+void Controller::acceptIcueAutomation(QJsonObject data, QElapsedTimer started) {
     if (!icueAutomationEnabled())
         data = {{"enabled", false}, {"connected", false}, {"controls", QJsonArray{}}, {"status", "Disabled"}};
     if (automationData["status"] != data["status"])
         log("iCUE Automation: " + data["status"].toString());
     const bool modified = automationData != data;
     automationData = data;
-    automationClock.start();
+    automationClock = started;
     mergeReadings("icue", data["readings"].toArray(), 4);
     if (automationData["telemetry_status"] != lastAutomationTelemetryStatus) {
         lastAutomationTelemetryStatus = automationData["telemetry_status"].toString();
@@ -98,7 +105,7 @@ void Controller::setIcueControl(bool enabled) {
     log(enabled ? "iCUE remote control enabled" : "iCUE remote control disabled; returning lighting to iCUE");
 }
 
-void Controller::acceptIcue(QJsonObject data) {
+void Controller::acceptIcue(QJsonObject data, QElapsedTimer started) {
     if (!icueDirectEnabled())
         data = {{"enabled", false}, {"connected", false}, {"status", "Disabled"}, {"devices", QJsonArray{}}};
     data["control_enabled"] = icueDirectEnabled() && settings.value("modules/icue/control", false).toBool();
@@ -115,7 +122,7 @@ void Controller::acceptIcue(QJsonObject data) {
             log("iCUE " + device["model"].toString() + ": " + device["topology_status"].toString());
     }
     icueData = data;
-    icueClock.start();
+    icueClock = started;
     QJsonArray readings;
     for (auto item : data["devices"].toArray()) {
         const auto device = item.toObject();
@@ -159,8 +166,8 @@ void Controller::pollIcue() {
         auto sdk = icueSdk;
         const bool reset = icueReset;
         icueReset = false;
-        icueJob.onStatus = [this](QString error) {
-            if (!error.isEmpty())
+        icueJob.onStatus = [this, generation](QString error) {
+            if (!error.isEmpty() && localIcueEpoch->load() == generation)
                 acceptIcue({{"status", error}});
         };
         icueJob.submit(
@@ -169,9 +176,9 @@ void Controller::pollIcue() {
                     sdk->poll(false);
                 return sdk->poll(direct);
             },
-            [this, generation](QJsonObject data) {
+            [this, generation, started = sampleStart()](QJsonObject data) {
                 if (localIcueEpoch->load() == generation)
-                    acceptIcue(data);
+                    acceptIcue(data, started);
                 // A configuration change can request another release while this job
                 // is active. Drain it now instead of blocking queued commands until
                 // the next periodic poll (which may be stopped).
@@ -184,14 +191,14 @@ void Controller::pollIcue() {
     if (!icueAutomationJob.isRunning() && !icueAutomationPending &&
         (automated || automationData["enabled"].toBool())) {
         auto automation = icueAutomation;
-        icueAutomationJob.onStatus = [this](QString error) {
-            if (!error.isEmpty())
+        icueAutomationJob.onStatus = [this, generation](QString error) {
+            if (!error.isEmpty() && localIcueEpoch->load() == generation)
                 acceptIcueAutomation({{"status", error}});
         };
         icueAutomationJob.submit([automation, automated] { return automation->poll(automated); },
-                                 [this, generation](QJsonObject data) {
+                                 [this, generation, started = sampleStart()](QJsonObject data) {
                                      if (localIcueEpoch->load() == generation)
-                                         acceptIcueAutomation(data);
+                                         acceptIcueAutomation(data, started);
                                      runLocalIcueCommand();
                                  });
     }

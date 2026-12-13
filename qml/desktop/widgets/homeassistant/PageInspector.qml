@@ -22,7 +22,7 @@ ColumnLayout {
         objectName: "desktopPageInstallation"
         Layout.fillWidth: true
         model: editor.sites
-        textRole: "name"
+        textRole: "displayName"
         currentIndex: editor.sites.findIndex(item => item.id === editor.installationId)
         displayText: currentIndex < 0 ? qsTr("Choose an installation") : currentText
         Accessible.name: qsTr("Home Assistant installation")

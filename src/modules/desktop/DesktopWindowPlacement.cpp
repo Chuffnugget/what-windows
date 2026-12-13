@@ -48,7 +48,17 @@ void DesktopWindowPlacement::sizeToAvailableGeometry()
     mainWindow_->setGeometry(r);
 }
 
-void DesktopWindowPlacement::applyStartupChrome()
+void DesktopWindowPlacement::showCanvas(bool activate)
+{
+    if (!mainWindow_) return;
+    // Suppress activation only during the native show. A later click or Open
+    // Desktop must still be able to focus the canvas and its editors.
+    if (!activate) mainWindow_->setFlag(Qt::WindowDoesNotAcceptFocus, true);
+    mainWindow_->setVisibility(QWindow::Windowed);
+    if (!activate) mainWindow_->setFlag(Qt::WindowDoesNotAcceptFocus, false);
+}
+
+void DesktopWindowPlacement::applyStartupChrome(bool activate)
 {
     if (!mainWindow_) return;
 
@@ -57,7 +67,7 @@ void DesktopWindowPlacement::applyStartupChrome()
     desktop_.reset();
 #endif
     sizeToAvailableGeometry();
-    mainWindow_->setVisibility(QWindow::Windowed);
+    showCanvas(activate);
     sticky_ = true;
 #ifdef Q_OS_WIN
     if (!desktop_) desktop_ = std::make_unique<DesktopPlacement>(nullptr, true);
@@ -65,7 +75,7 @@ void DesktopWindowPlacement::applyStartupChrome()
 #endif
 }
 
-void DesktopWindowPlacement::showNormal()
+void DesktopWindowPlacement::showNormal(bool activate)
 {
     if (!mainWindow_) return;
     sticky_ = false;
@@ -76,7 +86,7 @@ void DesktopWindowPlacement::showNormal()
 
     mainWindow_->setFlags(Qt::Tool | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
                           Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint);
-    mainWindow_->setVisibility(QWindow::Windowed);
+    showCanvas(activate);
 }
 
 void DesktopWindowPlacement::bringToFront()
@@ -106,7 +116,7 @@ void DesktopWindowPlacement::minimize()
 #endif
 }
 
-void DesktopWindowPlacement::stickyFullscreen()
+void DesktopWindowPlacement::stickyFullscreen(bool activate)
 {
-    applyStartupChrome();
+    applyStartupChrome(activate);
 }

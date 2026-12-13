@@ -45,6 +45,10 @@ function connectionText(controller, key) {
             return "Not running";
         return "Checking…";
     }
+    if (key === "voicemeeter") {
+        const mixer = controller.voicemeeter;
+        return !mixer.enabled ? "Disabled" : mixer.connected ? "Connected" : "Not connected";
+    }
     if (key === "beacn") {
         const beacn = controller.beacn;
         if (!beacn.enabled)
@@ -57,6 +61,11 @@ function connectionText(controller, key) {
         if (!status.windowsEnabled)
             return "Disabled";
         return status.windowsHealthy ? "Collecting" : "Waiting for readings";
+    }
+    if (key === "flux") {
+        if (!status.fluxEnabled)
+            return "Disabled";
+        return status.fluxConnected ? "Receiving" : status.fluxListening ? "Waiting for f.lux" : "Not listening";
     }
     if (key === "coretemp") {
         if (!status.coretempEnabled)
@@ -97,6 +106,8 @@ function enabled(controller, key) {
         return controller.customSources.enabled;
     if (key === "beacn")
         return controller.beacn.enabled === true;
+    if (key === "voicemeeter")
+        return controller.voicemeeter.enabled === true;
     if (key === "wallpaper")
         return controller.wallpaper.enabled === true;
     return controller.info[key + "Enabled"] === true;
@@ -123,6 +134,8 @@ function connected(controller, key) {
         return controller.customSources.enabled;
     case "beacn":
         return controller.beacn.ready === true;
+    case "voicemeeter":
+        return controller.voicemeeter.connected === true;
     case "wallpaper":
         return controller.wallpaper.running === true;
     case "hwinfo":

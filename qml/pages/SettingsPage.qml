@@ -11,12 +11,8 @@ DragScrollView {
         if (!ready || !connectionDirty || !port.acceptableInput)
             return;
         connectionDirty = false;
-        controller.saveSettings(settingsScroll.status.sampleSeconds,
-            settingsScroll.status.publishSeconds,
-            Number(port.text),
-            settingsScroll.status.license,
-            settingsScroll.status.startup);
-        port.text = String(settingsScroll.status.configuredPort);
+        controller.saveApiPort(Number(port.text));
+        port.text = String(controller.configuredPort());
     }
 
     // Debounce typing; do not save the initial values while controls are being populated.
@@ -31,11 +27,7 @@ DragScrollView {
         id: heartbeatSave
 
         interval: 500
-        onTriggered: controller.saveSettings(settingsScroll.status.sampleSeconds,
-            publishing.value,
-            settingsScroll.status.configuredPort,
-            settingsScroll.status.license,
-            settingsScroll.status.startup)
+        onTriggered: controller.saveHeartbeat(publishing.value)
     }
 
     Timer {
@@ -48,7 +40,6 @@ DragScrollView {
     Component.onCompleted: {
         publishing.value = status.publishSeconds;
         port.text = String(status.configuredPort);
-        startup.checked = status.startup;
         Qt.callLater(function () {
             settingsScroll.ready = true;
         });
@@ -80,6 +71,11 @@ DragScrollView {
     property string configurationMessage: ""
     property bool ready: false
     property bool connectionDirty: false
+    // A late listener failure can restore the previous port after a save.
+    onStatusChanged: {
+        if (ready && !connectionDirty && port.text !== String(status.configuredPort))
+            port.text = String(status.configuredPort);
+    }
     signal notification(string message)
     signal entityCleanupRequested
     signal timingRequested
@@ -186,7 +182,7 @@ DragScrollView {
                 id: cleanupInstallation
                 objectName: "cleanupInstallation"
                 model: controller.installationConfiguration
-                textRole: "name"
+                textRole: "displayName"
                 valueRole: "id"
                 Layout.fillWidth: true
                 ToolTip.text: "Only this installation's entity registry will be inspected or cleaned. It must have an authenticated Local connection."
@@ -287,7 +283,8 @@ DragScrollView {
 
             query: settingsSearch.text
             title: "Home Assistant Installations"
-            keywords: "default home desktop widgets api mqtt broker host port username password tls ssl certificate remote cloud nabu casa fallback heartbeat sensor updates publish interval fast rate local sharing start stop restart"
+            keywords: "default home desktop widgets api mqtt broker host port username password tls ssl certificate remote cloud nabu casa fallback heartbeat local sharing start stop restart "
+                + deliverySection.title + " " + deliverySection.keywords
             detail: "Named API and MQTT connections, pairing and sensor delivery"
             expanded: true
 
@@ -353,63 +350,15 @@ DragScrollView {
                 id: deliverySection
 
                 query: settingsSearch.text
-                title: "Sensor Updates"
-                keywords: "publish interval rate fast normal milliseconds frequency"
-                detail: "Normal and fast publishing intervals"
+                title: qsTr("Sensor Updates")
+                keywords: "publish publishing interval rate fast normal milliseconds frequency preset efficient balanced real-time realtime custom threshold minimum change maximum wait recorder history exclude"
+                detail: qsTr("Publishing presets and update intervals for Home Assistant")
 
-                ColumnLayout {
-                    id: deliveryContents
-
+                SensorPublishingSettings {
                     Layout.fillWidth: true
-                    spacing: Theme.spaceM
-
-                    HintLabel {
-                        text: "Applies to all installations. Enable Fast updates only for sensors you need to follow more closely."
-                        Layout.fillWidth: true
-                        wrapMode: Text.WordWrap
-                    }
-
-                    RowLayout {
-                        HintLabel {
-                            text: "Normal Publish Interval (ms)"
-                        }
-
-                        NumberInput {
-                            id: normalPublish
-
-                            ToolTip.text: "Interval for ordinary shared sensor updates. Currently applied: "
-                                + (settingsScroll.status.publishingNormalMs || 1000) + " ms ("
-                                + (settingsScroll.status.publishingNormalMs || 1000) / 1000
-                                + " s). Use Apply rates to save changes."
-                            unit: "ms"
-                            from: 100
-                            to: 60000
-                            Component.onCompleted: value = settingsScroll.status.publishingNormalMs || 1000
-                        }
-
-                        HintLabel {
-                            text: "Fast Updates (ms)"
-                        }
-
-                        NumberInput {
-                            id: fastPublish
-
-                            ToolTip.text: "Interval for numeric sensors with Fast updates enabled. Currently applied: "
-                                + (settingsScroll.status.publishingHighMs || 100) + " ms ("
-                                + (settingsScroll.status.publishingHighMs || 100) / 1000
-                                + " s). Use Apply rates to save changes."
-                            unit: "ms"
-                            from: 50
-                            to: normalPublish.value
-                            Component.onCompleted: value = settingsScroll.status.publishingHighMs || 100
-                        }
-
-                        ActionButton {
-                            ToolTip.text: "Save the normal and fast publishing intervals. These control how often readings are sent, not how often their source is sampled."
-                            text: "Apply Rates"
-                            onClicked: controller.setPublishingIntervals(normalPublish.value, fastPublish.value)
-                        }
-                    }
+                    controller: settingsScroll.controller
+                    status: settingsScroll.status
+                    onNotification: message => settingsScroll.notification(message)
                 }
             }
         }
@@ -480,7 +429,9 @@ DragScrollView {
                     ToolTip.text: settingsScroll.status.startupAvailable
                         ? "Launch WHAT automatically when you sign in to Windows."
                         : "Windows startup is disabled in Debug builds. Use a Release build."
-                    onClicked: controller.setStartupEnabled(checked)
+                    checked: settingsScroll.status.startup
+                    nextCheckState: () => checkState
+                    onClicked: controller.setStartupEnabled(!checked)
                     text: "Start at Windows Sign-In"
                     enabled: settingsScroll.status.startupAvailable
                         && !settingsScroll.status.testMode && !settingsScroll.status.startupBusy

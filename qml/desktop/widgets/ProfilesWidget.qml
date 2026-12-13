@@ -1,6 +1,7 @@
 // qml/widgets/ProfilesWidget.qml
 import QtQuick
 import QtQuick.Controls.Basic
+import QtQuick.Layouts
 import "../controls"
 
 Item {
@@ -116,9 +117,14 @@ Item {
         }
         const safeName = backendManager.sanitizeProfileName(inputName);
 
+        const existing = backendManager.listProfiles().indexOf(safeName) >= 0;
+        if (existing && (!board || board._applyingProfile || board._activeProfileName !== safeName
+                || board.currentProfileName() !== safeName)) {
+            showToast(qsTr("Load this profile before saving changes to it."), true);
+            return;
+        }
         if (board && !board.flushAutoSave())
             return;
-        const existing = backendManager.listProfiles().indexOf(safeName) >= 0;
 
         const payload = {
             profile: {
@@ -212,6 +218,54 @@ Item {
             refresh();
         } else {
             showToast("Delete failed: " + safeName, true);
+        }
+    }
+
+    GridPopup {
+        id: confirmDeletion
+        objectName: "desktopProfileDeleteConfirmation"
+        property string profileName: ""
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(360, parent ? parent.width - 24 : 360)
+        padding: Theme.spaceL
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        onOpened: cancelDeletion.forceActiveFocus()
+        background: Rectangle {
+            color: Theme.surface
+            border.color: Theme.outline
+            radius: Theme.cornerRadius
+        }
+        contentItem: ColumnLayout {
+            spacing: Theme.spaceM
+            Label {
+                Layout.fillWidth: true
+                text: qsTr("Delete the Desktop profile “%1” and its layout?").arg(confirmDeletion.profileName)
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                color: Theme.ink
+                font.family: Theme.fontFamily
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                QuietButton {
+                    id: cancelDeletion
+                    objectName: "desktopCancelProfileDelete"
+                    text: qsTr("Cancel")
+                    onClicked: confirmDeletion.close()
+                }
+                ActionButton {
+                    objectName: "desktopConfirmProfileDelete"
+                    text: qsTr("Delete profile")
+                    enabled: !backendManager.transferBusy && root.profiles.includes(confirmDeletion.profileName)
+                    onClicked: {
+                        confirmDeletion.close()
+                        root.deleteProfile(confirmDeletion.profileName)
+                    }
+                }
+            }
         }
     }
 
@@ -391,7 +445,7 @@ Item {
                 }
                 Text {
                     font.family: Theme.fontFamily
-                    text: "Click to select • Load to apply • Save to update layout/settings"
+                    text: qsTr("Load the selected profile to edit it. Save updates the open profile.")
                     color: Theme.muted
                     font.pixelSize: Theme.fontSmall
                     width: parent.width
@@ -606,9 +660,14 @@ Item {
                     Loader {
                         sourceComponent: lightButtonComp
                         onLoaded: {
+                            item.objectName = "desktopSaveProfile";
                             item.text = Qt.binding(() => root.profiles.indexOf(backendManager.sanitizeProfileName(nameInput.text)) >= 0 ? qsTr("Save") : qsTr("New Profile"));
                             item.enabled = Qt.binding(function () {
-                                return !!backendManager && nameInput.text.trim().length > 0;
+                                if (!backendManager || !nameInput.text.trim().length) return false;
+                                const name = backendManager.sanitizeProfileName(nameInput.text);
+                                return !root.profiles.includes(name) || (name === root.activeProfile
+                                    && !!root.board && !root.board.exiting && !root.board._applyingProfile
+                                    && root.board._activeProfileName === name);
                             });
                             item.clicked.connect(function () {
                                 saveProfile(nameInput.text);
@@ -632,13 +691,13 @@ Item {
                     Loader {
                         sourceComponent: lightButtonComp
                         onLoaded: {
-                            item.text = "Delete";
-                            item.enabled = Qt.binding(function () {
-                                const n = nameInput.text.trim();
-                                return !!backendManager && n.length > 0 && n !== "default";
-                            });
+                            item.objectName = "desktopDeleteProfile";
+                            item.text = qsTr("Delete");
+                            item.enabled = Qt.binding(() => !backendManager.transferBusy
+                                && root.selectedProfile !== "default" && root.profiles.includes(root.selectedProfile));
                             item.clicked.connect(function () {
-                                deleteProfile(nameInput.text);
+                                confirmDeletion.profileName = root.selectedProfile;
+                                confirmDeletion.open();
                             });
                         }
                     }
@@ -648,7 +707,7 @@ Item {
                     font.family: Theme.fontFamily
                     visible: !boardFound
                     width: parent.width
-                    text: "Board not found: profiles can still store settings, but layout save/load needs a board reference."
+                    text: qsTr("Open the Desktop canvas to save its layout.")
                     color: Theme.muted
                     font.pixelSize: Theme.fontSmall
                     wrapMode: Text.WordWrap

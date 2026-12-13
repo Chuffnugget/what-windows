@@ -26,6 +26,7 @@ class SensorTrayManager : public QObject {
     Q_PROPERTY(QObject *appIcons READ appIcons CONSTANT)
     Q_PROPERTY(QAbstractItemModel *pickerModel READ pickerModel CONSTANT)
     Q_PROPERTY(bool pickerBusy READ pickerBusy NOTIFY pickerChanged)
+    Q_PROPERTY(QVariantMap pickerPreviews MEMBER pickerPreviews NOTIFY pickerPreviewsChanged)
     Q_PROPERTY(bool trayAvailable READ trayAvailable CONSTANT)
 public:
     SensorTrayManager(const QString &settingsFile, bool testing, QObject *parent = nullptr);
@@ -65,6 +66,8 @@ public:
     void attachMainTray(QSystemTrayIcon *icon);
 
     void setMainToolTip(const QString &text) {
+        if (mainToolTip == text)
+            return;
         mainToolTip = text;
         refresh();
     }
@@ -72,8 +75,18 @@ public:
     Q_INVOKABLE void setSensor(const QString &id, const QString &sensor);
     Q_INVOKABLE void chooseImage(const QString &id);
     Q_INVOKABLE void restoreLogo();
+    Q_INVOKABLE bool hasIconReading(const QString &id) const {
+        return availableChoices().contains(id);
+    }
     Q_INVOKABLE void addSelected(const QStringList &ids);
     void setReadings(const QVariantList &rows, bool complete = true);
+    bool isPickerActive() const { return pickerActive; }
+    bool needsPickerCatalogue() const { return pickerActive && !readingsComplete; }
+    void invalidatePickerCatalogue();
+    Q_INVOKABLE void setPickerViewport(int first, int count);
+    QSet<QString> pickerPreviewIds() const;
+    static QHash<QString, QVariantMap> indexReadings(const QVariantList &rows);
+    void setReadingIndex(const QHash<QString, QVariantMap> &rows, bool complete);
     Q_INVOKABLE void searchPicker(const QString &query, const QVariantMap &collapsed = {});
     Q_INVOKABLE void closePicker();
 
@@ -104,6 +117,7 @@ public:
     Q_INVOKABLE void restoreDesktopGrid(const QString &id);
     void activate(const QString &id);
 signals:
+    void pickerPreviewsChanged();
     void desktopEnabledChanged();
     void desktopActionRequested(const QString &action);
     void configurationChanged();
@@ -122,6 +136,8 @@ private:
     QVariantMap pickerCollapsed;
     quint64 pickerGeneration = 0;
     bool pickerActive = false, pickerPending = false, readingsComplete = false;
+    int pickerFirst = 0, pickerCount = 0;
+    QVariantMap pickerPreviews;
     void save();
     void refresh();
     void style(const QString &id, const QString &key, const QVariant &value);
@@ -133,6 +149,10 @@ private:
     bool testMode;
     QVariantList configuration;
     QHash<QString, QVariantMap> readings;
+    QHash<QString, QVariantMap> choices;
+    const QHash<QString, QVariantMap> &availableChoices() const {
+        return pickerActive && readingsComplete ? choices : readings;
+    }
     QVariantMap displayValues;
     QHash<QString, NativeSensorIcon *> icons;
     QHash<QString, QString> rendered;

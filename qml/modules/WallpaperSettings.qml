@@ -24,12 +24,13 @@ ModuleCard {
     }
 
     Connections {
-        target: controller
+        target: wallpaperModule.presented ? wallpaperModule.controller : null
 
-        function onChanged() {
+        function onUiChanged() {
             wallpaperModule.syncExecutable();
         }
     }
+    onPresentedChanged: if (presented) syncExecutable()
 
     HintLabel {
         text: controller.wallpaper.status || "Enable to discover Wallpaper Engine"
@@ -115,15 +116,17 @@ ModuleCard {
     }
 
     PermissionOption {
-        help: "Permit Wallpaper Engine commands through cloud connections. Home Assistant control must also be enabled."
         id: wallpaperCloud
+        objectName: "wallpaperCloud"
+        help: "Allow Cloud connections to read Wallpaper Engine status. Commands require Home Assistant control. Sharing the current path also requires the path option below."
+        description: effective ? (wallpaperShare.checked
+            ? "Cloud can read the current wallpaper path, including folder and file names."
+            : "The current wallpaper path is hidden from Cloud.") : ""
 
         text: "Allow Wallpaper Engine over Cloud Connections"
         checked: controller.wallpaper.cloud === true
-        badgeText: "Cloud Home Assistant"
+        badgeText: wallpaperRemote.checked ? "Read and control" : "Read only"
         access: PermissionBadge.Cloud
-        effective: checked && enabled && wallpaperRemote.checked
-        blockedReason: "Wallpaper Engine must be enabled and allow Home Assistant control before Home Assistant can run cloud commands."
         onToggled: wallpaperModule.save()
     }
 
@@ -139,12 +142,10 @@ ModuleCard {
     }
 
     QuietButton {
+        objectName: "openWallpaperControls"
         ToolTip.text: "Open Wallpaper Engine actions in the sensor browser to change the wallpaper or playback locally."
         text: "Open Controls in Sensor Browser"
 
-        onClicked: {
-            controller.setBrowserFilters("", "wallpaper", false, false, false);
-            wallpaperModule.controlsRequested();
-        }
+        onClicked: wallpaperModule.controlsRequested()
     }
 }

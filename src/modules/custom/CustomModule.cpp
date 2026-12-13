@@ -4,15 +4,31 @@
 #include <QSet>
 #include <QThread>
 #include <QUuid>
+#include <utility>
+
+namespace {
+QString sourceIssue(const QJsonObject &result) {
+    return result["ok"].toBool() ? result["output_warning"].toString() : result["error"].toString();
+}
+
+int readBudget(const QJsonObject &definition) {
+    // PDH rate counters need two samples separated by a full second.
+    return qMax(definition["source"] == "counter" ? 3 : 1, definition["timeout"].toInt(10)) * 1000;
+}
+} // namespace
 
 CustomModule::CustomModule(bool testing, QObject *parent) : QObject(parent), testMode(testing) {
     pollClock.start();
     timer.setInterval(500);
     connect(&timer, &QTimer::timeout, this, &CustomModule::schedule);
+    previewTimeout.setSingleShot(true);
+    previewTimeout.setTimerType(Qt::PreciseTimer);
+    connect(&previewTimeout, &QTimer::timeout, this, [this] { stopPreview("Test timed out"); });
 }
 
 CustomModule::~CustomModule() {
-    cancelTest();
+    if (previewLease)
+        previewLease->store(false);
     for (auto &state : states)
         state.lease->store(false);
 }
@@ -105,7 +121,7 @@ QStringList CustomModule::issues() const {
         const auto state = states.constFind(definition["id"].toString());
         if (!definition["enabled"].toBool() || state == states.cend())
             continue;
-        const auto error = state->result["error"].toString();
+        const auto error = sourceIssue(state->result);
         if (!error.isEmpty())
             result.append(definition["name"].toString() + ": " + error);
     }
@@ -119,7 +135,7 @@ QVariantList CustomModule::entriesForMode(const QString &mode) const {
         if (definition["mode"] != mode)
             continue;
         const auto state = states.value(definition["id"].toString());
-        definition["status"] = state.result["error"].toString();
+        definition["status"] = sourceIssue(state.result);
         definition["last_attempt"] = state.result["attempt"];
         definition["last_success"] = state.lastSuccess;
         definition["duration_ms"] = state.result["duration_ms"];
@@ -279,8 +295,6 @@ void CustomModule::remove(const QString &id) {
 void CustomModule::test(const QVariantMap &input) {
     if (testing())
         return;
-    if (!previewJob)
-        previewJob = std::make_unique<BackgroundWorker>("Custom sensor preview");
     auto definition = QJsonObject::fromVariantMap(input);
     definition["enabled"] = true;
     const auto invalid = CustomSources::validate(definition);
@@ -289,16 +303,37 @@ void CustomModule::test(const QVariantMap &input) {
         emit previewChanged();
         return;
     }
+    if (!previewJob) {
+        previewJob = std::make_unique<BackgroundWorker>("Custom sensor preview", nullptr, 0);
+        previewJob->onStatus = [this](const QString &error) {
+            if (!error.isEmpty())
+                stopPreview("Test failed");
+        };
+    }
+    // A cancelled native call may still occupy the worker. Keep editing and
+    // saving available, without starting another potentially blocking call.
+    if (previewJob->isRunning()) {
+        lastPreview = {{"ok", false}, {"error", "The previous test is still stopping. Try again shortly."},
+                       {"definition_id", definition["id"]}};
+        emit previewChanged();
+        return;
+    }
     const auto lease = previewLease = std::make_shared<std::atomic_bool>(true);
+    previewId = definition["id"].toString();
+    previewTimeout.start(readBudget(definition));
     lastPreview = {};
     previewJob->submit(
-        [definition, lease] {
+        [definition, lease, fake = testReader] {
+            if (fake)
+                return fake(definition);
             return CustomSources::run(definition, [lease] {
                 return !lease->load() || QThread::currentThread()->isInterruptionRequested();
             });
         },
         [this, lease, definition](QJsonObject result) {
             if (previewLease == lease) {
+                previewTimeout.stop();
+                previewLease.reset();
                 result["readings"] = CustomSources::readings(definition, result);
                 result["definition_id"] = definition["id"];
                 lastPreview = result;
@@ -309,49 +344,107 @@ void CustomModule::test(const QVariantMap &input) {
 }
 
 void CustomModule::cancelTest() {
-    if (previewLease)
-        previewLease->store(false);
+    stopPreview("Test cancelled");
+}
+
+void CustomModule::stopPreview(const QString &message) {
+    if (!previewLease)
+        return;
+    previewTimeout.stop();
+    previewLease->store(false);
+    previewLease.reset();
+    lastPreview = {{"ok", false}, {"error", message}, {"definition_id", previewId}};
+    emit previewChanged();
 }
 
 void CustomModule::schedule() {
-    if (!active || testMode)
+    if (!active || (testMode && !testReader))
         return;
     const auto now = pollClock.elapsed();
-    const auto start = nextSource;
-    for (qsizetype offset = 0; offset < sources.size(); ++offset) {
-        const auto index = (start + offset) % sources.size();
+    QList<qsizetype> due, wrapped;
+    const auto cursorFor = [this](const QString &source) -> qsizetype & {
+        if (source == "script" || source == "wmi")
+            return nextCommand;
+        if (source == "file" || source == "counter")
+            return nextFile;
+        return nextSystem;
+    };
+    bool expired = false;
+    const auto findWorker = [](auto &pool, const QString &name) -> BackgroundWorker * {
+        for (auto &worker : pool) {
+            if (!worker)
+                worker = std::make_unique<BackgroundWorker>(name, nullptr, 0);
+            if (!worker->isRunning())
+                return worker.get();
+        }
+        return nullptr;
+    };
+    for (qsizetype index = 0; index < sources.size(); ++index) {
         const auto definition = sources[index].toObject();
         const auto id = definition["id"].toString();
         auto &state = states[id];
-        if (definition["mode"] != "sensor" || !definition["enabled"].toBool() || state.running ||
-            state.next > now)
+        if (definition["mode"] != "sensor" || !definition["enabled"].toBool())
             continue;
-        if (!readerA)
-            readerA = std::make_unique<BackgroundWorker>("Custom sensors 1");
-        auto *worker = readerA.get();
-        if (worker->isRunning()) {
-            if (!readerB)
-                readerB = std::make_unique<BackgroundWorker>("Custom sensors 2");
-            worker = readerB->isRunning() ? nullptr : readerB.get();
+        // The previous sample can expire while its replacement still has
+        // time left. Only the running job's own budget invalidates its result.
+        if (state.running && !state.timedOut && now >= state.finishBy) {
+            state.timedOut = true;
+            state.result = {{"ok", false}, {"error", "Reading exceeded its timeout"}};
+            expired = true;
+        } else if (state.deadline && now >= state.deadline && state.result.value("ok").toBool()) {
+            state.result = {{"ok", false}, {"error", "Reading expired while waiting for a new sample"}};
+            expired = true;
         }
+        if (state.running || state.next > now)
+            continue;
+        const auto source = definition["source"].toString();
+        // Each pool advances independently. A fast process check at the end
+        // of the list must never reset the starting position for scripts.
+        (index < cursorFor(source) ? wrapped : due).append(index);
+    }
+    due.append(wrapped);
+    for (const auto index : std::as_const(due)) {
+        const auto definition = sources[index].toObject();
+        const auto id = definition["id"].toString();
+        auto &state = states[id];
+        const auto source = definition["source"].toString();
+        BackgroundWorker *worker = nullptr;
+        if (source == "script" || source == "wmi")
+            worker = findWorker(commandReaders, "Custom command sensor");
+        else if (source == "file" || source == "counter")
+            worker = findWorker(fileCounterReaders, "Custom file or counter sensor");
+        else
+            worker = findWorker(systemReaders, "Custom process or service sensor");
         if (!worker)
-            break;
+            continue;
         state.running = true;
+        const int budget = readBudget(definition);
+        state.finishBy = pollClock.elapsed() + budget;
+        state.timedOut = false;
+        if (!state.result.value("ok").toBool())
+            state.deadline = state.finishBy;
         // Resume after the last admitted source when a worker becomes free.
-        nextSource = (index + 1) % sources.size();
+        cursorFor(source) = (index + 1) % sources.size();
         const auto lease = state.lease;
         worker->submit(
-            [definition, lease] {
-                return CustomSources::run(definition, [lease] {
-                    return !lease->load() || QThread::currentThread()->isInterruptionRequested();
-                });
+            [definition, lease, fake = testReader, clock = pollClock] {
+                auto result = fake ? fake(definition)
+                                   : CustomSources::run(definition, [lease] {
+                                         return !lease->load() || QThread::currentThread()->isInterruptionRequested();
+                                     });
+                // A delayed GUI callback does not extend the actual read.
+                return std::make_pair(std::move(result), clock.elapsed());
             },
-            [this, id, lease, definition](QJsonObject result) {
+            [this, id, lease, definition, budget](std::pair<QJsonObject, qint64> completion) {
                 if (!states.contains(id) || states[id].lease != lease)
                     return;
+                auto &[result, finished] = completion;
                 auto &state = states[id];
                 state.running = false;
-                const auto oldError = state.result["error"].toString();
+                const auto oldIssue = sourceIssue(state.result);
+                state.timedOut = finished >= state.finishBy;
+                if (state.timedOut && result["ok"].toBool())
+                    result = {{"ok", false}, {"error", "Reading exceeded its timeout"}};
                 state.result = result;
                 state.failures = result["ok"].toBool() ? 0 : qMin(6, state.failures + 1);
                 if (result["ok"].toBool())
@@ -360,14 +453,18 @@ void CustomModule::schedule() {
                 const auto delay = qMax(definition["interval"].toInt() * 1000,
                                         state.failures ? qMin(60000, 1000 << state.failures) : 0);
                 state.next = pollClock.elapsed() + delay;
-                if (oldError != result["error"].toString())
-                    emit diagnostic(QString("Custom source %1: %2")
-                                        .arg(id, result["ok"].toBool()
-                                                     ? "recovered"
-                                                     : "collection failed; inspect its status"));
+                state.deadline = state.next + budget;
+                const auto issue = sourceIssue(result);
+                if (oldIssue != issue)
+                    emit diagnostic(QString("Custom source %1: %2").arg(
+                        id, issue.isEmpty() ? "recovered" : "inspect its status"));
                 emit readingsChanged();
                 emit changed();
             });
+    }
+    if (expired) {
+        emit readingsChanged();
+        emit changed();
     }
 }
 

@@ -163,11 +163,14 @@ void TaskbarIconManager::attachMainWindow(QWindow *window) {
 }
 
 void TaskbarIconManager::setReadings(const QVariantList &rows) {
-    readings.clear();
-    for (const auto &value : rows) {
-        const auto row = value.toMap();
-        readings[row["id"].toString()] = row;
-    }
+    const auto index = SensorTrayManager::indexReadings(rows);
+    setReadingIndex(index, index);
+}
+
+void TaskbarIconManager::setReadingIndex(const QHash<QString, QVariantMap> &rows,
+                                        const QHash<QString, QVariantMap> &available) {
+    readings = rows;
+    choices = available;
     refresh();
 }
 
@@ -175,20 +178,22 @@ void TaskbarIconManager::addSelected(const QStringList &sensors) {
     for (const auto &sensor : sensors) {
         if (configuration.size() >= 33)
             break;
-        if (!readings.contains(sensor))
+        if (!choices.contains(sensor))
             continue;
+        const auto choice = choices.value(sensor);
         auto row =
-            defaults(QUuid::createUuid().toString(QUuid::WithoutBraces), readings[sensor]["name"].toString());
+            defaults(QUuid::createUuid().toString(QUuid::WithoutBraces), choice.value("name").toString());
         row["sensor"] = sensor;
-        row["source"] = readings[sensor]["source"];
+        row["source"] = choice.value("source");
         configuration << row;
     }
     save();
 }
 
 void TaskbarIconManager::setSensor(const QString &id, const QString &sensor) {
-    if (!readings.contains(sensor))
+    if (!choices.contains(sensor))
         return;
+    const auto choice = choices.value(sensor);
     for (int i = 0; i < configuration.size(); ++i) {
         auto entry = configuration[i].toMap();
         if (entry["id"] != id)
@@ -196,9 +201,9 @@ void TaskbarIconManager::setSensor(const QString &id, const QString &sensor) {
         entry["image"] = "";
         if (DesktopIconOptions::isDesktop(entry)) entry["symbol"] = "";
         entry["sensor"] = sensor;
-        entry["source"] = readings[sensor]["source"];
+        entry["source"] = choice.value("source");
         if (id != "main" && !DesktopIconOptions::isDesktop(entry))
-            entry["name"] = readings[sensor]["name"];
+            entry["name"] = choice.value("name");
         configuration[i] = entry;
         save();
         return;
@@ -368,14 +373,14 @@ void TaskbarIconManager::refresh() {
         const auto artwork = renderer.get({id, text, style, {16, 24, 32, 48, 64, 128, 256}, browsing});
         if (artwork) {
             preview = artwork->preview;
-            if (!rendered.contains(id) || rendered[id] != text) {
+            if (!rendered.contains(id) || rendered[id] != artwork->request.text) {
                 QIcon icon;
                 for (const auto &pixels : artwork->images)
                     icon.addPixmap(QPixmap::fromImage(pixels));
                 if (icon.isNull())
                     icon = QIcon(":/assets/app-icon.ico");
                 cachedIcons[id] = icon;
-                rendered[id] = text;
+                rendered[id] = artwork->request.text;
                 if (id == "main" && mainWindow) {
                     mainWindow->setIcon(icon);
                     if (sensor.isEmpty() && style["image"].toString().isEmpty())

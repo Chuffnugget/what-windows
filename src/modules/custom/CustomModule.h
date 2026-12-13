@@ -7,6 +7,7 @@
 #include <QElapsedTimer>
 #include <QVariantList>
 #include <atomic>
+#include <array>
 
 class CustomModule : public QObject {
     Q_OBJECT
@@ -46,7 +47,7 @@ public:
     }
 
     bool testing() const {
-        return previewJob && previewJob->isRunning();
+        return bool(previewLease);
     }
 
     QVariantMap preview() const {
@@ -76,26 +77,35 @@ signals:
     void diagnostic(QString message);
 
 private:
+    friend class ControllerTests;
     struct State {
         QJsonObject result;
         QString lastSuccess;
-        qint64 next = 0;
-        bool running = false;
+        qint64 next = 0, deadline = 0, finishBy = 0;
+        bool running = false, timedOut = false;
         int failures = 0;
         std::shared_ptr<std::atomic_bool> lease = std::make_shared<std::atomic_bool>(true);
     };
 
     void schedule();
+    void stopPreview(const QString &message);
     QVariantList entriesForMode(const QString &mode) const;
     void invalidate(const QString &id);
     void notifyConfiguration();
     QJsonArray sources;
     QHash<QString, State> states;
-    std::unique_ptr<BackgroundWorker> readerA, readerB, actions, previewJob;
+    // A blocked native API cannot be cancelled safely. Never grow the pool
+    // to replace a stalled call, or let it consume a command reader.
+    std::array<std::unique_ptr<BackgroundWorker>, 4> fileCounterReaders;
+    std::array<std::unique_ptr<BackgroundWorker>, 2> systemReaders;
+    std::array<std::unique_ptr<BackgroundWorker>, 2> commandReaders;
+    std::unique_ptr<BackgroundWorker> actions, previewJob;
+    std::function<QJsonObject(const QJsonObject &)> testReader;
     std::shared_ptr<std::atomic_bool> previewLease;
     QJsonObject lastPreview;
-    QTimer timer;
+    QTimer timer, previewTimeout;
+    QString previewId;
     QElapsedTimer pollClock;
-    qsizetype nextSource = 0;
+    qsizetype nextCommand = 0, nextFile = 0, nextSystem = 0;
     bool active = false, controls = false, cloud = false, testMode = false;
 };

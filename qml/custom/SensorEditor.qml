@@ -242,6 +242,7 @@ ColumnLayout {
         }
         NumberInput {
             id: interval
+            objectName: "customInterval"
             from: 1
             to: 86400
             value: editor.definition.interval
@@ -254,7 +255,8 @@ ColumnLayout {
     }
 
     HintLabel {
-        visible: (editor.definition.source === "script" || editor.definition.source === "wmi") && interval.value < 5
+        objectName: "customIntervalWarning"
+        visible: (editor.sourceKind === "script" || editor.sourceKind === "wmi") && interval.value < 5
         Layout.fillWidth: true
         wrapMode: Text.WordWrap
         color: Theme.warning

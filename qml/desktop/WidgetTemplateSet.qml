@@ -9,9 +9,20 @@ Item {
     required property string nameSource
     required property string kind
     required property bool watching
+    required property bool cardVisible
+    required property bool collapsed
     readonly property string homeId: Templates.home(settings, bridge?.defaultInstallationId)
     property int revision: 0
-    readonly property var keys: Templates.fields(kind).filter(k => Templates.expression(k === "name" ? nameSource : settings[k]))
+    readonly property var keys: Templates.fields(kind).filter(k => k !== "visible" && Templates.expression(k === "name" ? nameSource : settings[k]))
+    WidgetTemplateValue {
+        id: visibilityFeed
+        field: "visible"
+        source: String(group.settings.visible ?? "")
+        homeId: group.homeId
+        bridge: group.bridge
+        enabledForWidget: group.watching
+    }
+    readonly property bool showCard: Templates.expression(settings.visible) ? visibilityFeed.value === true : settings.visible !== false
     ListModel { id: tracked }
     function syncFields() {
         for (let i = tracked.count - 1; i >= 0; --i)
@@ -35,7 +46,7 @@ Item {
             source: fieldName === "name" ? group.nameSource : String(group.settings[fieldName] ?? "")
             homeId: group.homeId
             bridge: group.bridge
-            enabledForWidget: group.watching
+            enabledForWidget: group.watching && group.cardVisible && (!group.collapsed || ["name", "icon", "iconColor", "label"].includes(fieldName))
             onValueChanged: group.revision++
             onProblemChanged: group.revision++
         }
@@ -50,8 +61,9 @@ Item {
         return feed?.value ?? fallback;
     }
     readonly property var values: {
-        if (!keys.length) return settings;
+        if (!keys.length && !Templates.expression(settings.visible)) return settings;
         const copy = Object.assign({}, settings);
+        if (Templates.expression(settings.visible)) copy.visible = showCard;
         for (const key of keys) {
             if (key === "name") continue;
             const value = resolved(key, undefined);

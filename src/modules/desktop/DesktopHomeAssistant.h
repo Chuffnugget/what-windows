@@ -5,9 +5,18 @@
 #include <QJsonObject>
 #include <QObject>
 #include <QSet>
+#include <QSettings>
 #include <QTimer>
 #include <QUrl>
 #include <QVariantMap>
+
+class DesktopReadingUpdates final : public QObject {
+    Q_OBJECT
+public:
+    using QObject::QObject;
+signals:
+    void changed();
+};
 
 // Bindings persist installation and registry IDs. Route IDs exist only for the
 // lifetime of one authenticated connection and must never be saved in profiles.
@@ -17,6 +26,8 @@ class DesktopHomeAssistant final : public QObject {
     Q_PROPERTY(QString defaultInstallationId READ defaultInstallationId NOTIFY defaultInstallationIdChanged)
 public:
     Q_PROPERTY(QVariantList pages READ pages CONSTANT)
+    Q_PROPERTY(int maximumActionTemplates READ maximumActionTemplates CONSTANT)
+    int maximumActionTemplates() const;
     explicit DesktopHomeAssistant(QObject *parent = nullptr);
     QVariantList pages() const;
     Q_INVOKABLE bool openPage(const QString &installation, const QString &pageKey) const;
@@ -39,19 +50,31 @@ public:
     void setConnection(const QString &installation, const QVariantMap &status);
     void setRoute(const QString &installation, const QString &route);
     void receiveMessage(const QString &installation, const QString &route, const QVariantMap &message);
+    void setLocalSource(const QString &pc, QSettings *settings);
+    QSet<QString> localReadingIds() const;
+    void updateLocalReadings(const QSet<QString> &sampled, const QVariantList &rows);
 signals:
     void installationsChanged();
+    void localOriginsChanged();
     void defaultInstallationIdChanged();
-    void stateChanged(QString installation, QString bindingKey);
     void watchCapacityAvailable(QString installation);
     void result(QString requestId, bool ok, QVariantMap payload);
     void request(QString installation, QString route, QJsonObject message);
 private:
+    friend class ChuffHudTests;
     struct Watched {
+        DesktopReadingUpdates *updates = nullptr;
         QVariantMap binding;
         QVariantMap row;
+        QVariantMap origin;
+        QVariantMap sample;
+        int attributeReferences = 0;
         int references = 0;
         qsizetype bindingBytes = 0;
+    };
+    struct DetailRead {
+        QJsonObject message;
+        int busyReplies = 0;
     };
     struct House {
         QString name;
@@ -62,6 +85,12 @@ private:
         qint64 lastSeen = 0;
         QString route;
         QString subscription;
+        QString requestedSubscription;
+        QSet<QString> requestedKeys;
+        QSet<QString> snapshotMissing;
+        int retryDelayMs = 250;
+        QList<DetailRead> detailQueue;
+        QDeadlineTimer nextDetail;
         QUrl webBase;
         QHash<QString, Watched> readings;
     };
@@ -70,19 +99,30 @@ private:
         QString route;
         QString op;
         QDeadlineTimer deadline;
+        DetailRead detail;
     };
     QString send(const QString &installation, const QString &op, QJsonObject parameters);
     void scheduleSubscription(const QString &installation);
+    void retrySubscription(const QString &installation, const QString &id);
     void flushSubscriptions();
+    void scheduleDetails(int delayMs = 0);
+    void flushDetails();
     void retire(const QString &installation);
-    void acceptRows(const QString &installation, const QVariantMap &message, bool snapshot);
-    void failLater(const QString &requestId, const QString &reason);
+    void acceptRows(const QString &installation, const QVariantMap &message);
+    void notifyReading(const QString &installation, const QString &key);
+    void failLater(const QString &requestId, const QString &reason, const QString &code = {});
     QStringList order_;
+    void rememberOrigin(const QString &installation, const QString &key, const QVariantMap &origin);
+    QString pc_;
+    QSettings *settings_ = nullptr;
+    QVariantMap origins_;
+    QSet<QString> attributeHandles_;
     QString defaultInstallation_;
     QHash<QString, House> houses_;
     QHash<QString, QPair<QString, QString>> watches_;
     QHash<QString, Pending> pending_;
     QSet<QString> dirty_;
     QTimer flushTimer_;
+    QTimer detailTimer_;
     QTimer deadlineTimer_;
 };

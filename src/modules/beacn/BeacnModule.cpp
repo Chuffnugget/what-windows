@@ -5,8 +5,6 @@
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QJsonArray>
-#include <QFileInfo>
-#include <QCoreApplication>
 #include <cmath>
 #include <utility>
 
@@ -23,12 +21,10 @@ struct BeacnDelivery {
 class BeacnWorker : public QObject {
 public:
     BeacnBackend *backend = nullptr;
-    QVariantMap installation;
     QString choiceIdentity;
     qint64 lastChoiceAttempt = 0;
     std::shared_ptr<std::atomic_uint64_t> revision;
     std::shared_ptr<BeacnDelivery> delivery;
-    QVariantMap readState() const;
     void sendSnapshot(quint64 generation);
     void configure(quint64 generation, bool enabled, const QString &exe, const QString &dll);
     void command(const QJsonObject &args, std::shared_ptr<std::atomic_bool> lease,
@@ -56,6 +52,10 @@ BeacnModule::BeacnModule(QObject *parent)
         }
     });
     watchdog->start();
+    deferredDeviceNotice = new QTimer(this);
+    deferredDeviceNotice->setSingleShot(true);
+    deferredDeviceNotice->setTimerType(Qt::PreciseTimer);
+    connect(deferredDeviceNotice, &QTimer::timeout, this, &BeacnModule::devicesChanged);
     delivery->owner = this;
     worker->delivery = delivery;
     worker->revision = revision;
@@ -81,6 +81,8 @@ BeacnModule::~BeacnModule() {
 
 void BeacnModule::configure(bool enabled, const QString &exe, const QString &dll) {
     this->enabled = enabled;
+    deferredDeviceNotice->stop();
+    lastDeviceNotice.invalidate();
     stale = false;
     lastSnapshot.start();
     const auto generation = ++*revision;
@@ -88,6 +90,25 @@ void BeacnModule::configure(bool enabled, const QString &exe, const QString &dll
         worker,
         [state = worker, generation, enabled, exe, dll] { state->configure(generation, enabled, exe, dll); },
         Qt::QueuedConnection);
+}
+
+void BeacnModule::devicesChanged() {
+    if (!enabled)
+        return;
+    // Enumeration may finish after the early retry. Retain one trailing notice
+    // without postponing it on each additional window or device broadcast.
+    const auto elapsed = lastDeviceNotice.isValid() ? lastDeviceNotice.elapsed() : 5000;
+    if (elapsed < 5000) {
+        if (!deferredDeviceNotice->isActive())
+            deferredDeviceNotice->start(5000 - int(elapsed));
+        return;
+    }
+    deferredDeviceNotice->stop();
+    lastDeviceNotice.start();
+    QMetaObject::invokeMethod(worker, [state = worker, generation = revision->load()] {
+        if (state->revision->load() == generation && state->backend)
+            state->backend->retryAfterDeviceChange();
+    }, Qt::QueuedConnection);
 }
 
 void BeacnWorker::configure(quint64 generation, bool enabled, const QString &exe, const QString &dll) {
@@ -105,13 +126,9 @@ void BeacnWorker::configure(quint64 generation, bool enabled, const QString &exe
     if (!exe.isEmpty() || !dll.isEmpty())
         files = discoverInstalledFiles(exe.isEmpty() ? files.value("appPath").toString() : exe,
                                        dll.isEmpty() ? files.value("driverPath").toString() : dll, false);
-    installation = files;
-    installation["helperPresent"] =
-        QFileInfo::exists(QCoreApplication::applicationDirPath() + "/beacn-volume-hook.dll");
     if (revision->load() != generation)
         return;
-    backend->setExePath(files.value("appPath").toString());
-    backend->setDllPath(files.value("driverPath").toString());
+    backend->configureInstalledFiles(files);
     // Driver readbacks do not depend on the app's private UI layout. App controls
     // keep their separate executable and live-object checks in the backend.
     if (files.value("driverValid").toBool())
@@ -123,17 +140,19 @@ void BeacnWorker::configure(quint64 generation, bool enabled, const QString &exe
     sendSnapshot(generation);
 }
 
-QVariantMap BeacnWorker::readState() const {
+QVariantMap BeacnModule::readState(const BeacnBackend *backend) {
     if (!backend)
         return {};
+    const auto installation = backend->installation();
     const auto g = backend->globalState();
     const bool discovering = backend->nativeDiscoveryPending() && !g.value("valid").toBool();
-    const bool live = backend->connected() && g.value("valid").toBool() && !backend->commandUncertain() &&
-                      installation.value("helperPresent").toBool();
+    const bool filesValid = installation.value("appValid").toBool() && installation.value("driverValid").toBool();
+    const bool live = filesValid && backend->connected() && g.value("valid").toBool() &&
+                      !backend->commandUncertain() && installation.value("helperPresent").toBool();
     QString status = backend->status();
     if (backend->commandUncertain())
         status = "Command outcome unknown; check BEACN before reconnecting";
-    else if (!installation.value("appValid").toBool() || !installation.value("driverValid").toBool()) {
+    else if (!filesValid) {
         status = installation.value("status").toString();
         if (backend->connected())
             status += "\nDriver connected; app controls are unavailable.";
@@ -287,7 +306,7 @@ void BeacnWorker::sendSnapshot(quint64 generation) {
                 choiceIdentity = identity;
         }
     }
-    const auto state = readState();
+    const auto state = BeacnModule::readState(backend);
     deliver([generation, state](BeacnModule &owner) {
         if (owner.revision->load() == generation) {
             owner.lastSnapshot.restart();
@@ -362,7 +381,7 @@ void BeacnWorker::command(const QJsonObject &args, std::shared_ptr<std::atomic_b
         error = "BEACN command cancelled before dispatch";
     else {
         backend->refreshNativeStates(false);
-        error = BeacnModule::validate(args, readState().value("controls").toList());
+        error = BeacnModule::validate(args, BeacnModule::readState(backend).value("controls").toList());
         if (error.isEmpty() && cancelled())
             error = "BEACN command cancelled before dispatch";
         if (error.isEmpty()) {

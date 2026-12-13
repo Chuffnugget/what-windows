@@ -9,7 +9,7 @@ ModuleCard {
     moduleKey: "desktop"
     heading: "WHAT Desktop"
     summary: "Desktop widgets for your Home Assistant installations and local profiles"
-    keywords: "what desktop chuffhud canvas widgets profiles home assistant entities actions sensors lights jump links grid colours icons zoom"
+    keywords: "what desktop chuffhud canvas widgets profiles home assistant entities actions sensors lights jump links grid colours icons zoom display screen monitor"
     toggleHelp: "Enable and open WHAT Desktop. Disabling closes its canvas and keeps your profiles. It has no background canvas or writer while closed."
 
     HintLabel {
@@ -35,6 +35,24 @@ ModuleCard {
         ToolTip.text: "With this off, the canvas stays with your desktop and leaves the Windows taskbar available. Select Desktop in WHAT’s sidebar to bring it forward."
     }
     RowLayout {
+        Layout.fillWidth: true
+        HintLabel {
+            id: monitorLabel
+            text: qsTr("Desktop monitor")
+        }
+        ChoiceBox {
+            objectName: "desktopMonitor"
+            Layout.fillWidth: true
+            Accessible.name: monitorLabel.text
+            model: card.desktop.monitors
+            textRole: "label"
+            valueRole: "id"
+            currentIndex: card.desktop.monitors.findIndex(item => item.id === card.desktop.monitor)
+            onActivated: card.desktop.monitor = currentValue
+            ToolTip.text: qsTr("Move the canvas to this monitor. If it disconnects, the canvas uses the primary monitor until it returns.")
+        }
+    }
+    RowLayout {
         ActionButton {
             objectName: "desktopOpen"
             text: "Open Desktop"
@@ -55,6 +73,6 @@ ModuleCard {
     HintLabel {
         Layout.fillWidth: true
         wrapMode: Text.WordWrap
-        text: "The full WHAT configuration export includes every Desktop profile. Use Export Profile in Desktop to share one layout independently. The Performance widget measures this canvas's rendering rate and deliberately renders continuously while visible."
+        text: "The full WHAT configuration export includes every Desktop profile. Use Export Profile in Desktop to share one layout independently. Select Start benchmark in the Performance widget to measure the canvas frame rate. Continuous rendering stops when you stop the benchmark or hide the widget."
     }
 }

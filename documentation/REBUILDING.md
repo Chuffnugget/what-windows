@@ -5,7 +5,7 @@ archives alongside each binary release, at no additional charge. Keep those
 archives available to recipients of that release.
 
 `licenses/DEPENDENCIES.json` identifies deployed DLL versions and hashes. The
-matching `qtbase`, `qtdeclarative`, `qtsvg` and `qtwebsockets` source archives are
+matching `qtbase`, `qtdeclarative`, `qtimageformats`, `qtsvg` and `qtwebsockets` source archives are
 mirrored as release assets, with SHA-256 checksums. The release scripts assume an
 unmodified official Qt kit. A modified kit requires publishing its corresponding
 modified source and build changes instead; do not release using mismatched sources.

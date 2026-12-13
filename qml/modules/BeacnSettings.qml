@@ -21,12 +21,13 @@ ModuleCard {
     }
 
     Connections {
-        target: controller
+        target: beacnModuleCard.presented ? beacnModuleCard.controller : null
 
-        function onChanged() {
+        function onUiChanged() {
             beacnModuleCard.syncPaths();
         }
     }
+    onPresentedChanged: if (presented) syncPaths()
 
     HintLabel {
         text: "Keep the official BEACN app running. Readings and controls are in Sensors; remote controls appear in Home Assistant when allowed below."
@@ -147,13 +148,12 @@ ModuleCard {
     }
 
     PermissionOption {
-        help: "Permit BEACN commands through cloud connections. Home Assistant control must also be enabled."
+        objectName: "beacnCloud"
+        help: "Allow Cloud connections to read BEACN status and readings selected for Cloud. Commands also require Home Assistant control."
         text: "Allow BEACN over Cloud Connections"
         checked: controller.beacn.cloud === true
-        badgeText: "Cloud Home Assistant"
+        badgeText: controller.beacn.control_enabled ? "Read and control" : "Read only"
         access: PermissionBadge.Cloud
-        effective: checked && enabled && controller.beacn.control_enabled === true
-        blockedReason: "BEACN must be enabled and allow Home Assistant control before Home Assistant can run cloud commands."
         onToggled: allowed => controller.saveBeacn(true, controller.beacn.control_enabled === true, allowed)
     }
 

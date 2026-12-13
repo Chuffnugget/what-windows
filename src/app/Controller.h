@@ -21,6 +21,8 @@
 #include "modules/icue/IcueSdk.h"
 #include "modules/nvidia/NvmlReader.h"
 #include "modules/coretemp/CoreTempReader.h"
+#include "modules/flux/FluxReceiver.h"
+#include "modules/voicemeeter/VoicemeeterRemote.h"
 #include "modules/windows/lighting/DynamicLighting.h"
 #include "modules/icue/IcueAutomation.h"
 #include <QJsonArray>
@@ -38,6 +40,8 @@
 #include <QVariantList>
 #include <QWebSocketServer>
 #include <QWebSocket>
+
+namespace AppRestart { class Handoff; }
 
 // GUI-thread coordinator for settings, cached UI state and module workers.
 // Worker jobs receive owned snapshots; they must not read this object or its QSettings.
@@ -66,6 +70,7 @@ class Controller : public QObject, public QAbstractNativeEventFilter {
     Q_PROPERTY(QVariantMap displays READ displays NOTIFY uiChanged)
     Q_PROPERTY(QVariantMap dynamicLighting READ dynamicLightingState NOTIFY dynamicLightingChanged)
     Q_PROPERTY(QVariantMap beacn READ beacnState NOTIFY uiChanged)
+    Q_PROPERTY(QVariantMap voicemeeter READ voicemeeterState NOTIFY voicemeeterChanged)
     Q_PROPERTY(QVariantMap wallpaper READ wallpaperState NOTIFY uiChanged)
     Q_PROPERTY(QVariantMap uiTimings READ uiTimings NOTIFY uiChanged)
     Q_PROPERTY(QString logs READ logs NOTIFY logChanged)
@@ -109,7 +114,7 @@ public:
     Q_INVOKABLE void setDynamicLightingOption(const QString &option, bool enabled);
     Q_INVOKABLE void refreshDynamicLighting();
     Q_INVOKABLE void applyDynamicLighting(const QVariantMap &command);
-    void handleDynamicLightingCommand(const QString &session, const QJsonObject &command);
+    void handleDynamicLightingCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy);
     DynamicLighting *lighting = nullptr;
     QString lightingFeedback;
     Q_SIGNAL void dynamicLightingChanged();
@@ -136,6 +141,12 @@ public:
     QVariantMap info() const;
     QString executablePath() const;
     QVariantMap uiInfo();
+    void setMainUiPresented(bool presented);
+    QString sourceStatus() const;
+    bool serviceListening() const { return server.isListening(); }
+    int connectedClientCount() const { return clientCount; }
+    bool diagnosticLoggingEnabled() const { return settings.value("diagnostics/logging", false).toBool(); }
+    bool crashDumpsEnabled() const { return settings.value("diagnostics/dumps", false).toBool(); }
     QVariantList sensors() const;
     QVariantList browser() const;
 
@@ -169,6 +180,16 @@ public:
     Q_SIGNAL void browserLoadingChanged();
 
     Q_INVOKABLE void setModuleEnabled(const QString &module, bool enabled);
+    Q_INVOKABLE QString setFluxPort(int port);
+    Q_INVOKABLE void setFluxHeartbeat(bool enabled);
+    Q_INVOKABLE void retryFlux();
+    Q_INVOKABLE bool copyFluxUrl();
+    Q_INVOKABLE void setFluxExtended(bool enabled);
+    Q_INVOKABLE void setFluxLocalControl(bool enabled);
+    Q_INVOKABLE void setFluxHaControl(bool enabled);
+    Q_INVOKABLE void setFluxCloudControl(bool enabled);
+    Q_INVOKABLE void refreshFluxControls();
+    Q_INVOKABLE void requestFluxControl(const QString &operation);
     Q_INVOKABLE void setPollingInterval(const QString &module, int milliseconds);
     bool moduleEnabled(const QString &module) const;
     bool readingModuleEnabled(const QJsonObject &row) const;
@@ -188,7 +209,7 @@ public:
     Q_INVOKABLE void localDisplayCommand(const QVariantMap &arguments);
 
     Q_INVOKABLE void refreshDisplays() {
-        displayClock.invalidate();
+        displaySchedule.invalidate();
         pollDisplays();
     }
 
@@ -198,6 +219,10 @@ public:
     Q_INVOKABLE void setCategoryCollapsed(const QString &category, bool collapsed);
     Q_INVOKABLE void collapseCategories(bool collapsed);
     Q_INVOKABLE void setCategoryEnabled(const QString &category, bool enabled);
+    QVariantMap voicemeeterState() const;
+    Q_INVOKABLE void saveVoicemeeter(bool enabled, bool control, bool cloud);
+    Q_INVOKABLE void voicemeeterCommand(const QVariantMap &args);
+    Q_INVOKABLE void watchVoicemeeterMeter(QObject *viewer, const QString &channelId);
     QVariantMap beacnState() const;
     Q_INVOKABLE void saveBeacn(bool enabled, bool control, bool cloud);
     Q_INVOKABLE void beacnCommand(const QVariantMap &args);
@@ -218,8 +243,15 @@ public:
     void stopTrayConnection();
     void restartTrayConnection();
     Q_INVOKABLE void setSensorPublishing(const QString &id, int scope, bool high, int decimals = -1);
+    Q_INVOKABLE void setSensorFast(const QString &id, bool enabled);
+    Q_INVOKABLE void setSensorSharing(const QString &id, int bit, bool enabled);
     Q_INVOKABLE void setCategoryPublishing(const QString &category, int bit, bool enabled);
     Q_INVOKABLE void setPublishingIntervals(int normalMs, int highMs);
+    Q_INVOKABLE QVariantMap publishingPresetInfo(const QString &preset) const;
+    Q_INVOKABLE bool setPublishingPreset(const QString &preset, int normalMs, int highMs);
+    Q_INVOKABLE QVariantMap sensorDelivery(const QString &id) const;
+    Q_INVOKABLE bool setSensorDelivery(const QString &id, int intervalMs, double threshold, int maxWaitMs);
+    Q_INVOKABLE void requestPublishingStats() { server.requestPublishingStats(); }
     Q_INVOKABLE void setFavourite(const QString &id, bool enabled);
     Q_INVOKABLE void saveSources(const QVariantMap &options);
     Q_INVOKABLE void setStartupEnabled(bool enabled);
@@ -302,12 +334,15 @@ public:
     Q_INVOKABLE void setDiagnosticLogging(bool enabled);
     Q_INVOKABLE void setAppControlEnabled(bool enabled);
     void setAppUpdate(const QJsonObject &update);
-    std::function<QString()> restartLauncher;
+    std::function<QString(const AppRestart::Handoff &)> restartLauncher;
     std::function<bool()> restartBlocked;
 
     Q_INVOKABLE void setCrashDumpsEnabled(bool enabled) {
+        if (crashDumpsEnabled() == enabled)
+            return;
         settings.setValue("diagnostics/dumps", enabled);
         scheduleSettingsFlush();
+        emit diagnosticSettingsChanged();
         emit changed();
     }
 
@@ -398,6 +433,9 @@ public:
     QString connectionTransport = "none", connectionTls;
     Q_INVOKABLE void stopService();
     Q_INVOKABLE bool restartService();
+    Q_INVOKABLE int configuredPort() const { return settings.value("port", activePort).toInt(); }
+    Q_INVOKABLE void saveApiPort(int port);
+    Q_INVOKABLE void saveHeartbeat(int seconds);
     Q_INVOKABLE void saveSettings(double sampleSeconds, int publishSeconds, int port, const QString &license,
                                   bool startup);
     Q_INVOKABLE void rotateToken();
@@ -406,6 +444,9 @@ public:
     void log(const QString &message);
     std::function<QString(const QString &, const QString &, const QString &)> notificationSender;
 signals:
+    void publishingStatsReady(QVariantMap stats);
+    void deliveryChanged();
+    void fluxControlResult(bool ok, const QString &message);
     void installationsChanged();
     void installationConfigurationChanged();
     void installationSaved(const QString &id);
@@ -415,17 +456,23 @@ signals:
     void localIcueReply(const QString &requestId, bool ok, const QString &message);
     void localIcueFinished(bool ok, const QString &message);
     void localBeacnFinished(const QString &control, bool ok, const QString &message);
+    void localVoicemeeterFinished(const QString &channel, const QString &parameter, bool ok, const QString &message);
+    void localVoicemeeterResult(const QString &requestId, bool ok, const QVariant &value, const QString &error);
+    void voicemeeterChanged();
+    void voicemeeterMeterSample(const QString &channelId, double level);
     void changed();
     void sensorsChanged();
     void logChanged();
     void activityRecorded(const QString &module, const QString &message);
     void specsChanged();
     void uiChanged();
+    void diagnosticSettingsChanged();
     void diagnosticsChanged();
 
 private:
     friend class ControllerTests;
     QTimer uiRefreshTimer, diagnosticsRefreshTimer;
+    bool mainUiPresented = true;
     BackgroundWorker diagnosticsJob{"Live diagnostics"};
     bool diagnosticsDirty = true;
     QString cachedDiagnostics;
@@ -435,8 +482,15 @@ private:
     QVariantMap moduleIssues() const;
     BackgroundWorker selectionCountJob{"Selection counts"};
     QSet<QString> countedSelection;
-    QHash<QString, int> selectedSourceCounts;
+    struct SelectionCounts {
+        QHash<QString, int> byModule;
+        int fluxTargets = 0;
+    };
+    static SelectionCounts countSelection(const QSet<QString> &ids, const SensorCatalog &rows);
+    int sharedSelectionCount(const SelectionCounts &counts) const;
+    SelectionCounts cachedSelectionCounts;
     quint64 catalogMetadataRevision = 0, countedMetadataRevision = 0;
+    quint64 trayMetadataRevision = 0, trayCollectionGeneration = 0, trayPolicyRevision = 0;
     bool selectedCountsValid = false;
     mutable QVariantMap cachedUiInfo;
     mutable bool uiInfoValid = false;
@@ -547,7 +601,12 @@ private:
     BackgroundWorker addressJob{"Network interface inventory"};
     void sample();
     void sampleHwinfo();
+    void updateHwinfoStatus(bool readingsChanged = false);
+    qint64 hwinfoRemainingMs() const;
+    void updateHwinfoTimer();
+    void adjustHwinfoPolling(bool mappingUnavailable);
     void publishEvent(QJsonArray ids = {});
+    int eventSharingScope(const QJsonArray &ids, bool includeControls = true) const;
     void publishPolicy();
     QJsonObject controlState() const;
     QJsonObject controlPermissions() const;
@@ -565,13 +624,18 @@ private:
                            {"memory_bytes", QJsonValue::Null}};
     QJsonObject appUpdate;
     bool displaysEnabled() const;
+    bool displaysReady() const;
+    void acceptDisplaySample(const QJsonObject &state, QElapsedTimer started);
     QJsonObject displaysState(bool forSharing = false) const;
     void setupDisplays();
     void pollDisplays();
+    QString verifyDisplayChange(const QJsonArray &wanted, const QJsonObject &result);
     void handleDisplayCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy = QDeadlineTimer::Forever);
     void runDisplayCommand(const QString &session, const QJsonObject &args, const QString &id = {},
                            QDeadlineTimer startBy = QDeadlineTimer::Forever);
     BackgroundWorker displayJob{"Windows display configuration"};
+    std::function<QJsonObject()> testDisplayQuery;
+    std::function<QString(const QJsonArray &)> testDisplayApply;
     bool displayQuerying = false;
     QJsonObject queuedDisplayArgs;
     QString queuedDisplaySession, queuedDisplayId;
@@ -579,14 +643,23 @@ private:
     QDeadlineTimer queuedDisplayDeadline = QDeadlineTimer::Forever;
     bool displayCommandQueued = false;
     void drainDisplayCommand();
-    QElapsedTimer displayClock;
+    QElapsedTimer displayClock, displaySchedule;
+    QTimer displayExpiry;
     QJsonObject displayInfo{
         {"available", false}, {"status", "Displays disabled"}, {"monitors", QJsonArray{}}};
     QJsonArray displayLayouts, displayRollback;
     QString displayMessage;
+    // Readings can be collected before a slow native call or queued GUI delivery.
+    // Keep the original poll time so neither delay extends their lifetime.
+    static QElapsedTimer sampleStart() {
+        QElapsedTimer clock;
+        clock.start();
+        return clock;
+    }
     void pollIcue();
-    void acceptIcue(QJsonObject data);
-    void acceptIcueAutomation(QJsonObject data);
+    void acceptIcue(QJsonObject data, QElapsedTimer started = sampleStart());
+    void acceptIcueAutomation(QJsonObject data, QElapsedTimer started = sampleStart());
+    void resetIcueAutomation();
     QJsonObject icueAutomationState() const;
     void handleIcueCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy = QDeadlineTimer::Forever);
     QVariantList icueBrowserRows(QVariantList rows) const;
@@ -611,6 +684,7 @@ private:
     QJsonObject entityCleanupRequest;
     QString entityCleanupToken, entityCleanupSession, entityCleanupInstallation;
     QElapsedTimer entityCleanupPreviewClock;
+    void expireDisconnectedCleanup();
     void sendEntityCleanup(const QString &operation);
     void handleEntityCleanupResult(const QString &session, const QJsonObject &command);
     BackgroundWorker coretempJob{"Core Temp reader"};
@@ -619,14 +693,76 @@ private:
     quint64 coretempGeneration = 0;
     QJsonObject coretempData;
     void pollCoreTemp();
-    void acceptCoreTemp(QJsonObject data);
+    void acceptCoreTemp(QJsonObject data, QElapsedTimer started = sampleStart());
     bool coretempHealthy() const;
+
+    FluxReceiver fluxReceiver;
+    FluxSample fluxSample;
+    QJsonObject fluxProbeData;
+    QTimer fluxProbeTimer;
+    std::unique_ptr<BackgroundWorker> fluxWorker, fluxCommandWorker;
+    bool fluxProbeDraining = false;
+    std::shared_ptr<std::atomic_uint64_t> fluxEpoch = std::make_shared<std::atomic_uint64_t>(0);
+    quint64 fluxProbeGeneration = 0;
+    bool fluxProbePending = false;
+    bool fluxControlBusy = false;
+    std::function<QJsonObject()> fluxProbeOverride;
+    std::function<QString(const QString &, const std::function<bool()> &)> fluxDispatchOverride;
+    bool fluxExtended() const;
+    bool fluxPermitted(const char *permission) const;
+    bool fluxControlsAvailable() const;
+    QString fluxControlsStatus() const;
+    QVariantMap fluxSchedule() const;
+    QJsonObject fluxShared() const;
+    void configureFluxExtended();
+    void updateFluxReadings();
+    void setFluxPermission(const char *key, bool enabled);
+    void handleFluxCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy);
+    QTimer fluxExpiry;
+    QElapsedTimer fluxClock;
+    QDateTime fluxLastReceived;
+    bool fluxHeartbeatExpired = false;
+    QString fluxListenError;
+    int fluxPort() const;
+    bool fluxHeartbeat() const;
+    bool fluxConnected() const;
+    bool fluxFeedIssue() const;
+    bool fluxCanRetry() const;
+    QString fluxStatus() const;
+    void configureFlux();
+    void resetFluxFeed();
+    void acceptFlux(FluxSample sample);
+    void expireFlux();
     BackgroundWorker nvidiaJob{"NVIDIA NVML"};
+    std::shared_ptr<Nvidia::Session> nvidiaSession = std::make_shared<Nvidia::Session>();
     QTimer nvidiaTimer;
     QElapsedTimer nvidiaClock;
     quint64 nvidiaGeneration = 0;
     SensorTrayManager *sensorTray = nullptr;
     QTimer sensorTrayTimer;
+    QTimer voicemeeterTimer;
+    QTimer voicemeeterMeterTimer;
+    struct MixerMeterWatch { QString channel; QMetaObject::Connection cleanup; };
+    QHash<QObject *, MixerMeterWatch> voicemeeterViewers;
+    void updateVoicemeeterMeterTimer();
+    void sampleVoicemeeterMeters();
+    quint64 voicemeeterGeneration = 0;
+    bool voicemeeterLogoutPending = false;
+    QElapsedTimer voicemeeterClock;
+    std::unique_ptr<BackgroundWorker> voicemeeterJob;
+    std::shared_ptr<VoicemeeterRemote> voicemeeterRemote;
+    QJsonObject voicemeeterData;
+    QJsonObject voicemeeterLastSample;
+    QVariantMap voicemeeterUi;
+    QList<std::function<void()>> voicemeeterQueue;
+    void configureVoicemeeter();
+    void pollVoicemeeter();
+    bool voicemeeterHealthy() const;
+    void acceptVoicemeeter(const QJsonObject &sample);
+    void applyVoicemeeterSample(const QJsonObject &sample);
+    void drainVoicemeeterCommands();
+    QJsonObject voicemeeterShared() const;
+    void handleVoicemeeterCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy);
     BeacnModule beacnModule;
     QVariantMap beacnData;
     void initBeacn();
@@ -639,7 +775,7 @@ private:
     QJsonObject wallpaperShared() const;
     QJsonObject nvidiaData;
     void pollNvidia();
-    void acceptNvidia(QJsonObject data);
+    void acceptNvidia(QJsonObject data, QElapsedTimer started = sampleStart());
     bool nvidiaHealthy() const;
 
     bool icueReset = false;
@@ -653,7 +789,14 @@ private:
     // hold up quick actions such as volume, media keys or locking the PC.
     BackgroundWorker commandJob{"Windows commands"}, shellJob{"Shell commands"}, powerJob{"Power plans"};
     QElapsedTimer powerClock;
+    QDeadlineTimer powerFreshUntil;
     QJsonObject powerInfo;
+    std::function<QJsonObject()> testPowerState;
+    void invalidatePowerState() {
+        powerClock.invalidate();
+        powerInfo = {};
+        powerFreshUntil = QDeadlineTimer{};
+    }
     std::shared_ptr<std::atomic_uint64_t> commandEpoch = std::make_shared<std::atomic_uint64_t>(0);
     void workerStatus(const QString &name, const QString &error);
     QMap<QString, QString> workerErrors;
@@ -661,14 +804,19 @@ private:
     BackgroundWorker inventoryJob{"Storage inventory"};
     std::shared_ptr<WindowsCollector> inventory = std::make_shared<WindowsCollector>();
     QElapsedTimer inventorySchedule, inventoryClock;
-    QTimer hwinfoTimer;
+    QTimer hwinfoTimer, hwinfoExpiry;
+    QString reportedHwinfoStatus;
+    int hwinfoIntervalMs = 100;
     QElapsedTimer slowSchedule;
     QHash<QString, quint64> eventVersions;
     quint64 eventCounter = 0;
     void publish();
     QJsonObject snapshot() const;
-    void persistSelection();
+    void persistSelection(bool sharingChanged = true);
+    void updateSharingBit(const QString &id, int bit, bool enabled);
+    QJsonObject sensorPolicyForEdit(const QString &id) const;
     void restoreSharingScope(const QString &id);
+    void unshareReading(const QString &id);
     void generateToken();
     static bool copyTextToClipboard(const QString &text);
     void refreshStartup(std::optional<bool> enabled = {});
@@ -676,7 +824,6 @@ private:
     std::optional<bool> pendingStartup;
     bool healthy() const;
     qint64 age() const;
-    QString sourceStatus() const;
     QString wifiIssue;
     QJsonObject sourceOptions() const;
     bool collectionReadingFresh(qint64 ageMs, int minimumMs) const;
@@ -686,6 +833,7 @@ private:
     QTimer browserRefreshTimer, metadataTimer;
     BackgroundWorker metadataJob{"Catalogue persistence"};
     bool metadataPending = false;
+    void restoreCatalog();
     void persistCatalog();
     void mergeReadings(const QString &source, const QJsonArray &rows, int scope = 0);
 
@@ -700,6 +848,13 @@ private:
                                                                             int scope = 0);
     void applyReadingsUpdate(const QString &source, const ReadingsUpdate &update, int scope = 0);
     void sampleWindows();
+    void sampleFastWindows(QJsonObject options);
+    void sampleWindowsJobs();
+    void refreshWindowsJobs();
+    void refreshAfterWindowsCommand(const QString &action);
+    QTimer windowsJobsTimer;
+    bool windowsRefreshPending = false;
+    std::function<QJsonArray(const QJsonObject &)> testFastWindows;
     std::shared_ptr<WindowsCollector> windows = std::make_shared<WindowsCollector>();
     std::shared_ptr<WindowsCollector> slowWindows = std::make_shared<WindowsCollector>();
     BackgroundWorker windowsJob{"Windows sensors"}, slowJob{"Slow Windows sources"},
@@ -714,9 +869,13 @@ private:
     // Only these readings still need invalidating when a collector stops reporting them.
     // Historical rows remain in the catalogue for selection, sharing and display.
     QHash<QString, QSet<QString>> reportedReadingIds;
-    QSet<QString> historicalReadingIds;
-    QHash<QString, QMap<int, qsizetype>> catalogRejected;
-    QSet<QString> reclaimCatalogSpace(const ReadingsUpdate &update);
+    // Cached rows have no live status until their own collector delivers its first sample.
+    QHash<QString, QMap<int, QSet<QString>>> unconfirmedReadingIds;
+    QSet<QString> historicalReadingIds, missingNetworkReadings;
+    bool networkPrunePending = false;
+    QSet<QString> configuredReadingIds() const;
+    void pruneMissingNetworkReadings();
+    void scheduleCatalogPersistence();
     qsizetype catalogSourceIndexSize = -1;
     QSet<QString> favourites;
     QElapsedTimer appClock, windowsClock;
@@ -725,8 +884,7 @@ private:
     QJsonValue displayState = QJsonValue(QJsonValue::Null);
     void *powerNotification = nullptr;
     quintptr nativeWindow = 0;
-    bool refreshSlow = true;
-    quint64 collectionGeneration = 0, jobGeneration = 0;
+    quint64 collectionGeneration = 0, windowsJobGeneration = 0;
     QString settingsStatus;
     QString directory;
     void initialiseInstallations();

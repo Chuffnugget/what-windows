@@ -1,4 +1,5 @@
 #include "SettingsStore.h"
+#include "comms/SensorDelivery.h"
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -58,9 +59,20 @@ QString devicePath(QIODevice &device) {
     return file ? QFileInfo(file->fileName()).absoluteFilePath() : QString();
 }
 
-QVariant valueFromYaml(const YAML::Node &node, int depth, int &remaining, bool allowBinary = true) {
-    if (depth > 32 || --remaining < 0)
+struct YamlBudget {
+    qsizetype nodes;
+    qint64 scalarBytes = maximumBytes;
+
+    void countScalar(const YAML::Node &node) {
+        if (node.IsScalar() && (scalarBytes -= qint64(node.Scalar().size())) < 0)
+            throw std::runtime_error("Expanded YAML values are too large");
+    }
+};
+
+QVariant valueFromYaml(const YAML::Node &node, int depth, YamlBudget &budget, bool allowBinary = true) {
+    if (depth > 32 || --budget.nodes < 0)
         throw std::runtime_error("Settings contain too many values or too much nesting");
+    budget.countScalar(node);
     const auto tag = node.Tag();
     if (tag == "tag:yaml.org,2002:binary") {
         if (!allowBinary) throw std::runtime_error("Binary values are not supported in layouts");
@@ -77,16 +89,17 @@ QVariant valueFromYaml(const YAML::Node &node, int depth, int &remaining, bool a
     if (node.IsSequence()) {
         QVariantList values;
         for (const auto &child : node)
-            values.append(valueFromYaml(child, depth + 1, remaining, allowBinary));
+            values.append(valueFromYaml(child, depth + 1, budget, allowBinary));
         return values;
     }
     if (node.IsMap()) {
         QVariantMap values;
         for (const auto &entry : node) {
+            budget.countScalar(entry.first);
             const auto key = QString::fromStdString(entry.first.as<std::string>());
             if (values.contains(key))
                 throw std::runtime_error(QString("Duplicate YAML key '%1' on line %2").arg(key).arg(entry.first.Mark().line + 1).toStdString());
-            values.insert(key, valueFromYaml(entry.second, depth + 1, remaining, allowBinary));
+            values.insert(key, valueFromYaml(entry.second, depth + 1, budget, allowBinary));
         }
         return values;
     }
@@ -190,19 +203,47 @@ void appendValue(QByteArray &out, const QVariant &value, int indent) {
     }
 }
 
-bool readSettings(QIODevice &device, QSettings::SettingsMap &settings) {
+} // namespace
+
+QString SettingsStore::readComplete(QIODevice &device, QByteArray &bytes, qint64 limit) {
+    bytes.clear();
+    if (!device.isReadable() || device.isSequential() || device.pos() != 0)
+        return "Expected a readable file positioned at the beginning.";
+    const auto *file = qobject_cast<QFileDevice *>(&device);
+    const auto expected = device.size();
+    if (expected < 0 || (file && file->error() != QFileDevice::NoError))
+        return "Could not determine the file size.";
+    if (expected > limit) {
+        constexpr qint64 mib = 1024 * 1024;
+        return limit % mib == 0 ? QString("The file exceeds the %1 MiB limit.").arg(limit / mib)
+                                : QString("The file exceeds the %1 byte limit.").arg(limit);
+    }
+    const auto data = device.read(expected);
+    if (data.size() != expected || device.size() != expected || (file && file->error() != QFileDevice::NoError))
+        return "The file changed or could not be read in full.";
+    bytes = data;
+    return {};
+}
+
+bool SettingsStore::readSettings(QIODevice &device, QSettings::SettingsMap &settings) {
     const auto path = devicePath(device);
     try {
-        const auto bytes = device.read(maximumBytes + 1);
-        QStringDecoder utf8(QStringDecoder::Utf8);
+        // A short read can leave a perfectly valid mapping. Reject it before
+        // QSettings caches the prefix and writes it back on the next save.
+        QByteArray bytes;
+        if (!readComplete(device, bytes, maximumBytes).isEmpty())
+            throw std::runtime_error("Could not read the complete settings file");
+        QStringDecoder utf8(QStringDecoder::Utf8, QStringConverter::Flag::Stateless);
         const QString text = utf8(bytes);
-        if (bytes.size() > maximumBytes || utf8.hasError())
-            throw std::runtime_error("Settings must be UTF-8 and at most 64 MiB");
+        if (utf8.hasError())
+            throw std::runtime_error("Settings must be UTF-8");
         const auto documents = YAML::LoadAll(text.toStdString());
         if (documents.size() != 1)
             throw std::runtime_error("Expected one settings document");
-        int remaining = 200000;
-        const auto root = valueFromYaml(documents.front(), 0, remaining).toMap();
+        // Each item in our block-style settings lists occupies at least eight bytes.
+        // Scale legitimate profiles by their file size and still bound alias expansion.
+        YamlBudget budget{qMax<qsizetype>(200000, bytes.size() / 8)};
+        const auto root = valueFromYaml(documents.front(), 0, budget).toMap();
         if (root.size() != 3 || root.value("format") != "WHAT settings" || root.value("version") != 1 ||
             root.value("settings").typeId() != QMetaType::QVariantMap)
             throw std::runtime_error("Unsupported settings document");
@@ -224,6 +265,7 @@ bool readSettings(QIODevice &device, QSettings::SettingsMap &settings) {
     }
 }
 
+namespace {
 bool writeSettings(QIODevice &device, const QSettings::SettingsMap &settings) {
     {
         QMutexLocker lock(&errorMutex);
@@ -280,8 +322,8 @@ QVariantMap SettingsStore::parseYamlMapping(const QByteArray &bytes, QString &er
         const auto documents = YAML::LoadAll(text.toStdString());
         if (documents.size() != 1 || !documents.front().IsMap())
             throw std::runtime_error("Expected one YAML mapping");
-        int remaining = 200000;
-        return valueFromYaml(documents.front(), 0, remaining, false).toMap();
+        YamlBudget budget{200000};
+        return valueFromYaml(documents.front(), 0, budget, false).toMap();
     } catch (const std::exception &exception) {
         error = QString::fromUtf8(exception.what());
         return {};
@@ -310,6 +352,12 @@ QString SettingsStore::profilePath(const QString &directory, bool testing) {
                 values.insert(key, previous.value(key));
             if (previous.status() != QSettings::NoError)
                 fail("Could not read the settings to migrate. The original file has been kept.", legacy);
+        } else {
+            // Only a genuinely new profile opts into less frequent telemetry.
+            const auto rates = DeliveryRates::forPreset("balanced");
+            values.insert("publishingPreset", QStringLiteral("balanced"));
+            values.insert("publishingNormalMs", rates.normalMs);
+            values.insert("publishingHighMs", rates.highMs);
         }
         if (!QDir().mkpath(directory))
             fail("Could not create the settings directory.", directory);

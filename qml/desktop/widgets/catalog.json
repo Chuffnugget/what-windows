@@ -1,6 +1,8 @@
 [
   {
     "kind": "Performance",
+    "minimumHeight": 180,
+    "initialHeight": 196,
     "pickerCategory": "Desktop",
     "title": "Performance",
     "icon": "mdi:chart-line",
@@ -36,6 +38,8 @@
   },
   {
     "kind": "Profiles",
+    "minimumHeight": 136,
+    "initialHeight": 148,
     "pickerCategory": "Desktop",
     "title": "Profiles",
     "icon": "mdi:layers-outline",
@@ -86,8 +90,8 @@
   },
   {
     "kind": "HaButton",
-    "minimumHeight": 120,
-    "initialHeight": 140,
+    "minimumHeight": 104,
+    "initialHeight": 120,
     "pickerCategory": "Actions",
     "title": "Button",
     "icon": "mdi:gesture-tap-button",
@@ -102,8 +106,8 @@
   },
   {
     "kind": "HaValue",
-    "minimumHeight": 112,
-    "initialHeight": 120,
+    "minimumHeight": 88,
+    "initialHeight": 104,
     "pickerCategory": "Readings & history",
     "title": "Value",
     "icon": "mdi:numeric",
@@ -118,8 +122,8 @@
   },
   {
     "kind": "HaToggle",
-    "minimumHeight": 112,
-    "initialHeight": 120,
+    "minimumHeight": 88,
+    "initialHeight": 104,
     "pickerCategory": "Controls & inputs",
     "title": "Toggle",
     "icon": "mdi:toggle-switch-outline",
@@ -134,8 +138,8 @@
   },
   {
     "kind": "HaIndicator",
-    "minimumHeight": 112,
-    "initialHeight": 120,
+    "minimumHeight": 88,
+    "initialHeight": 104,
     "pickerCategory": "Readings & history",
     "title": "Indicator",
     "icon": "mdi:circle-outline",
@@ -194,8 +198,8 @@
   },
   {
     "kind": "HaNumber",
-    "minimumHeight": 140,
-    "initialHeight": 140,
+    "minimumHeight": 120,
+    "initialHeight": 132,
     "pickerCategory": "Controls & inputs",
     "title": "Number",
     "icon": "mdi:counter",
@@ -210,8 +214,8 @@
   },
   {
     "kind": "HaSelect",
-    "minimumHeight": 120,
-    "initialHeight": 140,
+    "minimumHeight": 104,
+    "initialHeight": 120,
     "pickerCategory": "Controls & inputs",
     "title": "Selector",
     "icon": "mdi:form-dropdown",
@@ -226,8 +230,8 @@
   },
   {
     "kind": "HaText",
-    "minimumHeight": 140,
-    "initialHeight": 160,
+    "minimumHeight": 120,
+    "initialHeight": 132,
     "pickerCategory": "Controls & inputs",
     "title": "Text input",
     "icon": "mdi:form-textbox",
@@ -242,8 +246,8 @@
   },
   {
     "kind": "HaDate",
-    "minimumHeight": 140,
-    "initialHeight": 160,
+    "minimumHeight": 120,
+    "initialHeight": 132,
     "pickerCategory": "Dates & timers",
     "title": "Date",
     "icon": "mdi:calendar",
@@ -258,8 +262,8 @@
   },
   {
     "kind": "HaTime",
-    "minimumHeight": 140,
-    "initialHeight": 160,
+    "minimumHeight": 120,
+    "initialHeight": 132,
     "pickerCategory": "Dates & timers",
     "title": "Time",
     "icon": "mdi:clock-outline",
@@ -274,8 +278,8 @@
   },
   {
     "kind": "HaDateTime",
-    "minimumHeight": 140,
-    "initialHeight": 160,
+    "minimumHeight": 120,
+    "initialHeight": 132,
     "pickerCategory": "Dates & timers",
     "title": "Date and time",
     "icon": "mdi:calendar-clock",
@@ -290,6 +294,8 @@
   },
   {
     "kind": "HaLight",
+    "minimumHeight": 136,
+    "initialHeight": 152,
     "pickerCategory": "Devices",
     "title": "Light",
     "icon": "mdi:lightbulb-outline",
@@ -305,6 +311,8 @@
   },
   {
     "kind": "HaClimate",
+    "minimumHeight": 136,
+    "initialHeight": 156,
     "pickerCategory": "Devices",
     "title": "Thermostat",
     "icon": "mdi:thermostat",
@@ -320,6 +328,8 @@
   },
   {
     "kind": "HaMedia",
+    "minimumHeight": 148,
+    "initialHeight": 176,
     "pickerCategory": "Devices",
     "title": "Media player",
     "icon": "mdi:play-circle-outline",
@@ -335,6 +345,8 @@
   },
   {
     "kind": "HaCover",
+    "minimumHeight": 148,
+    "initialHeight": 176,
     "pickerCategory": "Devices",
     "title": "Cover",
     "icon": "mdi:blinds",
@@ -350,6 +362,8 @@
   },
   {
     "kind": "HaFan",
+    "minimumHeight": 140,
+    "initialHeight": 168,
     "pickerCategory": "Devices",
     "title": "Fan",
     "icon": "mdi:fan",
@@ -365,6 +379,8 @@
   },
   {
     "kind": "HaVacuum",
+    "minimumHeight": 140,
+    "initialHeight": 164,
     "pickerCategory": "Devices",
     "title": "Vacuum",
     "icon": "mdi:robot-vacuum",
@@ -380,6 +396,8 @@
   },
   {
     "kind": "HaLock",
+    "minimumHeight": 112,
+    "initialHeight": 132,
     "pickerCategory": "Devices",
     "title": "Lock",
     "icon": "mdi:lock-outline",
@@ -395,6 +413,8 @@
   },
   {
     "kind": "HaAlarm",
+    "minimumHeight": 124,
+    "initialHeight": 148,
     "pickerCategory": "Devices",
     "title": "Alarm",
     "icon": "mdi:shield-home-outline",
@@ -410,6 +430,8 @@
   },
   {
     "kind": "HaTimer",
+    "minimumHeight": 140,
+    "initialHeight": 168,
     "pickerCategory": "Dates & timers",
     "title": "Timer",
     "icon": "mdi:timer-outline",
@@ -467,8 +489,8 @@
   },
   {
     "kind": "HaEvent",
-    "minimumHeight": 120,
-    "initialHeight": 140,
+    "minimumHeight": 100,
+    "initialHeight": 120,
     "pickerCategory": "Readings & history",
     "title": "Event",
     "icon": "mdi:flash-outline",
@@ -483,8 +505,8 @@
   },
   {
     "kind": "HaPresence",
-    "minimumHeight": 120,
-    "initialHeight": 120,
+    "minimumHeight": 96,
+    "initialHeight": 112,
     "pickerCategory": "Readings & history",
     "title": "Presence",
     "icon": "mdi:map-marker-account",
@@ -499,8 +521,8 @@
   },
   {
     "kind": "HaAdvanced",
-    "minimumHeight": 120,
-    "initialHeight": 140,
+    "minimumHeight": 104,
+    "initialHeight": 120,
     "pickerCategory": "Actions",
     "title": "Advanced action",
     "icon": "mdi:console",

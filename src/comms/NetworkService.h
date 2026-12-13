@@ -1,6 +1,7 @@
 #pragma once
 #include <QObject>
 #include "PublishingPolicy.h"
+#include "PublishingStats.h"
 #include "WirePeer.h"
 #include "MqttBridge.h"
 #include <QThread>
@@ -67,6 +68,7 @@ public:
     std::shared_ptr<std::atomic_bool> commandLease(const QString &session);
     QString error;
 signals:
+    void publishingStatsReady(QVariantMap stats);
     void installationState(QString id, QVariantMap state);
     void desktopRoute(QString installation, QString route);
     void desktopMessage(QString installation, QString route, QVariantMap message);
@@ -85,6 +87,7 @@ signals:
     void installationEntityLookup(QString installation, QString reading, QStringList entities, QString message);
     void diagnostic(QString text);
     void commandRequested(QString session, QJsonObject command, QDeadlineTimer startBy);
+    void commandSessionEnded(QString session);
 
 private:
     friend class ControllerTests;
@@ -93,6 +96,7 @@ private:
     QString installationId;
     QJsonObject installationOptions;
     QString activeInstallationTransport;
+    QString directHost;
     QString transportRevision;
     QTimer *transportDeadline = nullptr;
     QSet<WirePeer *> transportPeers;
@@ -100,6 +104,7 @@ private:
     WirePeer *desktopPeer = nullptr;
     QString desktopRouteId;
     QString desktopSubscription;
+    QString desktopRequestedSubscription;
     QHash<QString, QDeadlineTimer> desktopPending;
     void changeDesktopPeer(WirePeer *peer);
     bool receiveDesktopMessage(WirePeer *peer, const QJsonObject &message);
@@ -145,13 +150,16 @@ private:
     int remoteDelay = 1000;
     bool stopped = true;
     bool diagnosticsEnabled = false;
-    void publish();
+    void publish(int scopes = 3, WirePeer *only = nullptr);
     QWebSocketServer *server = nullptr;
     QTimer *timer = nullptr, *flush = nullptr;
     QHash<WirePeer *, PublishingPolicy> publishingPolicies;
+    PublishingStats publishingStats;
+    QVariantMap publishingReport();
     QHash<WirePeer *, qint64> lastFrames;
     QHash<WirePeer *, QJsonObject> lastMetadata;
     QSet<WirePeer *> deltaClients;
+    QHash<WirePeer *, QStringList> metadataDeltaKeys;
     QHash<WirePeer *, QJsonObject> baselines;
     QHash<WirePeer *, int> sequences;
     QHash<WirePeer *, QQueue<QJsonObject>> pendingEvents;
@@ -184,14 +192,17 @@ class NetworkService : public QObject {
     Q_OBJECT
 public:
     explicit NetworkService(QObject *parent = nullptr);
+    void requestPublishingStats();
     void listenAsync(QHostAddress address, quint16 port);
     ~NetworkService() override;
-    bool listen(QHostAddress address, quint16 port);
+    // Returns the bound port, including when the OS chooses it, or zero on failure.
+    quint16 listen(QHostAddress address, quint16 port);
     void close();
     void setRemote(QString url);
     void setMqtt(QJsonObject options);
     void setDiagnostics(bool enabled);
     void setInstallations(QJsonArray definitions);
+    void setDirectHost(const QString &address);
     void sendDesktopRequest(QString installation, QString route, QJsonObject request);
     QString installationForSession(const QString &session) const;
     std::shared_ptr<std::atomic_bool> installationLease(const QString &session) const;
@@ -222,6 +233,7 @@ public:
                       QJsonObject result = {});
     std::shared_ptr<std::atomic_bool> commandLease(const QString &session);
 signals:
+    void publishingStatsReady(QVariantMap stats);
     void installationState(QString id, QVariantMap state);
     void desktopRoute(QString installation, QString route);
     void desktopMessage(QString installation, QString route, QVariantMap message);
@@ -240,6 +252,7 @@ signals:
     void installationEntityLookup(QString installation, QString reading, QStringList entities, QString message);
     void diagnostic(QString text);
     void commandRequested(QString session, QJsonObject command, QDeadlineTimer startBy);
+    void commandSessionEnded(QString session);
 
 private:
     friend class ControllerTests;
@@ -250,6 +263,7 @@ private:
     NetworkWorker *worker;
     std::shared_ptr<SnapshotMailbox> mailbox = std::make_shared<SnapshotMailbox>();
     bool running = false, starting = false;
+    bool statsPending = false;
     QHash<QString, QJsonObject> installationDefinitions;
     QHash<QString, std::shared_ptr<std::atomic_bool>> installationGuards;
     QString error;

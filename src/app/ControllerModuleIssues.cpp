@@ -22,7 +22,12 @@ QVariantMap Controller::moduleIssues() const {
     if (!healthy() && !latest.status.isEmpty())
         add("hwinfo", sourceStatus());
     reader("coretemp", coretempData, coretempClock, coretempHealthy());
+    if (fluxFeedIssue())
+        add("flux", fluxStatus());
+    if (fluxExtended() && !fluxProbeData.isEmpty() && !fluxControlsAvailable())
+        add("flux", tr("Extended Controls: %1").arg(fluxControlsStatus()));
     reader("nvidia", nvidiaData, nvidiaClock, nvidiaHealthy());
+    reader("voicemeeter", voicemeeterData, voicemeeterClock, voicemeeterHealthy());
     for (const auto &error : nvidiaData["errors"].toArray())
         add("nvidia", error.toString());
     for (const auto &value : nvidiaData["devices"].toArray()) {
@@ -96,13 +101,6 @@ QVariantMap Controller::moduleIssues() const {
         issues["desktop"] = {desktop->lastError()};
     if (homeAssistantWeb)
         issues["haweb"] = homeAssistantWeb->issues();
-
-    for (auto it = catalogRejected.cbegin(); it != catalogRejected.cend(); ++it) {
-        qsizetype omitted = 0;
-        for (const auto count : it.value()) omitted += count;
-        if (omitted)
-            add(it.key(), QString("Sensor catalogue is full. %1 reported readings could not be added.").arg(omitted));
-    }
 
     QVariantMap result;
     for (auto it = issues.cbegin(); it != issues.cend(); ++it)

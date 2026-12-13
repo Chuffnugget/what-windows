@@ -6,6 +6,15 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/../scripts/TestDesktop.Common.ps1"
+if (!(Test-OnPrivateDesktop)) {
+    $childArgs = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+                   $PSCommandPath, '-Executable', $Executable)
+    if ($QtBin) { $childArgs += @('-QtBin', $QtBin) }
+    if ($OpenSslBin) { $childArgs += @('-OpenSslBin', $OpenSslBin) }
+    & "$PSScriptRoot/../scripts/Invoke-TestDesktop.ps1" -Executable (Get-Process -Id $PID).Path -Arguments $childArgs
+    return
+}
 $executablePath = (Resolve-Path -LiteralPath $Executable).Path
 $tempRoot = [IO.Path]::GetFullPath([IO.Path]::GetTempPath())
 $profilePath = Join-Path $tempRoot ("what-dev-handoff-" + [guid]::NewGuid().ToString('N'))
@@ -13,9 +22,12 @@ $null = New-Item -ItemType Directory -Path $profilePath
 $lockPath = Join-Path $profilePath 'app.lock'
 
 function Start-TestInstance([int]$QuitAfter) {
-    $process = Start-Process -FilePath $executablePath -PassThru -WindowStyle Hidden -ArgumentList @(
-        '--test-mode', '--data-dir', ('"' + $profilePath + '"'), '--quit-after', [string]$QuitAfter
-    )
+    $start = [Diagnostics.ProcessStartInfo]::new()
+    $start.FileName = $executablePath
+    $start.Arguments = '--test-mode --data-dir "' + $profilePath + '" --quit-after ' + $QuitAfter
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $process = [Diagnostics.Process]::Start($start)
     $null = $process.Handle
     return $process
 }

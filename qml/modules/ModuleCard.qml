@@ -49,11 +49,13 @@ Rectangle {
             expansionScroll.follow();
     }
 
-    readonly property bool moduleOn: ModuleStatus.enabled(controller, moduleKey)
-    readonly property bool sourceConnected: ModuleStatus.connected(controller, moduleKey)
-    readonly property string connectionText: ModuleStatus.connectionText(controller, moduleKey)
-    readonly property string issue: ModuleStatus.issue(controller, moduleKey)
-    readonly property color connectionColour: ModuleStatus.statusColour(controller, moduleKey, Theme)
+    readonly property bool presented: visible && !!Window.window?.visible && Window.window.visibility !== Window.Minimized
+    readonly property bool moduleOn: presented && ModuleStatus.enabled(controller, moduleKey)
+    readonly property bool sourceConnected: presented && ModuleStatus.connected(controller, moduleKey)
+    readonly property string connectionText: presented ? ModuleStatus.connectionText(controller, moduleKey) : ""
+    readonly property string issue: presented ? ModuleStatus.issue(controller, moduleKey) : ""
+    readonly property string unavailable: presented ? ModuleStatus.unavailable(controller, moduleKey) : ""
+    readonly property color connectionColour: presented ? ModuleStatus.statusColour(controller, moduleKey, Theme) : Theme.muted
     default property alias options: optionList.data
     Layout.fillWidth: true
     Layout.row: reorderHost ? reorderHost.order.indexOf(moduleKey) : -1
@@ -188,8 +190,8 @@ Rectangle {
 
                 ToggleSwitch {
                     objectName: card.moduleKey + "ModuleToggle"
-                    enabled: !ModuleStatus.unavailable(controller, card.moduleKey)
-                    ToolTip.text: ModuleStatus.unavailable(controller, card.moduleKey) || card.toggleHelp
+                    enabled: !card.unavailable
+                    ToolTip.text: card.unavailable || card.toggleHelp
                     checked: card.moduleOn
                     Accessible.name: "Enable " + card.heading + " module"
                     onClicked: controller.setModuleEnabled(card.moduleKey, checked)
@@ -205,7 +207,7 @@ Rectangle {
             y: 72 + Theme.spaceM
             width: parent.width - 48
             visible: card.issue.length > 0
-            title: ModuleStatus.unavailable(controller, card.moduleKey) ? card.heading + " Unavailable on ARM64" : card.heading + " Needs Attention"
+            title: card.unavailable ? card.heading + " Unavailable on ARM64" : card.heading + " Needs Attention"
             detail: card.issue
         },
 

@@ -14,6 +14,7 @@ class WindowFrame final : public QAbstractNativeEventFilter {
 public:
     std::function<void()> openRequested;
     std::function<void()> alreadyRunningRequested;
+    std::function<bool()> prepareForExit;
     std::function<void(const QString &)> transitionRequested;
 
     explicit WindowFrame(HWND window) : handle(window) {
@@ -45,7 +46,9 @@ public:
         if (msg->message == whatInstallerQuitMessage()) {
             // Finish this native callback before exiting the event loop. Normal
             // stack destruction still saves settings and disposes the workers.
-            QTimer::singleShot(0, QCoreApplication::instance(), [] { QCoreApplication::exit(0); });
+            QTimer::singleShot(0, QCoreApplication::instance(), [prepare = prepareForExit] {
+                if (!prepare || prepare()) QCoreApplication::exit(0);
+            });
             if (result)
                 *result = 0;
             return true;

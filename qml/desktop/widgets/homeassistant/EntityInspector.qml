@@ -3,6 +3,7 @@ import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import "../../controls"
 import "Bindings.js" as Bindings
+import "../../TemplateFields.js" as Templates
 
 ColumnLayout {
     id: editor
@@ -20,7 +21,8 @@ ColumnLayout {
     property var candidateInstall: null
     readonly property var actionRow: candidate || actionFeed.row
     readonly property var actions: Bindings.actionsFor(definition, actionRow)
-    readonly property var descriptor: actions.find(item => Bindings.matchesAction(item, actionBinding)) || ({})
+    readonly property bool actionChanged: !candidate && !!Bindings.revisedAction(actionRow, actionBinding, Templates.expression, definition)
+    readonly property var descriptor: !actionChanged && actions.find(item => Bindings.matchesAction(item, actionBinding)) || ({})
     onWidgetIdChanged: {
         picking = ""; candidate = null; candidateInstall = null;
         const id = widgetId;
@@ -39,6 +41,8 @@ ColumnLayout {
         if (!target.installationId || !descriptor) return;
         const next = Object.assign({}, target, {service: descriptor.id, variant: Bindings.variant(descriptor), data: {}, reviewRequired: false});
         if (!candidate && (!actionFeed.online || !actionFeed.row.entity_id)) return;
+        if (actionChanged && !target.reviewRequired && descriptor.id === target.service)
+            next.data = Bindings.actionDefaults(descriptor, target, Templates.expression);
         const field = Bindings.actionField(definition.filter, descriptor);
         next.field = field ? field.name : "";
         patch("action", next);
@@ -59,7 +63,7 @@ ColumnLayout {
     PanelLabel { Layout.fillWidth: true; color: Theme.ink; text: qsTr("Displayed entity") }
     PanelLabel {
         Layout.fillWidth: true
-        text: editor.displayBinding.entityId ? [editor.displayBinding.installationName, editor.displayBinding.entityId].filter(Boolean).join(" · ") : qsTr("Choose which state to show on this widget.")
+        text: editor.displayBinding.entityId ? [Bindings.homeLabel(editor.bridge, editor.displayBinding), editor.displayBinding.entityId].filter(Boolean).join(" · ") : qsTr("Choose which state to show on this widget.")
     }
     RowLayout {
         QuietButton { text: qsTr("Choose entity"); onClicked: { editor.candidate = null; editor.picking = editor.picking === "display" ? "" : "display"; } }
@@ -98,7 +102,8 @@ ColumnLayout {
         Layout.fillWidth: true
         color: editor.actionBinding.reviewRequired ? Theme.warning : Theme.secondary
         text: editor.actionBinding.reviewRequired ? qsTr("Select the action again to enable this imported control.")
-              : editor.actionBinding.entityId ? [editor.actionBinding.installationName, editor.actionBinding.entityId, editor.actionBinding.service].filter(Boolean).join(" · ")
+              : editor.actionChanged ? qsTr("Action inputs changed. Choose the action again to update its saved inputs.")
+              : editor.actionBinding.entityId ? [Bindings.homeLabel(editor.bridge, editor.actionBinding), editor.actionBinding.entityId, editor.actionBinding.service].filter(Boolean).join(" · ")
               : editor.displayBinding.entityId && !Bindings.actionsFor(editor.definition, displayFeed.row).length
                 ? qsTr("Choose an entity to control with this widget.")
               : qsTr("Choose the entity and action to control.")
@@ -144,7 +149,7 @@ ColumnLayout {
         model: editor.actions
         textRole: "label"
         Accessible.name: qsTr("Home Assistant action")
-        currentIndex: editor.candidate || editor.actionBinding.reviewRequired ? -1 : editor.actions.findIndex(item => Bindings.matchesAction(item, editor.actionBinding))
+        currentIndex: editor.candidate || editor.actionBinding.reviewRequired || editor.actionChanged ? -1 : editor.actions.findIndex(item => Bindings.matchesAction(item, editor.actionBinding))
         displayText: currentIndex < 0 ? qsTr("Choose an action") : currentText
         onActivated: index => editor.selectAction(editor.actions[index])
     }
@@ -161,6 +166,7 @@ ColumnLayout {
         onActivated: index => editor.patch("action", Object.assign({}, editor.actionBinding, {field: choices[index].name, data:{}}))
     }
     ActionFields {
+        service: editor.descriptor.id || ""
         templateBridge: editor.bridge
         templateHome: editor.actionBinding.installationId || ""
         visible: !editor.candidate && !!editor.descriptor.id && !editor.actionBinding.reviewRequired
@@ -169,7 +175,7 @@ ColumnLayout {
         fields: (editor.descriptor.fields || []).filter(field => !Bindings.secret(field) && field.name !== editor.actionBinding.field)
         values: editor.actionBinding.data || ({})
         onChanged: (name, value) => {
-            const data = Object.assign({}, editor.actionBinding.data || {});
+            const data = Bindings.actionData(editor.actionBinding.data);
             if (value === undefined) delete data[name]; else data[name] = value;
             editor.patch("action", Object.assign({}, editor.actionBinding, {data: data}));
         }

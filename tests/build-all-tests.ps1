@@ -63,6 +63,10 @@ $testLog = "$release/controller-tests.txt"
 Set-Content -LiteralPath $testLog -Value 'QWARN : Fixture::test() warning hidden from live output'
 Write-Host "Running controller_tests.exe. Full log: $testLog"
 Write-Host 'Totals: 3 passed, 0 failed, 1 skipped, 0 blacklisted'
+$nativeLog = "$release/controller-native.txt"
+Set-Content -LiteralPath $nativeLog -Value 'Totals: 2 passed, 0 failed, 0 skipped, 0 blacklisted'
+Write-Host "Running controller_tests.exe. Full log: $nativeLog"
+Write-Host 'Totals: 2 passed, 0 failed, 0 skipped, 0 blacklisted'
 $native = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
 $testState = if ($Architecture -eq 'arm64' -and $native -ne 'ARM64') { 'pending' } else { 'passed' }
 @{ tests=$testState } | ConvertTo-Json | Set-Content -LiteralPath "$release/release.json" -Encoding UTF8
@@ -229,7 +233,10 @@ try {
             if (!($savedReport.diagnostics | Where-Object { $_.message -match 'hidden from live output' })) { throw 'Full Qt log warning missing.' }
             if (($savedReport.outputs | Where-Object architecture -eq 'arm64').runtimeTests -ne 'pending') { throw 'Untested ARM64 build incorrectly reported.' }
             if (($savedReport.outputs | Where-Object architecture -eq 'x64').runtimeTests -ne 'passed') { throw 'x64 runtime tests missing.' }
-            if (!$savedReport.testTotals.PSObject.Properties.Count) { throw 'Test totals missing.' }
+            if ($savedReport.testTotals.'x64 Build / controller_tests.exe' -notmatch '3 passed' -or
+                $savedReport.testTotals.'x64 Build / controller_tests.exe (run 2, controller-native.txt)' -notmatch '2 passed') {
+                throw 'The report must retain both invocations of the same test executable.'
+            }
         }
         if ($case.Name -eq 'x64 build failure') {
             if (($savedReport.stages | Where-Object name -eq 'x64 Build').status -ne 'Failed') { throw 'Failed stage missing.' }
@@ -378,6 +385,34 @@ $extractSource = $prepareAst.Find({ param($node) $node -is [Management.Automatio
 . ([scriptblock]::Create($extractSource))
 $archiveFixture = Join-Path $OutputDirectory 'perl archive with spaces'
 New-Item -ItemType Directory -Path "$archiveFixture/source/perl/bin", "$archiveFixture/source/perl/lib", "$archiveFixture/source/c/bin" -Force | Out-Null
+& {
+    $downloadSource = $prepareAst.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Get-VerifiedArchive' }, $false).Extent.Text
+    . ([scriptblock]::Create($downloadSource))
+    $file = Join-Path $archiveFixture 'cached.zip'
+    $valid = Join-Path $archiveFixture 'expected.zip'
+    [IO.File]::WriteAllBytes($valid, [byte[]](1,2,3))
+    [IO.File]::WriteAllBytes($file, [byte[]](1))
+    $hash = (Get-FileHash -LiteralPath $valid).Hash
+    $calls = [Collections.Generic.List[string]]::new()
+    function Invoke-WebRequest($Url, $OutFile, [switch]$UseBasicParsing, $ErrorAction) {
+        $calls.Add($OutFile)
+        [IO.File]::WriteAllBytes($OutFile, [byte[]](1,2))
+        if ($calls.Count -eq 1) { throw 'fixture download interrupted' }
+        if ($calls.Count -gt 2) { [IO.File]::Copy($valid, $OutFile, $true) }
+    }
+    foreach ($expected in @('fixture download interrupted','Downloaded archive checksum differs')) {
+        $caught = $false
+        try { Get-VerifiedArchive fixture $file $hash }
+        catch { if ($_.Exception.Message -notmatch $expected) { throw }; $caught=$true }
+        if (!$caught -or (Get-Item -LiteralPath $file).Length -ne 1 -or [IO.File]::Exists($calls[-1])) {
+            throw 'Failed download replaced the cache or left an incomplete temporary file.'
+        }
+    }
+    Get-VerifiedArchive fixture $file $hash
+    Get-VerifiedArchive fixture $file $hash
+    if ($calls.Count -ne 3 -or (Get-FileHash -LiteralPath $file).Hash -ne $hash) { throw 'Cache repair or verified reuse failed.' }
+}
+Write-Host 'PASS: interrupted dependency download, checksum rejection, cache repair and verified reuse.'
 Set-Content -LiteralPath "$archiveFixture/source/perl/bin/perl.exe" -Value 'complete fixture'
 Set-Content -LiteralPath "$archiveFixture/source/perl/lib/Config.pm" -Value 'fixture module'
 Set-Content -LiteralPath "$archiveFixture/source/c/bin/gendef.exe" -Value 'unused compiler'
@@ -426,3 +461,18 @@ if (!$failed -or (Test-Path -LiteralPath "$archiveFixture/no-executable/.what-pe
     throw 'Perl runtime without an executable was accepted.'
 }
 Write-Host 'PASS: extracted archive must contain the Perl runtime executable.'
+
+$extractOpenSSL = $prepareAst.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Expand-OpenSSLSource' }, $false).Extent.Text
+. ([scriptblock]::Create($extractOpenSSL))
+$sourceTree = Join-Path $archiveFixture 'source/openssl'
+$partialTree = Join-Path $archiveFixture 'runtime/openssl'
+New-Item -ItemType Directory -Force -Path "$sourceTree/Configurations",$partialTree | Out-Null
+Set-Content -LiteralPath "$sourceTree/Configure" -Value 'fixture'
+Set-Content -LiteralPath "$sourceTree/Configurations/10-main.conf" -Value 'fixture'
+Copy-Item -LiteralPath "$sourceTree/Configure" -Destination $partialTree
+$sourceArchive = Join-Path $archiveFixture 'openssl.tar'
+Invoke-Checked 'tar.exe' @('-cf', $sourceArchive, '-C', (Split-Path -Parent $sourceTree), 'openssl')
+Expand-OpenSSLSource $sourceArchive $partialTree
+if (!(Test-Path -LiteralPath "$partialTree/Configurations/10-main.conf")) { throw 'Partial OpenSSL source tree was reused.' }
+Expand-OpenSSLSource "$archiveFixture/absent.tar" $partialTree
+Write-Host 'PASS: partial OpenSSL source extraction repaired, completed extraction reused.'

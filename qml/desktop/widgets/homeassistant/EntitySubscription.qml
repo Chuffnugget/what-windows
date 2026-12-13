@@ -7,7 +7,7 @@ Item {
     property var bridge: null
     property var binding: ({})
     property bool watching: false
-    readonly property string identity: binding.template ? JSON.stringify([binding.installationId, binding.template]) : Bindings.key(binding)
+    readonly property string identity: binding.template ? JSON.stringify([binding.installationId, binding.template]) : JSON.stringify([Bindings.key(binding), !!binding.attribute])
     property var activeReference: ({})
     property string activeInstallation: ""
     property string activeKey: ""
@@ -15,12 +15,14 @@ Item {
     property string handle: ""
     property bool limitReached: false
     property var owner: null
+    property var updates: null
     property bool ready: false
     property bool restarting: false
     readonly property var installation: bridge ? bridge.installations.find(entry => entry.id === binding.installationId) || ({}) : ({})
     readonly property bool configured: !!installation.id && installation.enabled !== false && (!binding.template || installation.templates === true)
     readonly property bool online: installation.connected === true && installation.enabled !== false && installation.supported === true
     function stop() {
+        updates = null;
         if (handle && owner) owner.unwatch(handle);
         handle = "";
         owner = null;
@@ -31,6 +33,16 @@ Item {
         if (!ready || restarting) return;
         restarting = true;
         try {
+            // Switching between an entity's state and its attributes keeps the same
+            // authenticated row. Acquire the new watch before releasing the old one.
+            if (handle && owner === bridge && watching && configured && !binding.template
+                    && activeInstallation === binding.installationId
+                    && activeKey === owner.bindingKey(Bindings.wire(binding))) {
+                const previous = handle;
+                start();
+                if (handle !== previous) owner.unwatch(previous);
+                return;
+            }
             stop();
             row = {};
             limitReached = false;
@@ -43,6 +55,7 @@ Item {
         if (!bridge || !watching || !configured || !binding.installationId || !(binding.entityId || binding.template)) return;
         activeInstallation = binding.installationId;
         activeReference = binding.template ? {template: binding.template} : Bindings.wire(binding);
+        if (binding.attribute) activeReference.remote_attributes = true;
         const attempt = bridge.watch(activeInstallation, activeReference);
         limitReached = attempt.atCapacity === true;
         if (!attempt.handle) {
@@ -53,6 +66,7 @@ Item {
         owner = bridge;
         activeKey = owner.bindingKey(activeReference);
         handle = attempt.handle;
+        updates = attempt.updates;
         refresh();
     }
     function refresh() {
@@ -74,10 +88,7 @@ Item {
         }
     }
     Connections {
-        target: subscription.bridge
-        function onStateChanged(installation, bindingKey) {
-            if (subscription.handle && installation === subscription.activeInstallation
-                    && bindingKey === subscription.activeKey) subscription.refresh();
-        }
+        target: subscription.updates
+        function onChanged() { subscription.refresh(); }
     }
 }

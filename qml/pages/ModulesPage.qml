@@ -30,8 +30,7 @@ ColumnLayout {
     }
 
     required property var controller
-    readonly property var status: controller.info
-    property bool portable: status.packaged !== true
+    property bool portable: controller.info.packaged !== true
     signal portableRequested
     signal wallpaperRequested
     signal hwinfoSetupRequested
@@ -39,10 +38,12 @@ ColumnLayout {
     signal commandsRequested
     signal clearWebDataRequested
     readonly property var moduleCards: [beacnSettings,
+        voicemeeterSettings,
         wallpaperSettings,
         icueSettings,
         nvidiaSettings,
         coretempSettings,
+        fluxSettings,
         hwinfoSettings,
         customSettings,
         windowsSettings,
@@ -119,6 +120,13 @@ ColumnLayout {
                 query: moduleSearch.text
             }
 
+            VoicemeeterSettings {
+                id: voicemeeterSettings
+                controller: modulesPage.controller
+                reorderHost: moduleReorder
+                query: moduleSearch.text
+            }
+
             WallpaperSettings {
                 id: wallpaperSettings
 
@@ -146,6 +154,14 @@ ColumnLayout {
 
             CoreTempSettings {
                 id: coretempSettings
+
+                controller: modulesPage.controller
+                reorderHost: moduleReorder
+                query: moduleSearch.text
+            }
+
+            FluxSettings {
+                id: fluxSettings
 
                 controller: modulesPage.controller
                 reorderHost: moduleReorder

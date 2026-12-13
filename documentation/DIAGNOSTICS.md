@@ -5,7 +5,7 @@ Use **Refresh report** for a new snapshot, review the preview, then copy or save
 it. Exports are plain text. WHAT does not upload them or enable ongoing logging
 when you prepare a report.
 
-The live view covers Windows, HWiNFO, Core Temp, NVIDIA, BEACN, iCUE RGB,
+The live view covers Windows, HWiNFO, Core Temp, f.lux, NVIDIA, BEACN, iCUE RGB,
 iCUE Automation and Wallpaper Engine. It shows worker activity, recent sample
 ages, collection and control permissions, and local/cloud sensor selections.
 Connection details list each installation's type, enabled state, control permission
@@ -17,6 +17,36 @@ and Windows installation records. Installation checks run in the diagnostics
 worker and are cached for up to a minute. A missing version is shown as
 "Not reported". Shared-memory and API versions are labelled separately from
 application versions. Windows components use the Windows and WHAT versions.
+
+## Sensor publishing
+
+Expand **Diagnostics → Sensor Publishing** and select one installation or all
+installations. The figures cover up to the last minute. Compare similar periods
+of PC activity before and after changing [Sensor Updates](USER-GUIDE.md#sensor-updates).
+
+- **Changes / sec** counts changes sent per connection. A change sent to two
+  homes counts twice in the combined view. Initial sync is listed separately.
+- **Estimated / day** projects the current rate over 24 hours. Home Assistant
+  Recorder can store a different number of rows. WHAT does not query its database.
+- **Changes held** counts distinct numeric changes delayed or filtered by the
+  publishing rules. Rechecking an unchanged pending value adds nothing.
+- **Payload / sec** counts outgoing sensor-frame data including initial sync
+  and keepalives, before transport overhead.
+
+The rankings show the five most active sensors and totals by module. Hover
+over a sensor to see its WHAT ID.
+
+## Recorder exclusions
+
+In Home Assistant, open **Developer tools → Actions → WHAT → Generate Recorder
+exclusions** as an administrator. Select WHAT sensors or binary sensors and
+run the action. It returns YAML using the current entity IDs. It makes no
+configuration changes.
+
+Review the result before merging it into your existing `recorder.exclude.entities`
+list. Avoid a second `recorder:` block. Excluded entities still update live, but
+new history and graphs that rely on Recorder can have gaps. Excluding an entity
+does not reduce network traffic or erase its previous history.
 
 ## Report contents
 
@@ -49,7 +79,7 @@ the underlying operation, Windows error code and shared-memory header details.
 | Shared memory busy | HWiNFO is updating its data. WHAT retries automatically and retains a previous sample until it becomes stale. |
 | Waiting for the first sample | The mapping exists, but HWiNFO has not published a sample yet. |
 | Connected, but no sensors or readings published | Open Sensors and check monitoring is enabled. An empty catalogue is not reported as healthy. |
-| Sensor catalogue is full | WHAT keeps up to 9,990 module readings. It reuses space from previously reported readings while keeping shared readings, favourites, publishing settings and icon assignments. The affected module shows how many new readings could not fit. |
+| Home Assistant sharing limit | The Sensor Browser keeps discovering local readings regardless of how many you select. Each API or MQTT connection sends up to 10,000 readings after applying its sharing permissions. If you select more than 10,000, your selections remain saved. Entity cleanup resumes when Home Assistant can receive the complete selection. |
 | Stopped publishing | Reopen Sensors and check Shared Memory Support. This does not prove that a licence limit expired. |
 | Stale readings | No new sample is arriving. Resume sensor polling, reopen Sensors or restart HWiNFO. |
 | Unsupported format or invalid data | Restart HWiNFO and check for WHAT/HWiNFO updates. Diagnostics contains the format or bounds failure. |

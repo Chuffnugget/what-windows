@@ -30,7 +30,8 @@
 WHAT (Windows Home Assistant Toolkit) connects Windows PCs to Home Assistant for
 monitoring and control. It supports Windows APIs for audio, media, displays,
 notifications and Dynamic Lighting; HWiNFO and Core Temp shared memory; NVIDIA
-NVML; BEACN; Corsair iCUE RGB and Automation; and Wallpaper Engine. Custom sensors,
+NVML, BEACN, VB-Audio Voicemeeter, the f.lux LAN API, Corsair iCUE RGB and
+Automation, and Wallpaper Engine. Custom sensors,
 saved commands and an embedded Home Assistant dashboard are included. Connect
 one or more Home Assistant installations through WHAT API or MQTT, and choose
 which readings and controls each can access.
@@ -86,7 +87,7 @@ Keep CPU temperatures, GPU hotspot readings and other sensor values visible whil
 
 **Hardware and Application Integrations**
 
-Connect Windows, HWiNFO, Core Temp, NVIDIA, BEACN, Corsair iCUE and Wallpaper Engine to Home Assistant.
+Connect Windows, HWiNFO, Core Temp, NVIDIA, BEACN, Voicemeeter, f.lux, Corsair iCUE and Wallpaper Engine to Home Assistant.
 
 **Sensor Browser**
 
@@ -149,8 +150,10 @@ PC access. See [remote API setup](documentation/REMOTE.md) and
 | Windows | System sensors, security status, audio, media, displays, notifications, Dynamic Lighting and optional PC actions |
 | HWiNFO | Hardware readings exposed through HWiNFO shared memory |
 | Core Temp | Per-core and highest core temperatures, per-core load, clocks and supported voltage/power readings |
+| f.lux | Live lighting readings, saved colour targets and optional local or Home Assistant controls |
 | NVIDIA | GPU telemetry through NVML, supplied by supported NVIDIA drivers |
 | BEACN | Supported mixer and application controls |
+| Voicemeeter | Strip and bus levels, routing, gain, mute, EQ and edition-specific mixer controls. Local tools for devices, MIDI, MacroButtons and audio processing |
 | iCUE RGB | Supported RGB devices and individual LEDs through the iCUE SDK |
 | iCUE Automation | Supported profile, device and Lighting Link controls |
 | Wallpaper Engine | Playback, wallpapers, playlists, profiles and wallpaper properties |
@@ -161,11 +164,79 @@ Features depend on hardware, installed software and permissions. Module settings
 configure discovery, connections and permissions. Use the sensor browser and Home
 Assistant for readings and actions.
 
+For Voicemeeter, enable **Modules → Voicemeeter** and select a strip or bus.
+The signal meter shows the current level in dBFS. The gain fader sets the
+volume adjustment in dB. WHAT shows the routing, processing and EQ controls
+available for the channel in your edition of Standard, Banana or Potato.
+
+Expand **Mixer tools** on the PC to assign an audio device, read or write a named
+parameter, run a Voicemeeter parameter script, exchange MIDI messages or operate
+MacroButtons. The parameter browser includes presets for your edition, and the
+address is editable for indexed controls. For audio processing, select any
+combination of input, output and main stages. The processing gain applies at
+each selected stage a signal passes through. Use **Audio processing status**
+to inspect the callback and **Stop audio processing** to end it. Available tools
+depend on the installed Remote API DLL, which must match your WHAT build’s
+architecture. [VB-Audio Remote API and parameter reference](https://github.com/vburel2018/Voicemeeter-SDK)
+
+Choose the readings to publish in **Sensors**. To operate mixer channel controls
+from Home Assistant, enable **Allow Home Assistant Control** in the module and
+allow controls for that installation. Cloud connections also require the module’s
+cloud permission. The advanced mixer tools run locally on the PC.
+
 Core Temp and HWiNFO are separate monitoring applications. Disabling a WHAT module
 does not stop its source application. Core Temp temperatures are normalised to
 Celsius; distance to TjMax is a separately named reading. **Highest Core Temperature**
 reports the hottest valid core in each CPU's current sample, including when Core
 Temp uses distance-to-TjMax mode. See the module guides below for prerequisites and limits.
+
+### f.lux setup
+
+1. Enable **Modules → f.lux** in WHAT and select **Copy URL**.
+2. On the same PC, open **Options and Smart Lighting → Connected Lighting** in f.lux.
+   Paste the address into **Post to this URL when f.lux changes**.
+3. Adjust the f.lux colour temperature to send a reading. In WHAT, open
+   **Sensors → f.lux** and choose which readings to share over WHAT API or MQTT.
+
+The default address is `http://127.0.0.1:18768/flux`. If the port is in use,
+open **Advanced Connection Settings** in the f.lux module, choose an unused port, select **Apply Port** and copy the updated URL into f.lux.
+
+By default f.lux sends changes only. To detect a stopped feed and refresh the
+readings after WHAT restarts, enable one-minute updates in f.lux and **Expect
+Updates Every Minute** in WHAT. WHAT warns if the first update has not arrived
+after three minutes. If the feed later stops for three minutes, WHAT marks its readings unavailable.
+
+WHAT displays **Colour temperature** (`ct`) in kelvin and **Relative brightness**
+(`bri`) as a percentage. Brightness is the level f.lux sends to connected lights.
+A value of 100% can coexist with a dimmed monitor. [f.lux LAN API details](https://forum.justgetflux.com/topic/4093/api/8)
+
+Some versions, including f.lux 4.150, also send **Hue colour temperature** (`huect`)
+in kelvin and **Unit fade** (`unitfade`). WHAT preserves the raw fade value from
+0 to 1 because f.lux has not publicly documented its exact meaning.
+
+#### Extended Controls (Experimental)
+
+With f.lux 4.150 running in your Windows session, enable **Extended Controls
+(Experimental)** under **Modules → f.lux**. Expand the section to see the saved
+day, evening and bedtime colour targets. These are schedule settings in kelvin.
+Use the **Colour temperature** sensor for the current lighting reading.
+
+Choose **Allow Control from WHAT** for buttons on the PC, **Allow Home Assistant
+Control** for buttons on the paired PC’s f.lux device in Home Assistant, or both.
+Home Assistant commands work over the WHAT API and MQTT. Enable **Allow Control
+over Cloud Connections** if those commands should also work on connections
+configured with cloud scope. Each control permission starts off.
+
+**Warmer** and **Cooler** adjust the active saved schedule target. **Dimmer** and
+**Brighter** step the display brightness. The other three buttons toggle a
+one-hour pause, Darkroom or Grayscale. A second press can reverse the first.
+Darkroom can display a confirmation in f.lux. WHAT reports whether it sent the
+request. f.lux’s lighting feed reports observed readings separately.
+
+For an exact schedule temperature or a preset, select **Open f.lux Settings**
+in WHAT. Movie mode is available in f.lux’s own menu. WHAT checks the running
+version before enabling its experimental buttons. After updating or starting
+f.lux, select **Refresh** to check again.
 
 ## Connections and sharing
 
@@ -177,9 +248,15 @@ MQTT uses your broker and HA's MQTT integration. Configure it under
 **Settings > Home Assistant Installations**. Keep the existing WHAT integration entry when switching
 transports so entity IDs and history remain associated with the PC.
 
-Each reading has Local and Cloud sharing choices. Fast updates selects the faster
-publishing interval; it does not increase a source application's hardware polling
-rate. Module permissions also control which actions HA may perform.
+Each reading has Local and Cloud sharing choices. Module permissions control
+which actions HA may perform.
+
+To reduce history volume, open **Settings → Home Assistant Installations →
+Sensor Updates** and choose **Balanced** or **Efficient**. New profiles start
+on Balanced. Upgrades keep your current rates. You can [tune individual
+readings](documentation/USER-GUIDE.md#sensor-updates) without slowing down
+Desktop widgets or tray icons. **Diagnostics → Sensor Publishing** shows
+which sensors send the most changes.
 
 ## Taskbar and system tray
 

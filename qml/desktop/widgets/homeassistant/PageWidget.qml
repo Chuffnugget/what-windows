@@ -13,7 +13,7 @@ ColumnLayout {
     property string message: ""
     onTargetChanged: message = ""
     property string widgetIdKey: ""
-    PanelLabel { Layout.fillWidth: true; text: page.site.name || qsTr("Choose a Home Assistant page in widget properties.") }
+    PanelLabel { Layout.fillWidth: true; text: page.site.displayName || qsTr("Choose a Home Assistant page in widget properties.") }
     ReadingLabel { Layout.fillWidth: true; visible: !!page.destination.name; text: page.destination.name || "" }
     QuietButton {
         Layout.alignment: Qt.AlignLeft

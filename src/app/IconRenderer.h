@@ -17,9 +17,12 @@ public:
         QList<int> sizes;
         bool preview = false;
 
+        bool sameTarget(const Request &other) const {
+            return id == other.id && style == other.style && sizes == other.sizes && preview == other.preview;
+        }
+
         bool operator==(const Request &other) const {
-            return id == other.id && text == other.text && style == other.style && sizes == other.sizes &&
-                   preview == other.preview;
+            return text == other.text && sameTarget(other);
         }
     };
 
@@ -47,12 +50,18 @@ public:
                 dispatch();
             });
         }
+        // Present the last completed value while the latest one is pending.
+        // Otherwise a label changing faster than we can paint never appears.
+        if (found != cache.cend() && found->request.sameTarget(request))
+            return *found;
         return {};
     }
 
     void retain(const QSet<QString> &ids) {
         for (const auto &id : wanted.keys())
             if (!ids.contains(id)) {
+                if (job.isRunning())
+                    retired.insert(id);
                 wanted.remove(id);
                 cache.remove(id);
             }
@@ -91,8 +100,10 @@ private:
             },
             [this](const QList<Artwork> &results) {
                 for (const auto &result : results)
-                    if (wanted.contains(result.request.id) && wanted[result.request.id] == result.request)
+                    if (!retired.contains(result.request.id) && wanted.contains(result.request.id) &&
+                        wanted[result.request.id].sameTarget(result.request))
                         cache[result.request.id] = result;
+                retired.clear();
                 if (ready)
                     ready();
                 dispatch();
@@ -102,6 +113,7 @@ private:
     Paint paint;
     QHash<QString, Request> wanted;
     QHash<QString, Artwork> cache;
+    QSet<QString> retired;
     bool scheduled = false;
     BackgroundWorker job{"Sensor icon renderer"};
 };

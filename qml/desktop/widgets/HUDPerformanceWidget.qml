@@ -13,10 +13,13 @@ Item {
     // Injected by WidgetBoard Loader
     property string widgetIdKey: ""
     property var widgetSettings: ({})
+    property bool activeOnBoard: true
+    property bool benchmarking: false
 
     // ---- Counters ----
     readonly property bool measuring: widgetSettings.measuring !== false
-    readonly property bool sampling: measuring && visible
+    readonly property bool sampling: measuring && activeOnBoard && visible && _win !== null
+                                     && _win.visible && _win.visibility !== Window.Minimized
     property int displayedPresentedFrames: 0
     property int displayedRenderedFrames: 0
     property int presentedFrames: 0      // window.frameSwapped()
@@ -36,10 +39,10 @@ Item {
         }
     }
 
-    // Forces continuous render so we always have a "rendered" FPS
+    // Passive measurement listens to actual swaps. Only an explicit benchmark drives frames.
     FrameAnimation {
         id: fa
-        running: root.sampling
+        running: root.sampling && root.benchmarking
         onTriggered: root.renderedFrames++
     }
 
@@ -85,6 +88,7 @@ Item {
     }
 
     onSamplingChanged: {
+        if (!sampling) benchmarking = false;
         fpsTimer.lastMs = Date.now();
         fpsTimer.lastPresented = root.presentedFrames;
         fpsTimer.lastRendered = root.renderedFrames;
@@ -101,7 +105,7 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 Text {
-                    text: root.fpsRendered.toFixed(1)
+                    text: (root.benchmarking ? root.fpsRendered : root.fpsPresented).toFixed(1)
                     color: Theme.ink
                     font.family: Theme.fontFamily
                     font.pixelSize: 32
@@ -110,7 +114,7 @@ Item {
                 Text { text: qsTr("FPS"); color: Theme.secondary; font.family: Theme.fontFamily; font.pixelSize: Theme.fontBody }
                 Item { Layout.fillWidth: true }
                 Text {
-                    text: root.measuring ? qsTr("Live") : qsTr("Paused")
+                    text: root.benchmarking ? qsTr("Benchmark") : root.measuring ? qsTr("Passive") : qsTr("Paused")
                     color: root.measuring ? Theme.timeInk : Theme.secondary
                     font.family: Theme.fontFamily
                     font.pixelSize: Theme.fontCaption
@@ -119,8 +123,8 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: Theme.spaceS
-                Metric { label: qsTr("Frame time"); value: root.fpsRendered > 0 ? qsTr("%1 ms").arg((1000 / root.fpsRendered).toFixed(1)) : "—" }
-                Metric { label: qsTr("Presented"); value: qsTr("%1 FPS").arg(root.fpsPresented.toFixed(1)) }
+                Metric { label: qsTr("Benchmark frame time"); value: root.benchmarking && root.fpsRendered > 0 ? qsTr("%1 ms").arg((1000 / root.fpsRendered).toFixed(1)) : "—" }
+                Metric { label: qsTr("Presented frames"); value: root.displayedPresentedFrames.toString() }
             }
             RowLayout {
                 ActionButton {
@@ -130,6 +134,16 @@ Item {
                     onClicked: if (root.board) root.board.patchWidgetSettings(root.widgetIdKey, {measuring: !root.measuring})
                 }
                 QuietButton { compact: true; text: qsTr("Reset"); onClicked: root.resetCounters() }
+            }
+            ActionButton {
+                objectName: "toggleFrameBenchmark"
+                compact: true
+                enabled: root.sampling
+                text: root.benchmarking ? qsTr("Stop benchmark") : qsTr("Start benchmark")
+                onClicked: {
+                    root.resetCounters()
+                    root.benchmarking = !root.benchmarking
+                }
             }
         }
     }

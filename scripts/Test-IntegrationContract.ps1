@@ -7,6 +7,7 @@ param(
     [string]$IntegrationRoot = $env:WHAT_INTEGRATION_SOURCE
 )
 . "$PSScriptRoot/Release.Common.ps1"
+. "$PSScriptRoot/TestDesktop.Common.ps1"
 $bundled = Join-Path $ProjectRoot 'tests/integration_contract'
 $manifest = Get-Content "$bundled/source.json" -Raw | ConvertFrom-Json
 if (!$IntegrationRoot) {
@@ -63,7 +64,9 @@ try {
             $cases += @('tests/test_mqtt_transport.py::test_live_mqtt_handover_scopes_and_commands',
                         'tests/test_multiple_installations.py::test_multiple_installations_share_and_isolate_brokers')
         }
-        Invoke-Checked $python (@('-B','-m','pytest','-q','-p','no:cacheprovider') + $cases + @('--basetemp',"$OutputDirectory/temp",'--junitxml',"$OutputDirectory/results.xml"))
+        $testArguments = @('-B','-m','pytest','-q','-p','no:cacheprovider') + $cases + @('--basetemp',"$OutputDirectory/temp",'--junitxml',"$OutputDirectory/results.xml")
+        if (Test-OnPrivateDesktop) { Invoke-Checked $python $testArguments }
+        else { & "$PSScriptRoot/Invoke-TestDesktop.ps1" -Executable $python -Arguments $testArguments }
     } finally { Pop-Location }
 } finally {
     $env:WHAT_TEST_EXE = $previousExe; $env:WHAT_TEST_PROFILE = $previousProfile; $env:WHAT_EXPECTED_VERSION = $previousVersion

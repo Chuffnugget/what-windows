@@ -156,6 +156,7 @@ bool Controller::setDefaultInstallation(const QString &id) {
 
 QVariantList Controller::installationConfiguration() const {
     auto entries = installations();
+    InstallationConfig::labelHomes(entries);
     for (auto &value : entries) {
         auto row = value.toMap();
         for (const auto *key : {"state", "connected", "status"})
@@ -251,7 +252,6 @@ void Controller::applyInstallations() {
             endpoint.setPath("/api/what/connect");
         }
         definition["endpoint"] = testMode ? QString() : endpoint.toString();
-        definition["addresses"] = QJsonArray::fromStringList(cachedAddresses);
         definitions.append(definition);
     }
     server.setInstallations(definitions);

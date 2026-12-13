@@ -99,6 +99,8 @@ HomeAssistantWeb::HomeAssistantWeb(QSettings &settings, const QString &directory
     d->saveGeometry.setInterval(400);
     connect(&d->saveGeometry, &QTimer::timeout, this, &HomeAssistantWeb::savePictureInPicture);
     d->recovery.setSingleShot(true);
+    d->suspensionRetry.setSingleShot(true);
+    connect(&d->suspensionRetry, &QTimer::timeout, this, &HomeAssistantWeb::syncBrowser);
     d->stable.setSingleShot(true);
     d->stable.setInterval(60000);
     d->navigationTimeout.setSingleShot(true);
@@ -288,7 +290,7 @@ QVariantMap HomeAssistantWeb::diagnostics() const {
             {"mode", d->overlayVisible ? d->overlayMode : d->presentationMode},
             {"state", !d->web        ? (d->creating ? "Starting" : "Stopped")
                       : d->presented ? "Visible"
-                      : d->suspended ? "Suspended"
+                      : d->suspension.suspended ? "Suspended"
                                      : "Hidden"},
             {"lastError", d->lastError},
             {"retries", d->retries},
@@ -419,9 +421,11 @@ bool HomeAssistantWeb::configure(const QString &address, const QString &mode, in
     d->options = nextOptions;
     d->settings.setValue("modules/haweb/options", d->options);
     resetRecovery();
+    // A queued completion from the old fallback must not spend a retry
+    // from the new primary route when its URL itself has not changed.
+    const bool navigate = d->address != cleanUrl || (routeChanged && d->usingCloud);
     if (routeChanged || d->address != cleanUrl)
         d->usingCloud = false;
-    const bool navigate = d->address != cleanUrl;
     d->address = cleanUrl;
     const bool modeChanged = d->viewMode != mode;
     d->viewMode = mode;

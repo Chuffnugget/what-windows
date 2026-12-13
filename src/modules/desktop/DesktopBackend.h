@@ -25,6 +25,7 @@ class DesktopBackend : public QObject {
     Q_PROPERTY(bool transferBusy READ transferBusy NOTIFY transferBusyChanged)
     Q_PROPERTY(int maximumProfileNameLength READ maximumProfileNameLength CONSTANT)
     Q_PROPERTY(QString lastError READ lastError NOTIFY persistenceError)
+    Q_PROPERTY(bool configurationReadable READ configurationReadable CONSTANT)
 
 public:
     explicit DesktopBackend(QObject* parent=nullptr, const QString &dataDirectory = {}, DesktopHomeAssistant *homeAssistant = nullptr);
@@ -49,6 +50,7 @@ public:
 
     QUrl widgetSettingsFile() const;
     QString lastError() const;
+    bool configurationReadable() const;
     Q_INVOKABLE bool flushPendingWrites();
     Q_INVOKABLE bool queueProfileSave(const QString &name, const QVariantMap &document);
 

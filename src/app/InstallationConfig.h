@@ -1,10 +1,40 @@
 #pragma once
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QHash>
+#include <QVariantList>
 #include <QRegularExpression>
 #include <QUrl>
+#include <utility>
 
 namespace InstallationConfig {
+// These are presentation labels only. Profiles and pairing continue to use
+// the stable installation ID and the original name.
+inline void labelHomes(QVariantList &rows) {
+    QHash<QString, QStringList> ids;
+    for (const auto &value : std::as_const(rows)) {
+        const auto row = value.toMap();
+        ids[row["name"].toString().trimmed().toCaseFolded()].append(row["id"].toString());
+    }
+    for (auto &value : rows) {
+        auto row = value.toMap();
+        const auto name = row["name"].toString();
+        const auto peers = ids.value(name.trimmed().toCaseFolded());
+        auto label = name;
+        if (peers.size() > 1) {
+            const auto id = row["id"].toString();
+            qsizetype width = 6;
+            for (const auto &other : peers)
+                while (width < id.size() && other != id && other.right(width) == id.right(width))
+                    ++width;
+            // Keep the distinguishing text visible even if a long name is elided.
+            label = "[" + id.right(width) + "] " + name;
+        }
+        row["displayName"] = label;
+        value = row;
+    }
+}
+
 inline QString credentialKey(const QString &id) {
     return "connections/credentials/" + id;
 }

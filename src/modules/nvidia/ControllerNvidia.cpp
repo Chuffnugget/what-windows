@@ -9,21 +9,21 @@ void Controller::pollNvidia() {
     if (testMode || !moduleEnabled("nvidia") || nvidiaJob.isRunning())
         return;
     const auto generation = nvidiaGeneration;
-    nvidiaJob.submit([] { return Nvidia::read(); },
-                     [this, generation](QJsonObject data) {
+    nvidiaJob.submit([session = nvidiaSession] { return session->read(); },
+                     [this, generation, started = sampleStart()](QJsonObject data) {
                          if (generation != nvidiaGeneration || !moduleEnabled("nvidia"))
                              return;
-                         acceptNvidia(data);
+                         acceptNvidia(data, started);
                      });
 }
 
-void Controller::acceptNvidia(QJsonObject data) {
+void Controller::acceptNvidia(QJsonObject data, QElapsedTimer started) {
     if (!moduleEnabled("nvidia"))
         data = {{"connected", false}, {"status", "Disabled"}};
     if (nvidiaData["status"] != data["status"] || nvidiaData["errors"] != data["errors"])
         log("NVIDIA: " + data["status"].toString());
     nvidiaData = data;
-    nvidiaClock.restart();
+    nvidiaClock = started;
     mergeReadings("nvidia", data["readings"].toArray());
     publish();
     emit changed();

@@ -141,14 +141,14 @@ struct OptionalWindows::Backend::State {
     }
 
     QElapsedTimer clock;
-    qint64 nextDevices = 0, nextActivity = 0;
+    qint64 nextDevices = 0;
     ComPtr<IMMDeviceEnumerator> enumerator;
     std::vector<Endpoint> endpoints;
-    QJsonArray activity;
     Bluetooth::Advertisement::BluetoothLEAdvertisementWatcher watcher{nullptr};
     winrt::event_token token{};
     std::shared_ptr<Beacons> beacons = std::make_shared<Beacons>();
     OptionalWindows::Result audio(const QJsonObject &options);
+    void readLevels(OptionalWindows::Result &result, const QSet<QString> &ids);
     OptionalWindows::Result ble();
 };
 
@@ -195,27 +195,28 @@ OptionalWindows::Result OptionalWindows::Backend::State::audio(const QJsonObject
                 QString("Audio / %1 / %2").arg(flow == eCapture ? "Inputs" : "Outputs", endpoint.name);
             endpoints.push_back(std::move(endpoint));
         }
-        nextActivity = 0;
     }
-    if (usage && clock.elapsed() >= nextActivity) {
-        nextActivity = clock.elapsed() + 1000;
-        Result current;
+    if (usage) {
+        auto &current = result;
         for (auto &e : endpoints) {
             if (!e.sessions)
                 e.device->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, &e.sessions);
             if (!e.volume)
                 e.device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, &e.volume);
             QStringList apps;
-            bool known = false;
+            bool complete = false;
+            int count = 0;
             ComPtr<IAudioSessionEnumerator> sessions;
             if (e.sessions && SUCCEEDED(e.sessions->GetSessionEnumerator(&sessions))) {
-                int count = 0;
-                known = SUCCEEDED(sessions->GetCount(&count));
-                for (int i = 0; i < std::min(count, 128); ++i) {
+                complete = SUCCEEDED(sessions->GetCount(&count));
+                for (int i = 0; i < std::min(count, maxAudioSessions); ++i) {
                     ComPtr<IAudioSessionControl> session;
                     AudioSessionState status{};
-                    if (FAILED(sessions->GetSession(i, &session)) || FAILED(session->GetState(&status)) ||
-                        status != AudioSessionStateActive)
+                    if (FAILED(sessions->GetSession(i, &session)) || FAILED(session->GetState(&status))) {
+                        complete = false;
+                        continue;
+                    }
+                    if (status != AudioSessionStateActive)
                         continue;
                     ComPtr<IAudioSessionControl2> detail;
                     DWORD pid = 0;
@@ -227,6 +228,7 @@ OptionalWindows::Result OptionalWindows::Backend::State::audio(const QJsonObject
             }
             apps.removeDuplicates();
             apps.sort();
+            const bool known = activityKnown(!apps.isEmpty(), complete, count, maxAudioSessions);
             add(current, "audio_activity", e.key + "_in_use", e.group, "In Use",
                 known ? QJsonValue(!apps.isEmpty()) : QJsonValue(), "binary");
             add(current, "audio_activity", e.key + "_applications", e.group, "Applications Using Audio",
@@ -243,36 +245,62 @@ OptionalWindows::Result OptionalWindows::Backend::State::audio(const QJsonObject
                 e.volume && SUCCEEDED(e.volume->GetMute(&muted)) ? QJsonValue(bool(muted)) : QJsonValue(),
                 "binary");
         }
-        activity = current.rows;
     }
-    if (usage)
-        result.rows = activity;
     if (levels)
-        for (auto &e : endpoints) {
-            if (!e.meter)
-                e.device->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr, &e.meter);
+        readLevels(result, {});
+    if (endpoints.empty())
+        result.error = "No active audio endpoints are available.";
+    return result;
+}
+
+void OptionalWindows::Backend::State::readLevels(Result &result, const QSet<QString> &ids) {
+    const bool full = ids.isEmpty();
+    for (auto &e : endpoints) {
+        const QString prefix = "win_opt_audio_levels_" + e.key;
+        const QString peakId = prefix + "_peak";
+        const QString channelPrefix = prefix + "_channel_";
+        const bool peakRequested = full || ids.contains(peakId);
+        const bool channelsRequested = full || std::any_of(ids.cbegin(), ids.cend(), [&](const QString &id) {
+            return id.startsWith(channelPrefix);
+        });
+        if (!peakRequested && !channelsRequested)
+            continue;
+        if (!e.meter)
+            e.device->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr, &e.meter);
+        if (peakRequested) {
             float peak = 0;
             const bool ok = e.meter && SUCCEEDED(e.meter->GetPeakValue(&peak));
             const QJsonValue value =
                 ok ? QJsonValue(std::clamp(double(peak) * 100, 0.0, 100.0)) : QJsonValue();
-            add(result, "audio_levels", e.key + "_peak", e.group, "Signal Level", value, "number", "%");
-            result.meters["win_opt_audio_levels_" + e.key + "_peak"] = value.toVariant();
-            UINT channels = 0;
-            if (!ok || FAILED(e.meter->GetMeteringChannelCount(&channels)) || channels == 0 || channels > 32)
-                continue;
-            std::vector<float> values(channels);
-            if (FAILED(e.meter->GetChannelsPeakValues(channels, values.data())))
-                continue;
-            for (UINT channel = 0; channel < std::min(channels, 8u); ++channel) {
-                const auto key = e.key + "_channel_" + QString::number(channel + 1);
-                const double level = std::clamp(double(values[channel]) * 100, 0.0, 100.0);
-                add(result, "audio_levels", key, e.group, QString("Channel %1 Signal Level").arg(channel + 1),
-                    level, "number", "%");
-                result.meters["win_opt_audio_levels_" + key] = level;
-            }
+            if (full)
+                add(result, "audio_levels", e.key + "_peak", e.group, "Signal Level", value, "number", "%");
+            result.meters[peakId] = value.toVariant();
         }
-    if (endpoints.empty())
-        result.error = "No active audio endpoints are available.";
+        UINT channels = 0;
+        if (!channelsRequested || !e.meter || FAILED(e.meter->GetMeteringChannelCount(&channels)) ||
+            channels == 0 || channels > 32)
+            continue;
+        std::vector<float> values(channels);
+        if (FAILED(e.meter->GetChannelsPeakValues(channels, values.data())))
+            continue;
+        for (UINT channel = 0; channel < std::min(channels, 8u); ++channel) {
+            const auto index = QString::number(channel + 1);
+            const QString id = channelPrefix + index;
+            if (!full && !ids.contains(id))
+                continue;
+            const double level = std::clamp(double(values[channel]) * 100, 0.0, 100.0);
+            if (full)
+                add(result, "audio_levels", e.key + "_channel_" + index, e.group, QString("Channel %1 Signal Level").arg(channel + 1),
+                    level, "number", "%");
+            result.meters[id] = level;
+        }
+    }
+}
+
+OptionalWindows::Result OptionalWindows::Backend::collectMeters(const QSet<QString> &ids) {
+    Result result;
+    if (!ids.isEmpty())
+        state->readLevels(result, ids);
     return result;
 }
 
@@ -299,12 +327,12 @@ OptionalWindows::Result camera() {
         registry.endGroup();
     };
     for (const auto &group : registry.childGroups()) {
-        if (++inspected > 256)
+        if (++inspected > OptionalWindows::maxCameraRecords)
             break;
         if (group == "NonPackaged") {
             registry.beginGroup(group);
             for (const auto &app : registry.childGroups()) {
-                if (++inspected > 256)
+                if (++inspected > OptionalWindows::maxCameraRecords)
                     break;
                 inspect(app);
             }
@@ -314,7 +342,8 @@ OptionalWindows::Result camera() {
     }
     active.removeDuplicates();
     active.sort();
-    const bool readable = registry.status() == QSettings::NoError && sawRecord;
+    const bool readable = OptionalWindows::activityKnown(!active.isEmpty(),
+        registry.status() == QSettings::NoError && sawRecord, inspected, OptionalWindows::maxCameraRecords);
     add(result, "camera_usage", "active", "Camera Activity", "Windows Reports Camera In Use",
         readable ? QJsonValue(!active.isEmpty()) : QJsonValue(), "binary");
     add(result, "camera_usage", "applications", "Camera Activity", "Reported Camera Applications",
@@ -322,7 +351,7 @@ OptionalWindows::Result camera() {
         "text");
     if (!readable)
         result.error =
-            "Windows has no readable camera usage records. Camera activity is unavailable; WHAT does not open the camera.";
+            "Windows camera activity records are unavailable or incomplete. WHAT does not open the camera.";
     return result;
 }
 
@@ -593,7 +622,7 @@ OptionalWindows::Result OptionalWindows::Backend::State::ble() {
 OptionalWindows::Result OptionalWindows::Backend::collect(const QString &feature,
                                                           const QJsonObject &options) {
     try {
-        if (feature == "audio")
+        if (feature == "audio" || feature == "audio_levels" || feature == "audio_activity")
             return state->audio(options);
         if (feature == "camera_usage")
             return camera();

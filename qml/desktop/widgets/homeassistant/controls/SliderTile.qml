@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import ".."
+import "EntityPresentation.js" as Presentation
 import "../Bindings.js" as Bindings
 import "../../../controls"
 
@@ -10,7 +11,7 @@ ColumnLayout {
     readonly property var spec: tile ? tile.primaryField : ({})
     readonly property real reading: {
         if (!tile) return 0;
-        const value = tile.previewValue(tile.descriptor, spec.name, Bindings.controlValue(tile.actionRow, spec.name));
+        const value = tile.previewValue(tile.descriptor, spec.name, Presentation.fieldValue(tile.actionRow, spec.name));
         const n = value === undefined || value === null || value === "" ? NaN : Number(value);
         return Number.isFinite(n) ? n : Number(spec.min || 0);
     }
@@ -29,7 +30,7 @@ ColumnLayout {
         reading: root.reading
         targetKey: root.tile?.actionContext || ""
         onCommitted: level => {
-            if (enabled) root.tile.run(root.tile.descriptor, {[root.spec.name]: level});
+            if (enabled) root.tile.run(root.tile.descriptor, Bindings.actionInput(root.spec.name, level));
         }
     }
     RowLayout {

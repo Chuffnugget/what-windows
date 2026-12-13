@@ -12,9 +12,13 @@ ColumnLayout {
     spacing: 1
     Layout.fillWidth: true
     Timer {
+        objectName: "installationRelativeTimeClock"
         interval: 1000
         repeat: true
-        running: list.visible
+        triggeredOnStart: true
+        running: list.visible && list.Window.window !== null && list.Window.window.visible
+                 && list.Window.window.visibility !== Window.Minimized
+                 && list.controller.installationConfiguration.length > 0
         onTriggered: list.now = Date.now()
     }
     InstallationEditor {
@@ -30,7 +34,7 @@ ColumnLayout {
             objectName: "defaultHomeChoice"
             Layout.fillWidth: true
             model: list.controller.installationConfiguration
-            textRole: "name"
+            textRole: "displayName"
             valueRole: "id"
             currentIndex: list.controller.installationConfiguration.findIndex(row => row.id === list.controller.defaultInstallationId)
             enabled: count > 0
@@ -56,7 +60,7 @@ ColumnLayout {
                 spacing: Theme.spaceS
                 OptionCheckBox {
                     checked: row.modelData.enabled
-                    Accessible.name: "Enable " + row.modelData.name
+                    Accessible.name: "Enable " + row.modelData.displayName
                     ToolTip.text: "Enable or disable only this installation. Settings and pairing details are kept."
                     onClicked: list.controller.setInstallationEnabled(row.modelData.id, checked)
                 }
@@ -64,7 +68,7 @@ ColumnLayout {
                     Layout.fillWidth: true
                     Label {
                         textFormat: Text.PlainText
-                        text: row.modelData.name
+                        text: row.modelData.displayName
                         color: Theme.ink
                         font.weight: Font.DemiBold
                         Layout.fillWidth: true
@@ -103,7 +107,7 @@ ColumnLayout {
                     ToolTip.text: "Remove this installation from WHAT and revoke its pairing token. Home Assistant entities and history are not deleted."
                     onClicked: {
                         removal.installationId = row.modelData.id;
-                        removal.installationName = row.modelData.name;
+                        removal.installationName = row.modelData.displayName;
                         removal.open();
                     }
                 }

@@ -60,6 +60,12 @@ public:
         return busy;
     }
 
+    // Notify the owner after all queued work and native cleanup have finished,
+    // even when this wrapper is destroyed without waiting for the thread.
+    void notifyWhenStopped(QObject *receiver, std::function<void()> callback) {
+        connect(thread, &QThread::finished, receiver, std::move(callback), Qt::QueuedConnection);
+    }
+
     std::function<void(QString)> onStatus;
 
     // Accept one job at a time; a submission while busy is ignored. Work returns a value

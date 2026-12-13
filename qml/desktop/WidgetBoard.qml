@@ -19,7 +19,8 @@ Item {
     // Layout locking is session-only: profiles always open ready to use.
     property bool editMode: false
     property bool editModifier: false
-    readonly property bool editing: editMode || editModifier
+    readonly property bool profileReady: _activeProfileName.length > 0
+    readonly property bool editing: profileReady && (editMode || editModifier)
     onEditingChanged: if (!editing) stopInteraction()
     property real editReveal: editing ? 1 : 0
     Behavior on editReveal { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
@@ -265,7 +266,48 @@ Item {
     }
     function layoutWidth(index, item) {
         if (!isNavigationKind(item.kind)) return item.w;
-        return cardRepeater.itemAt(index)?.shortcutWidth ?? item.w;
+        const loaded = cardRepeater.itemAt(index)?.item;
+        if (loaded) return loaded.shortcutWidth;
+        if (item.settings?.iconOnly) return 44;
+        if (Templates.expression(item.cardTitle) || Templates.expression(item.settings?.label)) return item.w;
+        return measuredJumpWidth(item.kind === "HomeMarker" ? homeLabelFor(item.idKey) : jumpLabelFor(item.idKey));
+    }
+    function layoutHeight(index, item) {
+        const card = cardRepeater.itemAt(index)?.item;
+        return card?.stateReady ? card.height : item.startCollapsed ? 38 : item.startHeight;
+    }
+    // Keep a few recently visited cards for short pans. The board owns one eviction timer.
+    readonly property var parkedCards: new Map()
+    function parkCard(slot, canPark) {
+        if (canPark) {
+            parkedCards.set(slot, Date.now() + 1000);
+            Qt.callLater(trimParkedCards);
+        } else {
+            parkedCards.delete(slot);
+        }
+    }
+    function trimParkedCards() {
+        const now = Date.now();
+        for (const [slot, until] of Array.from(parkedCards)) {
+            if (parkedCards.size <= 8 && until > now) {
+                parkingTimer.interval = Math.max(1, until - now);
+                parkingTimer.restart();
+                return;
+            }
+            parkedCards.delete(slot);
+            if (slot?.item?.canPark) {
+                slot.sessionState = slot.item.sessionState;
+                slot.item.cancelPendingBody();
+                slot.active = false;
+            }
+        }
+        parkingTimer.stop();
+    }
+    Timer { id: parkingTimer; onTriggered: board.trimParkedCards() }
+
+    function nearViewport(x, y, w, h) {
+        return (x + w) * zoom >= offsetX - 80 && x * zoom <= offsetX + width + 80
+            && (y + h) * zoom >= offsetY - 80 && y * zoom <= offsetY + height + 80;
     }
     function refreshJumpWidths() {
         let changed = false;
@@ -289,6 +331,7 @@ Item {
     }
 
     function openInspector(page, id) {
+        if (!profileReady && page !== "profiles") return;
         if (page === "widget") editMode = true;
         closeWidgetContextMenu();
         ctx.close();
@@ -341,7 +384,7 @@ Item {
     }
 
     function cardState(index) {
-        const card = cardRepeater.itemAt(index);
+        const card = cardRepeater.itemAt(index)?.item;
         const m = cardsModel.get(index);
         return card?.stateReady ? {collapsed: card.collapsed, expandedHeight: card.expandedHeight}
                                 : {collapsed: m.startCollapsed, expandedHeight: m.startHeight};
@@ -395,7 +438,7 @@ Item {
         cardsModel.setProperty(index, "settings", w.settings);
         cardsModel.setProperty(index, "startCollapsed", !shortcut && nextState.collapsed);
         cardsModel.setProperty(index, "startHeight", openHeight);
-        const card = cardRepeater.itemAt(index);
+        const card = cardRepeater.itemAt(index)?.item;
         if (card) {
             card.collapsed = !shortcut && nextState.collapsed;
             card.applyExpandedHeight(openHeight);
@@ -444,10 +487,8 @@ Item {
             const idx = indexForWidgetId(p.idKey);
             if (idx < 0)
                 continue;
-            cardsModel.setProperty(idx, "posX", p.posX);
-            cardsModel.setProperty(idx, "posY", p.posY);
-            cardsModel.setProperty(idx, "w", p.w);
-            cardsModel.setProperty(idx, "h", p.h);
+            cardsModel.setProperty(idx, "posX", worldCoordinate(p.posX));
+            cardsModel.setProperty(idx, "posY", worldCoordinate(p.posY));
         }
         layoutRevision++;
     }
@@ -741,6 +782,7 @@ Item {
     // ---- helpers: find/update model rows ----
     function indexForWidgetId(idKey) {
         const want = _sid(idKey);
+        if (!want) return -1;
         for (let i = 0; i < cardsModel.count; i++) {
             const m = cardsModel.get(i);
             if (_sid(m.idKey) === want)
@@ -764,7 +806,7 @@ Item {
             return "";
         const m = cardsModel.get(idx);
         if (Templates.expression(m.cardTitle))
-            return cardRepeater.itemAt(idx)?.title || definition(m.kind).title || m.kind;
+            return cardRepeater.itemAt(idx)?.item?.title || definition(m.kind).title || m.kind;
         return (m && m.cardTitle !== undefined) ? String(m.cardTitle) : "";
     }
 
@@ -863,6 +905,10 @@ Item {
             selectedWidgetId = "";
         if (placedWidgetId === key)
             clearAlignmentGuides();
+        if (!cardRepeater.itemAt(idx)?.item) {
+            _finalizeWidgetRemoval(key);
+            return;
+        }
         cardsModel.setProperty(idx, "removing", true);
         layoutRevision++;
         scheduleAutoSave("removeWidget");
@@ -886,8 +932,8 @@ Item {
         const idx = indexForWidgetId(key);
         if (idx < 0 || exiting || !isFinite(nx) || !isFinite(ny))
             return;
-        const sx = applySnapX(Number(nx));
-        const sy = applySnapY(Number(ny));
+        const sx = worldCoordinate(applySnapX(Number(nx)));
+        const sy = worldCoordinate(applySnapY(Number(ny)));
 
         cardsModel.setProperty(idx, "posX", sx);
         cardsModel.setProperty(idx, "posY", sy);
@@ -914,6 +960,7 @@ Item {
 
         cardsModel.setProperty(idx, "w", w2);
         cardsModel.setProperty(idx, "h", h2);
+        cardsModel.setProperty(idx, "startHeight", h2);
         tidyUndo = [];
         layoutRevision++;
         scheduleAutoSave("resizeWidget");
@@ -950,8 +997,8 @@ Item {
             return;
         }
         const m = cardsModel.get(idx);
-        const wx = Number(m.posX) + Number(m.w) * 0.5;
-        const wy = Number(m.posY) + Number(m.h) * 0.5;
+        const wx = Number(m.posX) + layoutWidth(idx, m) * 0.5;
+        const wy = Number(m.posY) + layoutHeight(idx, m) * 0.5;
         centerOnWorldPoint(wx, wy, navigationSettings);
     }
 
@@ -1161,6 +1208,10 @@ Item {
         zoomDriver.running = false;
     }
 
+    function worldCoordinate(v) {
+        return clamp(v, -10000000, 10000000);
+    }
+
     function gridSnap(v) {
         const g = Math.max(1, gridSize);
         return Math.round(v / g) * g;
@@ -1347,7 +1398,7 @@ Item {
                 posX: m.posX,
                 posY: m.posY,
                 w: forLayout ? layoutWidth(i, m) : m.w,
-                h: m.h,
+                h: forLayout ? layoutHeight(i, m) : m.h,
                 state: cardState(i),
                 settings: (m.settings !== undefined ? m.settings : {})
             });
@@ -1400,19 +1451,6 @@ Item {
         return entry.cardTitle || entry.title || kind || "Widget";
     }
 
-    function _isGenericTitle(t) {
-        const s = (t === undefined || t === null) ? "" : String(t).trim().toLowerCase();
-        if (s.length === 0)
-            return true;
-        if (s === "title")
-            return true;
-        if (s === "widget")
-            return true;
-        if (/^widget\s*#?\s*\d+$/.test(s))
-            return true;
-        return false;
-    }
-
     function _nextIndexForKind(kind) {
         let c = 0;
         for (let i = 0; i < cardsModel.count; i++) {
@@ -1428,6 +1466,7 @@ Item {
     }
 
     function applyWidgetsSnapshot(list, animate, states) {
+        if (!profileReady) return;
         if (!list)
             list = [];
         if (animate === undefined)
@@ -1460,6 +1499,7 @@ Item {
         const counts = ({});
         let fixedAny = false;
 
+        const rows = [];
         const n = _listLen(list);
         for (let i = 0; i < n; i++) {
             const it = _listItem(list, i) || {};
@@ -1468,7 +1508,8 @@ Item {
                 fixedAny = true;
                 continue;
             }
-            if (k === "JumpLink" && it.settings && removedHomes.indexOf(_sid(it.settings.targetIdKey)) >= 0) {
+            if (k === "JumpLink" && it.settings && _sid(it.settings.targetIdKey) !== retainedHome
+                    && removedHomes.includes(_sid(it.settings.targetIdKey))) {
                 it.settings = Object.assign({}, it.settings, {targetIdKey: retainedHome});
                 fixedAny = true;
             }
@@ -1483,15 +1524,15 @@ Item {
 
             const base = _defaultTitleForKind(k);
             const rawTitle = (it.title !== undefined ? String(it.title) : "");
-            const useTitle = _isGenericTitle(rawTitle) ? (base + " #" + counts[k]) : rawTitle;
-            if (_isGenericTitle(rawTitle))
+            const useTitle = !rawTitle.trim().length ? (base + " #" + counts[k]) : rawTitle;
+            if (!rawTitle.trim().length)
                 fixedAny = true;
 
             const idKeyStr = (it.idKey !== undefined) ? _sid(it.idKey) : _newIdKey();
             const state = it.state || states?.[idKeyStr];
             const cardHeight = isNavigationKind(k) ? 44 : Math.max(minimumCardHeight(k), it.h ?? definition(k).initialHeight ?? 200);
 
-            cardsModel.append({
+            rows.push({
                 idKey: idKeyStr,
                 kind: k,
                 cardTitle: useTitle,
@@ -1500,13 +1541,14 @@ Item {
                 w: isNavigationKind(k) ? Math.max(44, safeNumber(it.w, 220)) : Math.max(240, it.w !== undefined ? it.w : 320),
                 h: cardHeight,
                 startCollapsed: !isNavigationKind(k) && state?.collapsed === true,
-                startHeight: isNavigationKind(k) ? 44 : state?.expandedHeight || cardHeight,
+                startHeight: isNavigationKind(k) ? 44 : Math.max(Math.min(178, minimumCardHeight(k)), state?.expandedHeight || cardHeight),
                 settings: (it.settings || {}),
                 spawnDelayRoleMs: (animate ? (Math.min(120, i * spawnStaggerMs)) : 0),
                 removing: false
             });
         }
 
+        if (rows.length) cardsModel.append(rows);
         layoutRevision++;
         suppressAutoSave = false;
         if (refreshJumpWidths())
@@ -1583,6 +1625,7 @@ Item {
         if (_loadedAfterSplash || !backendManager)
             return;
         _loadedAfterSplash = true;
+        if (!backendManager.configurationReadable) return;
         const name = currentProfileName();
         applyProfileData(backendManager.loadProfile(name), name);
     }
@@ -1603,9 +1646,11 @@ Item {
         }
         _exitRunning = true;
         _exitResetAfter = (resetAfter ? true : false);
-        exiting = true;
         _exitCallback = cb || null;
-        _exitPending = cardsModel.count;
+        _exitPending = 0;
+        for (let i = 0; i < cardRepeater.count; ++i)
+            if (cardRepeater.itemAt(i)?.item) ++_exitPending;
+        exiting = true;
 
         console.log("[WidgetBoard] startExitSequence pending=", _exitPending);
 
@@ -1639,7 +1684,7 @@ Item {
     }
 
     function showWidgetMenu(anchor) {
-        if (exiting)
+        if (exiting || !profileReady)
             return;
         cancelZoom();
         if (ctx.visible && !ctx.placeAtPointer) {
@@ -1693,8 +1738,6 @@ Item {
             return "";
         // Sensor Browser can add while the canvas is still showing its startup animation.
         loadAfterSplash();
-        if (!_activeProfileName.length || _activeProfileName !== currentProfileName())
-            return "";
         const id = addWidget("HaEntity", undefined, undefined, worldPosition, inspect, entity);
         if (id) {
             patchWidgetSettings(id, {display: EntityBindings.automaticDisplay(installation, entity)});
@@ -1705,19 +1748,24 @@ Item {
 
     function initialEntityHeight(entity) {
         const domain = entity.domain || entity.entity_id.split(".")[0];
+        if (domain === "light") return definition("HaLight").initialHeight;
         if (["sensor", "binary_sensor", "person", "device_tracker", "event"].includes(domain)
                 && !entity.capabilities?.length && !entity.actions?.length) {
             const hasDetails = domain === "sensor" && String(entity.state ?? "").trim() !== "" && Number.isFinite(Number(entity.state))
                 || Object.keys(entity.attributes || {}).some(key => key !== "unit_of_measurement");
-            return hasDetails ? 180 : definition("HaValue").initialHeight;
+            return hasDetails ? 180 : Math.max(minimumCardHeight("HaEntity"), definition("HaValue").initialHeight);
         }
         if (["switch", "input_boolean", "button", "input_button", "scene"].includes(domain)
-                && !(entity.capabilities || []).concat(entity.actions || []).some(action => action.fields?.length))
-            return definition("HaSlider").initialHeight;
+                && !(entity.capabilities || []).concat(entity.actions || []).some(action => action.fields?.length)) {
+            const kind = domain === "switch" || domain === "input_boolean" ? "HaToggle" : "HaButton";
+            return Math.max(minimumCardHeight("HaEntity"), definition(kind).initialHeight);
+        }
         return definition("HaEntity").initialHeight;
     }
 
     function addWidget(kind, screenX, screenY, worldPosition, inspect, entity) {
+        if (!profileReady || _applyingProfile || _exitRunning || _activeProfileName !== currentProfileName())
+            return "";
         if (exiting || !definition(kind).view && !definition(kind).page)
             return "";
         if (kind === "HomeMarker" && homeMarkerIdKey().length) {
@@ -1735,7 +1783,7 @@ Item {
         }
         const baseW = kind === "JumpLink" ? measuredJumpWidth(qsTr("Choose destination")) : kind === "HomeMarker" ? measuredJumpWidth(qsTr("Home")) : definition(kind).initialWidth || 320;
         const baseH = kind === "HaEntity" && entity ? initialEntityHeight(entity)
-            : isNavigationKind(kind) ? 44 : kind === "Performance" ? 240 : definition(kind).initialHeight || 200;
+            : isNavigationKind(kind) ? 44 : definition(kind).initialHeight || 200;
         const viewport = viewportForLayout();
         if (worldPosition) {
             viewport.x = safeNumber(worldPosition.x, viewport.x);
@@ -1751,8 +1799,8 @@ Item {
             idKey: newId,
             kind: kind,
             cardTitle: _defaultTitleForKind(kind) + (number > 1 ? " " + number : ""),
-            posX: spawn.x,
-            posY: spawn.y,
+            posX: worldCoordinate(spawn.x),
+            posY: worldCoordinate(spawn.y),
             w: baseW,
             h: baseH,
             startCollapsed: false,
@@ -1836,8 +1884,9 @@ Item {
         Repeater {
             id: cardRepeater
             model: cardsModel
-            delegate: WidgetCard {
-                id: widgetCard
+            onItemRemoved: function (index, slot) { slot.item?.cancelPendingBody(); }
+            delegate: Loader {
+                id: slot
                 required property string idKey
                 required property string kind
                 required property string cardTitle
@@ -1847,177 +1896,222 @@ Item {
                 required property real h
                 required property bool startCollapsed
                 required property real startHeight
-                initiallyCollapsed: startCollapsed
-                initialExpandedHeight: startHeight
                 required property var settings
-                readonly property var displaySettings: templateSet.values
-                WidgetTemplateSet {
-                    id: templateSet
-                    kind: widgetCard.kind
-                    settings: widgetCard.settings || ({})
-                    nameSource: widgetCard.cardTitle
-                    bridge: backendManager.homeAssistant
-                    watching: widgetCard.inViewport && board.visible && !board.exiting && !widgetCard.removing
-                        && !!board.window?.visible && board.window.visibility !== Window.Minimized
-                }
-                visible: inViewport && (board.editing || (Templates.expression(settings?.visible)
-                    ? templateSet.resolved("visible", false) : settings?.visible !== false))
-                caption: String(displaySettings?.caption ?? "")
                 required property int spawnDelayRoleMs
                 required property bool removing
                 required property int index
-                objectName: "card-" + String(idKey)
-                accent: board.accentColor
-                viewZoom: board.zoom
-                viewport: board
-                onExpanding: board.revealGrowingCard(widgetCard)
-                onExpansionFinished: board.scheduleAutoSave("expandWidget")
-                onInteractionStarted: {
-                    board.cancelZoom();
-                    board.interactionCard = widgetCard;
+                property var sessionState: null
+                readonly property bool near: board.nearViewport(posX, posY, w, startCollapsed ? 38 : startHeight)
+                active: false
+                function approach() {
+                    if (!active && near && !board.exiting && !removing) active = true;
                 }
-                onInteractionEnded: {
-                    if (board.interactionCard === widgetCard)
-                        board.interactionCard = null;
-                    board.scheduleAutoSave("edgePan");
-                }
-                inViewport: (x + width) * board.zoom >= board.offsetX - 80 && x * board.zoom <= board.offsetX + board.width + 80 && (y + height) * board.zoom >= board.offsetY - 80 && y * board.zoom <= board.offsetY + board.height + 80
-                selected: board.selectedWidgetId === idKey
-                onSelectedRequested: board.selectWidget(idKey)
-                editable: board.editing
-                onInspectRequested: { board.editMode = true; board.openInspector("widget", idKey); }
-                onLiveMoved: (nx, ny) => board.showAlignmentGuides(idKey, nx, ny, width, height)
-                onDragStarted: board.showAlignmentGuides(idKey, x, y, width, height)
-                onDragEnded: board.finishWidgetDrag(idKey, x, y, width, height)
-                placementConfirmed: board.placementHolding && board.placedWidgetId === idKey
-                compactNavigation: board.isNavigationKind(kind)
-                minimumCardHeight: board.minimumCardHeight(kind)
-                autoWidth: board.isNavigationKind(kind)
-                iconOnly: compactNavigation && !!settings && settings.iconOnly === true
-                shortcutLabel: {
-                    const revision = board.layoutRevision;
-                    if (Templates.expression(cardTitle)) return title;
-                    if (kind === "HomeMarker" && Templates.expression(settings?.label))
-                        return String(templateSet.resolved("label", qsTr("Home")));
-                    return kind === "JumpLink" ? board.jumpLabelFor(idKey) : kind === "HomeMarker" ? board.homeLabelFor(idKey) : cardTitle;
-                }
-                onActivated: {
-                    if (kind === "HomeMarker") {
-                        const home = contentLoader.item as HomeMarkerWidget;
-                        if (home)
-                            home.activate();
-                    } else {
-                        const shortcut = contentLoader.item as JumpLinkWidget;
-                        if (shortcut)
-                            shortcut.activate();
+                onNearChanged: approach()
+                Component.onCompleted: approach()
+                sourceComponent: WidgetCard {
+                    id: widgetCard
+                    readonly property var host: slot
+                    readonly property string idKey: host.idKey
+                    readonly property string kind: host.kind
+                    readonly property string cardTitle: host.cardTitle
+                    readonly property real posX: host.posX
+                    readonly property real posY: host.posY
+                    readonly property real w: host.w
+                    readonly property real h: host.h
+                    readonly property bool startCollapsed: host.startCollapsed
+                    readonly property real startHeight: host.startHeight
+                    readonly property var settings: host.settings
+                    readonly property int spawnDelayRoleMs: host.spawnDelayRoleMs
+                    readonly property bool removing: host.removing
+                    readonly property int index: host.index
+                    initiallyCollapsed: startCollapsed
+                    initialExpandedHeight: startHeight
+                    readonly property var displaySettings: templateSet.values
+                    WidgetTemplateSet {
+                        id: templateSet
+                        kind: widgetCard.kind
+                        settings: widgetCard.settings || ({})
+                        nameSource: widgetCard.cardTitle
+                        bridge: backendManager.homeAssistant
+                        cardVisible: widgetCard.visible
+                        collapsed: widgetCard.collapsed
+                        watching: widgetCard.inViewport && board.visible && !board.exiting && !widgetCard.removing
+                            && !!board.window?.visible && board.window.visibility !== Window.Minimized
                     }
-                }
-                modelId: idKey
-                readonly property var entityTile: contentLoader.item && "homeName" in contentLoader.item ? contentLoader.item : null
-                readonly property var savedSource: settings?.display?.entityId ? settings.display : settings?.action
-                title: Templates.expression(cardTitle) ? String(templateSet.resolved("name", board.definition(kind).title || kind))
-                    : board.followsEntityName(kind, cardTitle, settings)
-                    ? entityTile?.entityName || savedSource?.entityName || cardTitle : cardTitle
-                homeLabel: entityTile?.homeName || (savedSource?.entityId ? savedSource.installationName || "" : "")
-                iconName: displaySettings?.icon || board.defaultWidgetIcon(kind, displaySettings)
-                iconColor: Theme.widgetIconColor(displaySettings)
-                x: posX
-                y: posY
-                readonly property real shortcutWidth: compactNavigation && !iconOnly
-                    ? board.measuredJumpWidth(shortcutLabel) : 44
-                width: compactNavigation ? shortcutWidth : w
-                height: h
-                onHChanged: if (h > 0)
-                    applyExpandedHeight(h)
-
-                onCollapsedChanged: if (stateReady && !board._applyingProfile) {
-                    board.layoutRevision++;
-                    board.scheduleAutoSave("collapseWidget");
-                }
-
-                pickMode: world.boardRef.linkPicking
-                pickBoard: world.boardRef
-                pickIdKey: idKey
-
-                animateIn: true
-                spawnDelayMs: (spawnDelayRoleMs !== undefined ? spawnDelayRoleMs : 0)
-                spawnDurationMs: world.boardRef.spawnDurationMs
-
-                exitRequested: world.boardRef.exiting || (removing === true)
-                exitDelayMs: world.boardRef.exiting ? Math.min(120, (cardsModel.count - 1 - index) * world.boardRef.exitStaggerMs) : 0
-                exitDurationMs: world.boardRef.exitDurationMs
-
-                onCloseRequested: world.boardRef.requestRemoveWidget(String(idKey))
-
-                onMoved: function (nx, ny) {
-                    const r = world.boardRef._persistCardMoved(String(idKey), nx, ny);
-                    if (r) {
-                        x = Qt.binding(() => posX);
-                        y = Qt.binding(() => posY);
+                    visible: inViewport && (board.editing || templateSet.showCard)
+                    caption: String(displaySettings?.caption ?? "")
+                    objectName: "card-" + String(idKey)
+                    accent: board.accentColor
+                    viewZoom: board.zoom
+                    viewport: board
+                    onExpanding: board.revealGrowingCard(widgetCard)
+                    onExpansionFinished: board.scheduleAutoSave("expandWidget")
+                    onInteractionStarted: {
+                        board.cancelZoom();
+                        board.interactionCard = widgetCard;
                     }
-                }
-
-                onResized: function (nw, nh) {
-                    const r = world.boardRef._persistCardResized(String(idKey), nw, nh);
-                    if (r) {
-                        width = Qt.binding(() => w);
-                        height = Qt.binding(() => h);
+                    onInteractionEnded: {
+                        if (board.interactionCard === widgetCard)
+                            board.interactionCard = null;
+                        board.scheduleAutoSave("edgePan");
                     }
-                }
-
-                onExitFinished: {
-                    if (world.boardRef._exitRunning) {
-                        world.cardExitFinished();
-                        return;
+                    inViewport: board.nearViewport(x, y, width, height)
+                    selected: board.selectedWidgetId === idKey
+                    onSelectedRequested: board.selectWidget(idKey)
+                    editable: board.editing
+                    onInspectRequested: { board.editMode = true; board.openInspector("widget", idKey); }
+                    onLiveMoved: (nx, ny) => board.showAlignmentGuides(idKey, nx, ny, width, height)
+                    onDragStarted: board.showAlignmentGuides(idKey, x, y, width, height)
+                    onDragEnded: board.finishWidgetDrag(idKey, x, y, width, height)
+                    placementConfirmed: board.placementHolding && board.placedWidgetId === idKey
+                    compactNavigation: board.isNavigationKind(kind)
+                    minimumCardHeight: board.minimumCardHeight(kind)
+                    autoWidth: board.isNavigationKind(kind)
+                    iconOnly: compactNavigation && !!settings && settings.iconOnly === true
+                    shortcutLabel: {
+                        const revision = board.layoutRevision;
+                        if (Templates.expression(cardTitle)) return title;
+                        if (kind === "HomeMarker" && Templates.expression(settings?.label))
+                            return String(templateSet.resolved("label", qsTr("Home")));
+                        return kind === "JumpLink" ? board.jumpLabelFor(idKey) : kind === "HomeMarker" ? board.homeLabelFor(idKey) : cardTitle;
                     }
-                    if (removing === true) {
-                        world.boardRef._finalizeWidgetRemoval(String(idKey));
-                    }
-                }
-
-                content: Loader {
-                    id: contentLoader
-                    objectName: "widgetContent"
-                    anchors.fill: parent
-                    active: false
-                    asynchronous: true
-                    source: Qt.resolvedUrl(board.definition(widgetCard.kind).view || "widgets/MissingWidget.qml")
-
-                    // Load once on first exposure; keep draft state on later pans/collapses.
-                    function loadIfVisible() {
-                        if (widgetCard.inViewport && !widgetCard.collapsed)
-                            active = true;
-                    }
-                    Component.onCompleted: loadIfVisible()
-                    Connections {
-                        target: widgetCard
-                        function onInViewportChanged() {
-                            contentLoader.loadIfVisible();
-                        }
-                        function onCollapsedChanged() {
-                            contentLoader.loadIfVisible();
+                    onActivated: {
+                        if (kind === "HomeMarker") {
+                            const home = contentLoader.item as HomeMarkerWidget;
+                            if (home)
+                                home.activate();
+                        } else {
+                            const shortcut = contentLoader.item as JumpLinkWidget;
+                            if (shortcut)
+                                shortcut.activate();
                         }
                     }
+                    modelId: idKey
+                    readonly property var entityTile: contentLoader.item && "homeName" in contentLoader.item ? contentLoader.item : null
+                    readonly property var savedSource: settings?.display?.entityId ? settings.display : settings?.action
+                    title: Templates.expression(cardTitle) ? String(templateSet.resolved("name", board.definition(kind).title || kind))
+                        : board.followsEntityName(kind, cardTitle, settings)
+                        ? entityTile?.entityName || savedSource?.entityName || cardTitle : cardTitle
+                    homeLabel: entityTile?.homeName || (savedSource?.entityId ? EntityBindings.homeLabel(backendManager.homeAssistant, savedSource) : "")
+                    iconName: displaySettings?.icon || board.defaultWidgetIcon(kind, displaySettings)
+                    iconColor: Theme.widgetIconColor(displaySettings)
+                    x: posX
+                    y: posY
+                    readonly property real shortcutWidth: compactNavigation && !iconOnly
+                        ? board.measuredJumpWidth(shortcutLabel) : 44
+                    width: compactNavigation ? shortcutWidth : w
+                    height: h
+                    onHChanged: if (h > 0)
+                        applyExpandedHeight(h)
 
-                    onLoaded: {
-                        if (status !== Loader.Ready || !item)
+                    // Save live state before the shell leaves the viewport.
+                    onExpandedHeightChanged: if (stateReady && !board._applyingProfile && index >= 0)
+                        cardsModel.setProperty(index, "startHeight", expandedHeight)
+                    onCollapsedChanged: if (stateReady && !board._applyingProfile && index >= 0) {
+                        cardsModel.setProperty(index, "startCollapsed", collapsed);
+                        board.layoutRevision++;
+                        board.scheduleAutoSave("collapseWidget");
+                    }
+
+                    pickMode: world.boardRef.linkPicking
+                    pickBoard: world.boardRef
+                    pickIdKey: idKey
+
+                    animateIn: true
+                    spawnDelayMs: (spawnDelayRoleMs !== undefined ? spawnDelayRoleMs : 0)
+                    spawnDurationMs: world.boardRef.spawnDurationMs
+
+                    exitRequested: world.boardRef.exiting || (removing === true)
+                    exitDelayMs: world.boardRef.exiting ? Math.min(120, (cardsModel.count - 1 - index) * world.boardRef.exitStaggerMs) : 0
+                    exitDurationMs: world.boardRef.exitDurationMs
+
+                    onCloseRequested: world.boardRef.requestRemoveWidget(String(idKey))
+
+                    onMoved: function (nx, ny) {
+                        const r = world.boardRef._persistCardMoved(String(idKey), nx, ny);
+                        if (r) {
+                            x = Qt.binding(() => posX);
+                            y = Qt.binding(() => posY);
+                        }
+                    }
+
+                    onResized: function (nw, nh) {
+                        const r = world.boardRef._persistCardResized(String(idKey), nw, nh);
+                        if (r) {
+                            width = Qt.binding(() => w);
+                            height = Qt.binding(() => h);
+                        }
+                    }
+
+                    onExitFinished: {
+                        if (world.boardRef._exitRunning) {
+                            world.cardExitFinished();
                             return;
-                        if ("definition" in item)
-                            item.definition = Qt.binding(() => board.definition(widgetCard.kind));
-                        if ("activeOnBoard" in item)
-                            item.activeOnBoard = Qt.binding(() => widgetCard.visible && !widgetCard.collapsed
-                                && board.visible && !board.exiting && !widgetCard.removing && board.window
-                                && board.window.visible && board.window.visibility !== Window.Minimized);
-                        if ("inCard" in item)
-                            item.inCard = true;
-                        if ("board" in item)
-                            item.board = world.boardRef;
-                        if ("widgetIdKey" in item)
-                            item.widgetIdKey = String(idKey);
-                        if (widgetCard.compactNavigation && "label" in item)
-                            item.label = Qt.binding(() => widgetCard.shortcutLabel);
-                        if ("widgetSettings" in item) {
-                            item.widgetSettings = Qt.binding(() => widgetCard.displaySettings || ({}));
+                        }
+                        if (removing === true) {
+                            world.boardRef._finalizeWidgetRemoval(String(idKey));
+                        }
+                    }
+
+                    readonly property var sessionState: contentLoader.item?.sessionState ?? null
+                    function cancelPendingBody() {
+                        // A queued component load outlives the shell until its Loader is destroyed.
+                        if (contentLoader.status === Loader.Loading)
+                            contentLoader.source = "";
+                    }
+                    readonly property bool canPark: !host.near && !inViewport && !interacting
+                        && !exitRequested && !contentLoader.item?.retainOffscreen
+                    onCanParkChanged: board.parkCard(host, canPark)
+                    Component.onDestruction: board.parkedCards.delete(host)
+
+                    content: Loader {
+                        id: contentLoader
+                        objectName: "widgetContent"
+                        anchors.fill: parent
+                        active: false
+                        asynchronous: true
+                        source: Qt.resolvedUrl(board.definition(widgetCard.kind).view || "widgets/MissingWidget.qml")
+
+                        // Collapsed cards keep their body while the shell is resident.
+                        function loadIfVisible() {
+                            if (widgetCard.inViewport && !widgetCard.collapsed)
+                                active = true;
+                        }
+                        Component.onCompleted: loadIfVisible()
+                        Connections {
+                            target: widgetCard
+                            function onInViewportChanged() {
+                                contentLoader.loadIfVisible();
+                            }
+                            function onCollapsedChanged() {
+                                contentLoader.loadIfVisible();
+                            }
+                        }
+
+                        onLoaded: {
+                            if (status !== Loader.Ready || !item)
+                                return;
+                            if ("definition" in item)
+                                item.definition = Qt.binding(() => board.definition(widgetCard.kind));
+                            if ("activeOnBoard" in item)
+                                item.activeOnBoard = Qt.binding(() => widgetCard.visible && !widgetCard.collapsed
+                                    && board.visible && !board.exiting && !widgetCard.removing && board.window
+                                    && board.window.visible && board.window.visibility !== Window.Minimized);
+                            if ("inCard" in item)
+                                item.inCard = true;
+                            if ("board" in item)
+                                item.board = world.boardRef;
+                            if ("widgetIdKey" in item)
+                                item.widgetIdKey = String(idKey);
+                            if (widgetCard.compactNavigation && "label" in item)
+                                item.label = Qt.binding(() => widgetCard.shortcutLabel);
+                            if ("widgetSettings" in item) {
+                                item.widgetSettings = Qt.binding(() => widgetCard.displaySettings || ({}));
+                            }
+                            if (widgetCard.host.sessionState && typeof item.restoreSessionState === "function") {
+                                item.restoreSessionState(widgetCard.host.sessionState);
+                                widgetCard.host.sessionState = null;
+                            }
                         }
                     }
                 }
@@ -2088,6 +2182,7 @@ Item {
             board.cancelZoom();
 
             if (m.button === Qt.RightButton) {
+                if (!board.profileReady) return;
                 lastClick = Qt.point(m.x, m.y);
                 ctx.popup(m.x, m.y);
                 m.accepted = true;

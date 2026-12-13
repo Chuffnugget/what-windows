@@ -18,6 +18,8 @@ inline constexpr auto source = LR"JS(
             || data.width < 180 || data.width > 420) return;
         width = data.width;
         current?.style.setProperty('--what-sidebar-width', width + 'px');
+        if (current?.hasAttribute('expanded'))
+            current.shadowRoot?.getElementById('what-sidebar-grip')?.setAttribute('aria-valuenow', String(width));
     });
 
     async function attach(main) {

@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import ".."
+import "EntityPresentation.js" as Presentation
 import "../Bindings.js" as Bindings
 import "../../../controls"
 
@@ -19,10 +20,10 @@ ColumnLayout {
         visible: !!root.spec.name
         readonly property string optionList: JSON.stringify(Array.from(root.spec.options || []))
         model: JSON.parse(optionList)
-        currentIndex: root.tile ? model.indexOf(Bindings.controlValue(root.tile.actionRow, root.spec.name)) : -1
+        currentIndex: root.tile ? model.indexOf(Presentation.fieldValue(root.tile.actionRow, root.spec.name)) : -1
         displayText: currentIndex < 0 ? qsTr("Choose an option") : currentText
         enabled: !!root.tile && root.tile.canAct && !!root.spec.name
         Accessible.name: root.spec.label || qsTr("Option")
-        onActivated: index => { const data = {}; data[root.spec.name] = model[index]; root.tile.run(root.tile.descriptor, data); }
+        onActivated: index => root.tile.run(root.tile.descriptor, Bindings.actionInput(root.spec.name, model[index]))
     }
 }

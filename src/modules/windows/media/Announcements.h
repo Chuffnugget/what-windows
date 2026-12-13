@@ -30,6 +30,10 @@ signals:
     void changed();
 
 private:
+    friend class ControllerTests;
+    std::function<void()> testInitialization;
+    static QString waitForSpeech(const std::function<void(std::function<void()>)> &onCompleted,
+                                 const std::function<bool()> &cancelled, QDeadlineTimer deadline);
     struct Native;
     std::shared_ptr<Native> native;
     std::shared_ptr<std::atomic_uint64_t> epoch = std::make_shared<std::atomic_uint64_t>(0);

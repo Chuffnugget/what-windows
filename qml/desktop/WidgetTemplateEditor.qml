@@ -35,8 +35,9 @@ ColumnLayout {
         Layout.fillWidth: true
         PanelLabel { text: qsTr("Template home") }
         ChoiceBox {
+            objectName: "desktopTemplateInstallation"
             Layout.fillWidth: true
-            model: [qsTr("Use widget home or default"), ...editor.homes.map(h => h.name)]
+            model: [qsTr("Use widget home or default"), ...editor.homes.map(h => h.displayName)]
             currentIndex: editor.homes.findIndex(h => h.id === editor.settings.templateHome?.installationId) + 1
             onActivated: index => {
                 const h = editor.homes[index - 1];

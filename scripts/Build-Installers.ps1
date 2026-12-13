@@ -197,8 +197,7 @@ using System.Reflection;
         })
         Write-Host "WHAT build task: Compiling and verifying $Architecture Setup.exe"
         Invoke-Checked $compiler $compileArgs
-        $verifySetup = Start-Process -FilePath $setupExe -ArgumentList @('--verify-payload', $Architecture) -WindowStyle Hidden -Wait -PassThru
-        if ($verifySetup.ExitCode -ne 0) { throw 'Setup EXE embedded payload validation failed.' }
+        & "$PSScriptRoot/Invoke-TestDesktop.ps1" -Executable $setupExe -Arguments @('--verify-payload', $Architecture)
         $report = [ordered]@{ runtimeTests=$state.tests; version=$state.version; installer=$setupExe; portable=$portableZip; installerSha256=(Get-FileHash $setupExe).Hash; portableSha256=(Get-FileHash $portableZip).Hash; publisher=$subject; updatePackage=$updatePackage; updateManifest="$output/$updateManifest" }
         $report | ConvertTo-Json | Set-Content -LiteralPath "$output/artifacts.json" -Encoding UTF8
         $report | ConvertTo-Json | Set-Content -LiteralPath "$ProjectRoot/build/latest-installers$suffix.json" -Encoding UTF8

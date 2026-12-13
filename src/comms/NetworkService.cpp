@@ -5,6 +5,7 @@
 #include <QDateTime>
 #include <QJsonArray>
 #include <QMutexLocker>
+#include <QPointer>
 #include <openssl/crypto.h>
 #include <QUuid>
 #include <QRegularExpression>
@@ -33,11 +34,11 @@ void NetworkWorker::initialize() {
     server->setHandshakeTimeout(5000);
     timer = new QTimer(this);
     timer->setInterval(5000);
-    connect(timer, &QTimer::timeout, this, &NetworkWorker::publish);
+    connect(timer, &QTimer::timeout, this, [this] { publish(); });
     flush = new QTimer(this);
     flush->setSingleShot(true);
     flush->setInterval(50);
-    connect(flush, &QTimer::timeout, this, &NetworkWorker::publish);
+    connect(flush, &QTimer::timeout, this, [this] { publish(); });
     connect(server, &QWebSocketServer::newConnection, this, &NetworkWorker::accept);
     feedbackTimer = new QTimer(this);
     feedbackTimer->setInterval(5000);
@@ -199,17 +200,26 @@ void NetworkWorker::eventSnapshot(QJsonObject value) {
         receivedAt.restart();
         return;
     }
-    setSnapshot(value);
+    // Keep current data for the next normal heartbeat without scheduling
+    // a second, unfiltered flush for this event.
+    const int allScopes = value.take("_event_scopes").toInt(3);
+    const int readingScopes = value.take("_reading_event_scopes").toInt(allScopes);
+    const int scopes = !installationId.isEmpty() && !installationOptions["controls"].toBool(true)
+                           ? readingScopes : allScopes;
+    latest = installationSnapshot(value);
+    receivedAt.restart();
     const auto old = authenticated;
     for (auto *s : old) {
+        if (!(scopes & (s->cloud ? 2 : 1)) || !isActiveInstallationPeer(s))
+            continue;
         if (pendingEvents[s].size() >= 32) {
             emit diagnostic("Slow Home Assistant client exceeded event queue; reconnecting for a full resync");
             s->abort();
             continue;
         }
-        pendingEvents[s].enqueue(installationSnapshot(value));
+        pendingEvents[s].enqueue(latest);
     }
-    publish();
+    publish(scopes);
 }
 
 void NetworkWorker::setInterval(int ms) {
@@ -219,7 +229,7 @@ void NetworkWorker::setInterval(int ms) {
         timer->setInterval(ms);
 }
 
-void NetworkWorker::publish() {
+void NetworkWorker::publish(int scopes, WirePeer *only) {
     if (stopped || (installationAlive && !installationAlive->load()))
         return;
     if (control->generation.load() != appliedGeneration || latest.isEmpty() || authenticated.isEmpty())
@@ -236,6 +246,8 @@ void NetworkWorker::publish() {
     }
     const auto old = authenticated;
     for (auto *s : old) {
+        if ((only && only != s) || !(scopes & (s->cloud ? 2 : 1)))
+            continue;
         if (!isActiveInstallationPeer(s) && lastFrames.contains(s))
             continue; // The candidate gets one validation snapshot, not a second live stream.
         if (s->bytesToWrite() > 0) {
@@ -247,8 +259,13 @@ void NetworkWorker::publish() {
         }
         blockedSince.remove(s);
         const bool event = !pendingEvents[s].isEmpty();
+        const auto client = commandClients.constFind(s);
         auto frame = publishingPolicies[s].apply(event ? pendingEvents[s].head() : data, s->cloud,
-                                                 publishClock.elapsed(), event);
+                                                 publishClock.elapsed(), event,
+                                                 client == commandClients.cend() ? QString() : client->session);
+        // A held change can suppress the entire frame. Account for it before
+        // the no-op delta check, separately from successful sends below.
+        publishingStats.suppress(publishClock.elapsed(), publishingPolicies[s].suppressedChanges());
         // Event frames also need current diagnostics; they may have been queued
         // before another installation changed state.
         if (!installationId.isEmpty()) {
@@ -272,7 +289,13 @@ void NetworkWorker::publish() {
         if (deltaClients.contains(s)) {
             const int sequence = sequences.value(s) + 1;
             frame["sequence"] = sequence;
-            if (baselines.contains(s)) {
+            const auto previousMetadata = lastMetadata.value(s);
+            const auto cachedKeys = metadataDeltaKeys.value(s);
+            // A fresh snapshot explicitly revokes previously shared metadata.
+            const bool resetMetadata = std::any_of(cachedKeys.cbegin(), cachedKeys.cend(), [&](const QString &key) {
+                return previousMetadata.contains(key) && !metadata.contains(key);
+            });
+            if (baselines.contains(s) && !resetMetadata) {
                 frame["type"] = "delta";
                 frame["base_sequence"] = sequences.value(s);
                 QJsonArray changed, removed;
@@ -289,6 +312,9 @@ void NetworkWorker::publish() {
                     frame.remove("icue");
                 if (automationBaselines.contains(s) && automationBaselines[s] == automation)
                     frame.remove("icue_automation");
+                for (const auto &key : cachedKeys)
+                    if (previousMetadata.value(key) == metadata.value(key))
+                        frame.remove(key);
             }
         }
         if (frame["type"] == "delta" && frame["sensors"].toArray().isEmpty() &&
@@ -316,14 +342,17 @@ void NetworkWorker::publish() {
             s->abort();
             continue;
         }
+        const auto publishedRows = frame.value("sensors").toArray();
+        const bool delta = frame.value("type") == "delta";
+        publishingStats.sent(publishClock.elapsed(), wireBytes.size(), publishedRows,
+                             !baselines.contains(s), delta, delta ? QJsonObject{} : baselines.value(s));
         if (s->mqtt)
             mqtt->recordFrame(frame["type"] == "delta", frame["sensors"].toArray().size());
         icueBaselines[s] = icue;
         automationBaselines[s] = automation;
-        if (deltaClients.contains(s)) {
-            baselines[s] = current;
+        baselines[s] = current;
+        if (deltaClients.contains(s))
             sequences[s] = frame["sequence"].toInt();
-        }
         if (event)
             pendingEvents[s].dequeue();
         lastMetadata[s] = metadata;
@@ -433,13 +462,15 @@ void NetworkWorker::attachPeer(WirePeer *s) {
                 control->leaseIdentities.remove(commandClients[s].session);
                 control->installationLeases.remove(commandClients[s].session);
             }
-            commandClients.remove(s);
+            const auto session = commandClients.take(s).session;
+            emit commandSessionEnded(session);
         }
         publishingPolicies.remove(s);
         lastFrames.remove(s);
         lastMetadata.remove(s);
         pendingEvents.remove(s);
         deltaClients.remove(s);
+        metadataDeltaKeys.remove(s);
         baselines.remove(s);
         icueBaselines.remove(s);
         automationBaselines.remove(s);
@@ -464,7 +495,10 @@ void NetworkWorker::attachPeer(WirePeer *s) {
         if (!s->bytesToWrite())
             sendPendingProbes();
         if (!s->bytesToWrite() && (!pendingEvents.value(s).isEmpty() || blockedSince.contains(s)))
-            QTimer::singleShot(0, this, [this] { publish(); });
+            QTimer::singleShot(0, this, [this, peer = QPointer<WirePeer>(s)] {
+                if (peer)
+                    publish(3, peer.data());
+            });
     });
     connect(s, &WirePeer::binaryMessageReceived, s,
             [s] { s->close(QWebSocketProtocol::CloseCodeDatatypeNotSupported); });
@@ -584,11 +618,23 @@ void NetworkWorker::attachPeer(WirePeer *s) {
                 replyCommand(client.session, id, false, "Wallpaper Engine cloud control is disabled", {});
                 return;
             }
+            if (object["action"] == "voicemeeter" && s->cloud && !latest["voicemeeter"].toObject()["cloud"].toBool()) {
+                replyCommand(client.session, id, false, "Voicemeeter cloud control is disabled");
+                return;
+            }
             if (object["action"] == "beacn" && s->cloud && !latest["beacn"].toObject()["cloud"].toBool()) {
                 replyCommand(client.session, id, false, "BEACN cloud control is disabled");
                 return;
             }
             object["_policy_generation"] = double(appliedGeneration);
+            if (object["action"] == "flux") {
+                const auto flux = latest.value("flux").toObject();
+                object["_flux_cloud"] = s->cloud;
+                if (!flux.value("control_enabled").toBool() || (s->cloud && !flux.value("cloud").toBool())) {
+                    replyCommand(client.session, id, false, "Home Assistant f.lux control is disabled for this connection");
+                    return;
+                }
+            }
             if (object["action"] == "custom_action") {
                 // Overwrite any caller-supplied value with the authenticated transport scope.
                 object["_custom_cloud"] = s->cloud;
@@ -657,6 +703,12 @@ void NetworkWorker::attachPeer(WirePeer *s) {
         }
         if (object["delta_v1"].toBool())
             deltaClients.insert(s);
+        const bool metadataDeltas = deltaClients.contains(s) && object["metadata_delta_v1"].toBool();
+        const bool fluxDeltas = deltaClients.contains(s) && object["flux_delta_v1"].toBool();
+        if (metadataDeltas)
+            metadataDeltaKeys[s] = {"selected_sensor_ids", "voicemeeter"};
+        if (fluxDeltas)
+            metadataDeltaKeys[s].append(QStringLiteral("flux"));
         if (s->mqtt)
             emit mqttState("MQTT authenticated Home Assistant session active");
         if (diagnosticsEnabled)
@@ -674,6 +726,8 @@ void NetworkWorker::attachPeer(WirePeer *s) {
                                 {"name", QHostInfo::localHostName()},
                                 {"app_version", QCoreApplication::applicationVersion()},
                                 {"delta_v1", deltaClients.contains(s)},
+                                {"metadata_delta_v1", metadataDeltas},
+                                {"flux_delta_v1", fluxDeltas},
                                 {"commands_v1", commandClients.contains(s)},
                                 {"command_deadline_v1", commandClients.contains(s) && commandClients[s].relativeDeadlines},
                                 {"ui_feedback_v1", feedbackPeers.contains(s)},
@@ -721,9 +775,14 @@ NetworkService::NetworkService(QObject *parent) : QObject(parent), worker(new Ne
     connect(worker, &NetworkWorker::connectionProgress, this, &NetworkService::connectionProgress);
     connect(worker, &NetworkWorker::transportState, this, &NetworkService::transportState);
     connect(worker, &NetworkWorker::diagnostic, this, &NetworkService::diagnostic);
+    connect(worker, &NetworkWorker::publishingStatsReady, this, [this](const QVariantMap &stats) {
+        statsPending = false;
+        emit publishingStatsReady(stats);
+    });
     connect(worker, &NetworkWorker::desktopRoute, this, &NetworkService::desktopRoute);
     connect(worker, &NetworkWorker::desktopMessage, this, &NetworkService::desktopMessage);
     connect(worker, &NetworkWorker::commandRequested, this, &NetworkService::commandRequested);
+    connect(worker, &NetworkWorker::commandSessionEnded, this, &NetworkService::commandSessionEnded);
     connect(worker, &NetworkWorker::installationState, this, &NetworkService::installationState);
     connect(worker, &NetworkWorker::installationEntityLookup, this, &NetworkService::installationEntityLookup);
     thread->start();
@@ -740,6 +799,7 @@ void NetworkWorker::changeDesktopPeer(WirePeer *peer) {
     desktopPeer = peer;
     desktopPending.clear();
     desktopSubscription.clear();
+    desktopRequestedSubscription.clear();
     desktopRouteId = peer ? QUuid::createUuid().toString(QUuid::Id128) : QString{};
     if (mqtt)
         mqtt->setDesktopFrames(peer && peer->mqtt);
@@ -779,6 +839,10 @@ bool NetworkWorker::receiveDesktopMessage(WirePeer *peer, const QJsonObject &mes
         desktopPending.erase(it);
         if (expired || !message["ok"].isBool())
             return true;
+        if (id == desktopRequestedSubscription) {
+            desktopRequestedSubscription.clear();
+            if (message["ok"].toBool()) desktopSubscription = id;
+        }
     } else {
         return true;
     }
@@ -813,13 +877,14 @@ void NetworkWorker::sendDesktopRequest(QString id, QString route, QJsonObject re
     }
     const auto bytes = QJsonDocument(request).toJson(QJsonDocument::Compact);
     if (request["op"] == "cancel") desktopPending.remove(request["target"].toString());
+    if (request["op"] == "subscribe") desktopPending.remove(desktopRequestedSubscription);
     if (desktopPending.size() >= 64 || bytes.size() > 64 * 1024) {
         fail("Home Assistant Desktop request limit reached.");
         return;
     }
     desktopPending.insert(requestId, QDeadlineTimer(20000));
     if (request["op"] == "subscribe")
-        desktopSubscription = requestId;
+        desktopRequestedSubscription = requestId;
     if (desktopPeer->sendTextMessage(QString::fromUtf8(bytes)) < 0 && desktopPending.remove(requestId))
         fail("Could not send the request to Home Assistant.");
 }
@@ -828,6 +893,36 @@ void NetworkService::sendDesktopRequest(QString installation, QString route, QJs
     QMetaObject::invokeMethod(worker, [target = worker, installation, route, request] {
         target->sendDesktopRequest(installation, route, request);
     });
+}
+
+QVariantMap NetworkWorker::publishingReport() {
+    PublishingStats::Report summary;
+    QVariantList homes;
+    if (!managedInstallations)
+        publishingStats.collect(publishClock.elapsed(), summary);
+    auto ids = installations.keys();
+    ids.sort();
+    for (const auto &id : std::as_const(ids)) {
+        auto *home = installations.value(id);
+        const auto now = home->publishClock.elapsed();
+        PublishingStats::Report detail;
+        home->publishingStats.collect(now, detail);
+        home->publishingStats.collect(now, summary);
+        auto item = detail.toMap();
+        item["id"] = id;
+        item["name"] = home->installationOptions.value("name").toString();
+        homes.append(item);
+    }
+    return {{"summary", summary.toMap()}, {"homes", homes}};
+}
+
+void NetworkService::requestPublishingStats() {
+    if (statsPending)
+        return;
+    statsPending = true;
+    QMetaObject::invokeMethod(worker, [target = worker] {
+        emit target->publishingStatsReady(target->publishingReport());
+    }, Qt::QueuedConnection);
 }
 
 void NetworkService::setEntityLookup(QString reading, QStringList keys) {
@@ -869,15 +964,18 @@ void NetworkService::listenAsync(QHostAddress address, quint16 port) {
         Qt::QueuedConnection);
 }
 
-bool NetworkService::listen(QHostAddress address, quint16 port) {
+quint16 NetworkService::listen(QHostAddress address, quint16 port) {
+    quint16 boundPort = 0;
     QMetaObject::invokeMethod(
         worker,
-        [this, address, port] {
+        [this, address, port, &boundPort] {
             running = worker->listen(address, port);
             error = worker->error;
+            if (running)
+                boundPort = worker->server->serverPort();
         },
         Qt::BlockingQueuedConnection);
-    return running;
+    return boundPort;
 }
 
 void NetworkService::close() {

@@ -27,12 +27,13 @@ ColumnLayout {
 
         ChoiceBox {
             id: layouts
+            objectName: "availableDisplayLayouts"
 
             Layout.preferredWidth: 190
-            model: root.state.layouts || []
+            model: (root.state.layouts || []).filter(layout => layout.available)
             textRole: "name"
             valueRole: "id"
-            currentIndex: (root.state.layouts || []).findIndex(l => l.id === root.state.active_layout)
+            currentIndex: model.findIndex(l => l.id === root.state.active_layout)
             displayText: currentIndex >= 0 ? currentText : "Current arrangement"
             enabled: root.state.available && !root.state.busy && !root.state.pending && count > 0
             onActivated: root.controller.localDisplayCommand({
@@ -40,7 +41,7 @@ ColumnLayout {
                 layout_id: currentValue
             })
             ToolTip.visible: hovered
-            ToolTip.text: "Restore a named arrangement of all displays"
+            ToolTip.text: "Apply a saved layout immediately. If verification fails, use Restore Previous manually."
         }
 
         ActionButton {
@@ -156,7 +157,7 @@ ColumnLayout {
                     }
 
                     ActionButton {
-                        ToolTip.text: "Apply this saved monitor arrangement. WHAT will ask you to keep it or restore the previous layout."
+                        ToolTip.text: "Apply this layout immediately. If verification fails, use Restore Previous manually."
                         text: "Restore"
                         enabled: modelData.available && !root.state.busy && !root.state.pending
                         onClicked: root.controller.localDisplayCommand({

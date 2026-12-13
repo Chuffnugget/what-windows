@@ -57,7 +57,8 @@ void Controller::applyDynamicLighting(const QVariantMap &command) {
     });
 }
 
-void Controller::handleDynamicLightingCommand(const QString &session, const QJsonObject &command) {
+void Controller::handleDynamicLightingCommand(const QString &session, const QJsonObject &command,
+                                              QDeadlineTimer startBy) {
     const auto id = command["id"].toString();
     auto lease = server.commandLease(session);
     if (!lease || !lease->load())
@@ -67,7 +68,11 @@ void Controller::handleDynamicLightingCommand(const QString &session, const QJso
                             "Enable Dynamic Lighting and its Home Assistant control permission first.");
         return;
     }
-    lighting->apply(command["args"].toObject(), [this, session, id](bool ok, QString message) {
-        server.replyCommand(session, id, ok, message);
-    });
+    const auto epoch = commandEpoch;
+    lighting->apply(
+        command["args"].toObject(),
+        [this, session, id](bool ok, QString message) { server.replyCommand(session, id, ok, message); },
+        [lease, epoch, generation = epoch->load(), startBy] {
+            return lease->load() && epoch->load() == generation && !startBy.hasExpired();
+        });
 }

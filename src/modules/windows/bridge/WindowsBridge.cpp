@@ -118,13 +118,19 @@ int bridgeMain(int argc, wchar_t **argv) {
     if (flag(L"--lighting-server"))
         return lightingServer();
     JsonArray rows;
-    if (argc >= 3 && std::wstring(argv[1]) == L"--media-command") {
+    if (argc >= 3 && std::wstring(argv[1]) == L"--guarded-media-command") {
         try {
             auto manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
             auto session = manager.GetCurrentSession();
             if (!session)
                 return 2;
             const std::wstring action = argv[2];
+            DWORD count = 0;
+            char approval = 0;
+            if (!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "R", 1, &count, nullptr) || count != 1 ||
+                !ReadFile(GetStdHandle(STD_INPUT_HANDLE), &approval, 1, &count, nullptr) ||
+                count != 1 || approval != 'Y')
+                return 2;
             bool ok = false;
             if (action == L"play")
                 ok = session.TryPlayAsync().get();
@@ -234,7 +240,7 @@ int wmain(int argc, wchar_t **argv) {
     if (argc > 1) {
         if (std::wstring(argv[1]) == L"--lighting-server")
             module = "Dynamic Lighting";
-        else if (std::wstring(argv[1]) == L"--media-command")
+        else if (std::wstring(argv[1]) == L"--guarded-media-command")
             module = "Media commands";
         else
             module = "Notifications";

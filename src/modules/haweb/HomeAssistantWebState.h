@@ -29,7 +29,8 @@ struct HomeAssistantWeb::State {
     bool failed = false;
     bool shuttingDown = false;
     bool registered = false, comInitialized = false, overlayVisible = false;
-    bool suspendRequested = false;
+    Suspension suspension;
+    QTimer suspensionRetry;
     bool replacingSurface = false;
     quint64 generation = 0;
     UINT64 navigation = 0;
@@ -56,7 +57,7 @@ struct HomeAssistantWeb::State {
     int pipRestoreMaximumHeight = 0;
     QVariantMap options;
     QString source, target, lastError, runtimeVersion;
-    bool usingCloud = false, suspended = false, back = false, forward = false;
+    bool usingCloud = false, back = false, forward = false;
     bool signingIn = false;
     bool permissionBusy = false;
     QString permissionStatus = "Open the dashboard, then refresh to inspect site permissions.";

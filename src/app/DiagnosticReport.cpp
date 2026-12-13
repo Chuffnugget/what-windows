@@ -133,7 +133,7 @@ QString DiagnosticReport::build(const QJsonObject &s) {
     const auto versions = s["versions"].toObject();
     const QRegularExpression numericVersion("^[0-9]+(?:\\.[0-9]+){0,3}$");
     report += "\nSOFTWARE VERSIONS\n";
-    for (auto label : {"BEACN app", "BEACN driver", "BEACN API", "BEACN mixer", "HWiNFO app",
+    for (auto label : {"BEACN app", "BEACN driver", "BEACN API", "BEACN mixer", "HWiNFO app", "f.lux app",
                        "Core Temp app", "Core Temp shared memory", "NVIDIA driver", "NVIDIA NVML library", "iCUE app",
                        "iCUE SDK client", "iCUE SDK server", "iCUE Automation server",
                        "Wallpaper Engine app", "Windows helper", "WebView2 Runtime"}) {

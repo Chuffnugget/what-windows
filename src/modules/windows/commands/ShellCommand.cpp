@@ -64,9 +64,7 @@ void drain(HANDLE pipe, QByteArray &output, bool &truncated, const std::function
             truncated = true;
     }
 }
-} // namespace
-
-QString ShellCommand::validate(const QJsonObject &args) {
+QString validateCommand(const QJsonObject &args, ShellCommand::Origin origin) {
     const QSet<QString> keys{"shell", "command", "timeout", "distribution", "leave_running"};
     for (auto it = args.begin(); it != args.end(); ++it)
         if (!keys.contains(it.key()))
@@ -79,8 +77,10 @@ QString ShellCommand::validate(const QJsonObject &args) {
     if (shell == "wsl" && args["leave_running"].toBool())
         return "Leave running is supported by Windows shells, not WSL";
     const auto command = args["command"].toString();
-    if (command.trimmed().isEmpty() || command.size() > 2048 || command.contains(QChar(0)))
-        return "Command must contain 1–2048 characters without NUL";
+    // A validated WMI query and its two arguments expand when encoded as PowerShell data.
+    const auto maxLength = origin == ShellCommand::Origin::GeneratedWmi ? 8192 : 2048;
+    if (command.trimmed().isEmpty() || command.size() > maxLength || command.contains(QChar(0)))
+        return QString("Command must contain 1–%1 characters without NUL").arg(maxLength);
     const auto timeout = args["timeout"];
     if (!timeout.isDouble() || !std::isfinite(timeout.toDouble()) ||
         timeout.toDouble() != std::floor(timeout.toDouble()) || timeout.toDouble() < 1 ||
@@ -96,10 +96,16 @@ QString ShellCommand::validate(const QJsonObject &args) {
     }
     return {};
 }
+} // namespace
+
+QString ShellCommand::validate(const QJsonObject &args) {
+    return validateCommand(args, Origin::UserCommand);
+}
 
 QJsonObject ShellCommand::run(const QJsonObject &args, const std::function<bool()> &cancelled,
-                              const std::function<void(bool, const QString &)> &stream, QDeadlineTimer startBy) {
-    const auto invalid = validate(args);
+                              const std::function<void(bool, const QString &)> &stream, QDeadlineTimer startBy,
+                              Origin origin) {
+    const auto invalid = validateCommand(args, origin);
     if (!invalid.isEmpty())
         return error(invalid);
     if (cancelled() || startBy.hasExpired())

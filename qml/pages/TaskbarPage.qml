@@ -162,6 +162,8 @@ ColumnLayout {
 
         property var selected: ({})
         property var initialReading: ({})
+        property string selectionError: ""
+        onSelectedChanged: selectionError = ""
         property var collapsed: ({})
         readonly property int selectedCount: Object.keys(selected).length
 
@@ -171,6 +173,7 @@ ColumnLayout {
         }
 
         onAboutToShow: {
+            selectionError = "";
             selected = ({});
             const id = initialReading.id;
             if (id && spaces > 0 && !(mode === "tray" && manager.entries.some(entry => entry.id === id)))
@@ -229,6 +232,11 @@ ColumnLayout {
                 Layout.fillHeight: true
                 clip: true
                 model: manager.pickerModel
+                readonly property int firstPreview: Math.max(0, Math.floor((contentY - originY) / 42))
+                readonly property int previewCount: Math.ceil(height / 42) + 1
+                onFirstPreviewChanged: if (root.manager) root.manager.setPickerViewport(firstPreview, previewCount)
+                onPreviewCountChanged: if (root.manager) root.manager.setPickerViewport(firstPreview, previewCount)
+                Component.onCompleted: manager.setPickerViewport(firstPreview, previewCount)
                 reuseItems: true
                 boundsBehavior: Flickable.StopAtBounds
                 property FastWheel mouseWheel: FastWheel {
@@ -330,7 +338,7 @@ ColumnLayout {
                                 ? ""
                                 : sensorRow.added
                                 ? "Already added"
-                                : sensorRow.modelData.reading
+                                : (manager.pickerPreviews[sensorRow.modelData.id] ?? sensorRow.modelData.reading)
                             color: Theme.muted
                             Layout.maximumWidth: 190
                             elide: Text.ElideRight
@@ -353,8 +361,9 @@ ColumnLayout {
             RowLayout {
                 Label {
                     textFormat: Text.PlainText
-                    text: picker.selectedCount + " selected · " + picker.spaces + " spaces available"
-                    color: Theme.muted
+                    text: picker.selectionError || (picker.selectedCount + " selected · " + picker.spaces + " spaces available")
+                    color: picker.selectionError ? Theme.warning : Theme.muted
+                    wrapMode: Text.WordWrap
                     Layout.fillWidth: true
                 }
 
@@ -383,7 +392,16 @@ ColumnLayout {
                     enabled: picker.selectedCount > 0 && picker.selectedCount <= picker.spaces && !manager.pickerBusy
 
                     onClicked: {
-                        let ids = Object.keys(picker.selected);
+                        const ids = Object.keys(picker.selected);
+                        const valid = ids.filter(id => manager.hasIconReading(id));
+                        if (valid.length !== ids.length) {
+                            const remaining = {};
+                            for (const id of valid)
+                                remaining[id] = true;
+                            picker.selected = remaining;
+                            picker.selectionError = "A reading was removed. Check your selection.";
+                            return;
+                        }
                         if (picker.mode === "tray")
                             manager.addSelected(ids);
                         else if (picker.mode === "app")

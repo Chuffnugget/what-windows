@@ -3,6 +3,7 @@ import QtQuick.Layouts
 import ".."
 import "../../../controls"
 import "EntityPresentation.js" as Presentation
+import "../Bindings.js" as Bindings
 
 ColumnLayout {
     id: editor
@@ -14,8 +15,7 @@ ColumnLayout {
     // Keep an edit in progress when a new entity snapshot carries the same schema.
     readonly property string schema: JSON.stringify(Array.from(action.fields || []))
     readonly property var fields: JSON.parse(schema)
-    property var draft: ({})
-    property var submittedDraft: null
+    readonly property var draft: tile?.inputDrafts?.[targetKey] || ({})
     readonly property var values: {
         const data = {}
         for (const field of fields) {
@@ -31,23 +31,7 @@ ColumnLayout {
     }
     function validField(field) {
         const value = values[field.name]
-        if (value === undefined) return !field.required
-        if (field.type === "number")
-            return Number.isFinite(value) && value >= (field.min ?? -Infinity) && value <= (field.max ?? Infinity)
-        if (typeof value !== "string") return false
-        if (field.type === "date") return /^\d{4}-\d{2}-\d{2}$/.test(value)
-        if (field.type === "time") return /^\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(value)
-        if (field.type === "datetime") return /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}/.test(value)
-        return value.length >= (field.min_length || 0) && value.length <= (field.max_length ?? 1024)
-    }
-    onTargetKeyChanged: { submittedDraft = null; draft = ({}) }
-    Connections {
-        target: editor.tile
-        function onActionCompleted(ok) {
-            if (ok && editor.submittedDraft === editor.draft)
-                editor.draft = ({})
-            editor.submittedDraft = null
-        }
+        return value === undefined ? !field.required : Bindings.validActionValue(field, value, action.id)
     }
     spacing: Theme.spaceXs
     ActionFields {
@@ -60,7 +44,7 @@ ColumnLayout {
         enabled: editor.mayWrite
         onChanged: (name, value) => {
             if (editor.mayWrite)
-                editor.draft = Object.assign({}, editor.draft, {[name]: value === undefined && editor.textValue ? "" : value})
+                editor.tile.editInput(editor.targetKey, editor.action, name, value === undefined && editor.textValue ? "" : value)
         }
     }
     QuietButton {
@@ -70,7 +54,7 @@ ColumnLayout {
         enabled: editor.mayWrite && Object.keys(editor.draft).length > 0 && editor.fields.every(field => editor.validField(field))
         onClicked: if (enabled) {
             if (editor.tile.runEntityAction(editor.action, editor.values, false) && editor.tile.pending)
-                editor.submittedDraft = editor.draft
+                editor.tile.submittedInput = {key: editor.targetKey, draft: editor.draft}
         }
     }
 }

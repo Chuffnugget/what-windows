@@ -1,4 +1,6 @@
 #include "DesktopHomeAssistant.h"
+#include "DesktopLayoutYaml.h"
+#include "app/InstallationConfig.h"
 
 #include <QDesktopServices>
 #include <QCryptographicHash>
@@ -9,6 +11,9 @@
 
 namespace {
 constexpr int maximumWatches = 128;
+constexpr int maximumQueuedDetails = 512; // One full board per installation.
+constexpr int maximumActiveDetails = 4;   // Leave HA capacity for subscriptions and interactive commands.
+constexpr int detailSpacingMs = 50;
 QString newId() { return QUuid::createUuid().toString(QUuid::Id128); }
 
 struct Page { const char *key; const char *name; const char *path; };
@@ -48,6 +53,8 @@ DesktopHomeAssistant::DesktopHomeAssistant(QObject *parent) : QObject(parent) {
     flushTimer_.setSingleShot(true);
     flushTimer_.setInterval(40);
     connect(&flushTimer_, &QTimer::timeout, this, &DesktopHomeAssistant::flushSubscriptions);
+    detailTimer_.setSingleShot(true);
+    connect(&detailTimer_, &QTimer::timeout, this, &DesktopHomeAssistant::flushDetails);
     deadlineTimer_.setInterval(500);
     connect(&deadlineTimer_, &QTimer::timeout, this, [this] {
         const auto ids = pending_.keys();
@@ -59,9 +66,11 @@ DesktopHomeAssistant::DesktopHomeAssistant(QObject *parent) : QObject(parent) {
             const QString reason = job.op == "action"
                 ? QStringLiteral("Home Assistant did not confirm the action in time. Check the target before retrying.")
                 : QStringLiteral("Home Assistant did not reply in time.");
-            if (job.op == "subscribe" && houses_.value(job.installation).subscription == id)
-                acceptRows(job.installation, {{"message", reason}}, true);
-            emit result(id, false, {{"message", reason}});
+            if (job.op == "subscribe")
+                retrySubscription(job.installation, id);
+            const auto home = houses_.constFind(job.installation);
+            if (home != houses_.cend() && !home->detailQueue.isEmpty()) scheduleDetails();
+            emit result(id, false, {{"message", reason}, {"code", "timeout"}});
         }
         if (pending_.isEmpty()) deadlineTimer_.stop();
     });
@@ -96,6 +105,7 @@ QVariantList DesktopHomeAssistant::installations() const {
                                     {"connected", it->connected}, {"supported", !it->route.isEmpty()},
                                     {"templates", it->templates}, {"webAvailable", !it->webBase.isEmpty()}, {"lastSeenMs", it->lastSeen}});
     }
+    InstallationConfig::labelHomes(rows);
     return rows;
 }
 
@@ -118,9 +128,15 @@ void DesktopHomeAssistant::setInstallations(const QVariantList &entries, const Q
         if (order.contains(id)) continue;
         setRoute(id, {});
         retire(id);
+        for (const auto &reading : std::as_const(houses_[id].readings)) reading.updates->deleteLater();
         houses_.remove(id);
         dirty_.remove(id);
-        watches_.removeIf([&id](auto it) { return it.value().first == id; });
+        watches_.removeIf([this, &id](auto it) {
+            if (it.value().first != id) return false;
+            attributeHandles_.remove(it.key());
+            return true;
+        });
+        if (origins_.remove(id) && settings_) settings_->setValue("desktop/local_origins", origins_);
     }
     order_ = order;
     const auto defaultId = order.contains(preferredId) ? preferredId : order.value(0);
@@ -139,7 +155,12 @@ void DesktopHomeAssistant::setConnection(const QString &installation, const QVar
     it->lastSeen = status.value("lastCommunication", it->lastSeen).toLongLong();
     // Heartbeats update the underlying timestamp. Refresh selectors only on a
     // connection transition, avoiding periodic rebuilds of every property editor.
-    if (changed) emit installationsChanged();
+    if (changed) {
+        const auto keys = it->readings.keys();
+        const bool noRoute = it->route.isEmpty();
+        emit installationsChanged();
+        if (noRoute) for (const auto &key : keys) notifyReading(installation, key);
+    }
 }
 
 void DesktopHomeAssistant::setRoute(const QString &installation, const QString &route) {
@@ -150,22 +171,47 @@ void DesktopHomeAssistant::setRoute(const QString &installation, const QString &
     it->templates = false;
     it->webBase = QUrl{};
     it->subscription.clear();
+    it->requestedSubscription.clear();
+    it->requestedKeys.clear();
+    it->snapshotMissing.clear();
+    it->retryDelayMs = 250;
     const auto keys = it->readings.keys();
-    for (auto &reading : it->readings)
+    for (auto &reading : it->readings) {
         reading.row.clear();
+        if (!route.isEmpty() || !it->enabled) {
+            reading.origin.clear();
+            reading.sample.clear();
+        }
+    }
     if (!route.isEmpty()) {
         it->connected = true;
         if (!keys.isEmpty()) scheduleSubscription(installation);
     }
     emit installationsChanged();
-    for (const auto &key : keys) emit stateChanged(installation, key);
+    for (const auto &key : keys) notifyReading(installation, key);
 }
 
-void DesktopHomeAssistant::failLater(const QString &id, const QString &reason) {
-    QTimer::singleShot(0, this, [this, id, reason] { emit result(id, false, {{"message", reason}}); });
+void DesktopHomeAssistant::notifyReading(const QString &installation, const QString &key) {
+    const auto house = houses_.constFind(installation);
+    if (house == houses_.cend()) return;
+    const auto reading = house->readings.constFind(key);
+    if (reading != house->readings.cend()) emit reading->updates->changed();
+}
+
+void DesktopHomeAssistant::failLater(const QString &id, const QString &reason, const QString &code) {
+    QVariantMap payload{{"message", reason}};
+    if (!code.isEmpty()) payload.insert("code", code);
+    QTimer::singleShot(0, this, [this, id, payload] { emit result(id, false, payload); });
 }
 
 void DesktopHomeAssistant::retire(const QString &installation) {
+    auto home = houses_.find(installation);
+    if (home != houses_.end()) {
+        for (const auto &read : std::as_const(home->detailQueue))
+            failLater(read.message["id"].toString(), interrupted("detail"));
+        home->detailQueue.clear();
+        home->nextDetail = QDeadlineTimer{};
+    }
     for (auto it = pending_.begin(); it != pending_.end();) {
         if (it->installation != installation) { ++it; continue; }
         failLater(it.key(), interrupted(it->op));
@@ -194,24 +240,38 @@ QVariantMap DesktopHomeAssistant::watch(const QString &installation, const QVari
         if (house->bindingBytes + bytes > 60000)
             return {{"atCapacity", true}};
         auto &reading = house->readings[key];
+        reading.updates = new DesktopReadingUpdates(this);
         reading.binding = ref;
+        if (house->route.isEmpty() && house->enabled && ref.contains("registry_id")) {
+            const auto cached = origins_.value(installation).toMap().value(key).toMap();
+            if (!pc_.isEmpty() && cached.value("local_pc").toString() == pc_) reading.origin = cached;
+        }
         reading.bindingBytes = bytes;
         house->bindingBytes += bytes;
         scheduleSubscription(installation);
     }
     ++house->readings[key].references;
     const auto handle = newId();
+    if (binding.value("remote_attributes").toBool()) {
+        attributeHandles_.insert(handle);
+        if (++house->readings[key].attributeReferences == 1 && !house->readings[key].sample.isEmpty())
+            scheduleSubscription(installation);
+    }
     watches_.insert(handle, {installation, key});
-    return {{"handle", handle}};
+    return {{"handle", handle}, {"updates", QVariant::fromValue(static_cast<QObject *>(house->readings[key].updates))}};
 }
 
 void DesktopHomeAssistant::unwatch(const QString &handle) {
     const auto where = watches_.take(handle);
+    const bool attributes = attributeHandles_.remove(handle);
     auto house = houses_.find(where.first);
     if (house == houses_.end()) return;
     auto it = house->readings.find(where.second);
+    if (it != house->readings.end() && attributes && --it->attributeReferences == 0 && !it->sample.isEmpty())
+        scheduleSubscription(where.first);
     if (it != house->readings.end() && --it->references == 0) {
         house->bindingBytes -= it->bindingBytes;
+        it->updates->deleteLater();
         house->readings.erase(it);
         scheduleSubscription(where.first);
         emit watchCapacityAvailable(where.first);
@@ -223,6 +283,15 @@ QVariantMap DesktopHomeAssistant::state(const QString &installation, const QVari
     if (house == houses_.cend()) return {};
     const auto it = house->readings.constFind(bindingKey(binding));
     if (it == house->readings.cend()) return {};
+    if (house->enabled && (!house->route.isEmpty() || !house->connected)
+            && !it->sample.isEmpty() && !binding.value("remote_attributes").toBool()) {
+        auto data = it->row.isEmpty() ? it->origin : it->row;
+        data.insert("state", it->sample["state"]);
+        data.insert("unit", it->sample["unit"]);
+        data.insert("available", true);
+        data.insert("local", true);
+        return data;
+    }
     if (!it->row.isEmpty() || !house->route.isEmpty()) return it->row;
     return {{"available", false}, {"state", "unavailable"}};
 }
@@ -232,19 +301,106 @@ void DesktopHomeAssistant::scheduleSubscription(const QString &installation) {
     if (!flushTimer_.isActive()) flushTimer_.start();
 }
 
+void DesktopHomeAssistant::setLocalSource(const QString &pc, QSettings *settings) {
+    pc_ = pc;
+    settings_ = settings;
+    if (settings_) origins_ = settings_->value("desktop/local_origins").toMap();
+}
+
+void DesktopHomeAssistant::rememberOrigin(const QString &installation, const QString &key, const QVariantMap &origin) {
+    auto entries = origins_.value(installation).toMap();
+    if (entries.value(key).toMap() == origin) return;
+    if (origin.isEmpty()) {
+        entries.remove(key);
+    } else {
+        if (!entries.contains(key) && entries.size() >= 512) entries.erase(entries.begin());
+        entries.insert(key, origin);
+    }
+    if (entries.isEmpty()) origins_.remove(installation);
+    else origins_.insert(installation, entries);
+    if (settings_) settings_->setValue("desktop/local_origins", origins_);
+    emit localOriginsChanged();
+}
+
+QSet<QString> DesktopHomeAssistant::localReadingIds() const {
+    QSet<QString> ids;
+    for (const auto &house : houses_) {
+        if (!house.enabled || (house.connected && house.route.isEmpty())) continue;
+        for (const auto &watch : house.readings) {
+            if (!watch.origin.isEmpty() && watch.references > watch.attributeReferences)
+                ids.insert(watch.origin.value("local_reading_id").toString());
+        }
+    }
+    return ids;
+}
+
+void DesktopHomeAssistant::updateLocalReadings(const QSet<QString> &sampled, const QVariantList &rows) {
+    QHash<QString, QVariantMap> samples;
+    for (const auto &value : rows) {
+        const auto row = value.toMap();
+        const auto id = row.value("id").toString();
+        if (!sampled.contains(id) || !row.value("available").toBool() || row.value("value").isNull()) continue;
+        const auto raw = row.value("value");
+        const auto state = row.value("kind") == "binary" ? (raw.toBool() ? QStringLiteral("on") : QStringLiteral("off"))
+                                                          : raw.toString();
+        auto unit = row.value("unit").toString();
+        if (unit == "C" || unit == "F") unit.prepend(QChar(0x00b0));
+        samples.insert(id, {{"state", state}, {"unit", unit}});
+    }
+    QList<QPair<QString, QString>> changed;
+    for (auto house = houses_.begin(); house != houses_.end(); ++house) {
+        if (!house->enabled) continue;
+        for (auto watch = house->readings.begin(); watch != house->readings.end(); ++watch) {
+            const auto id = watch->origin.value("local_reading_id").toString();
+            if (!sampled.contains(id)) continue;
+            const auto sample = samples.value(id);
+            if (sample == watch->sample) continue;
+            if (watch->sample.isEmpty() != sample.isEmpty() && !house->route.isEmpty() && !watch->attributeReferences) {
+                scheduleSubscription(house.key());
+                // The previous HA state was captured before we stopped subscribing to its values.
+                if (sample.isEmpty()) {
+                    watch->row["available"] = false;
+                    watch->row["state"] = "unavailable";
+                }
+            }
+            watch->sample = sample;
+            changed.append({house.key(), watch.key()});
+        }
+    }
+    for (const auto &[home, key] : changed) notifyReading(home, key);
+}
+
 void DesktopHomeAssistant::flushSubscriptions() {
     const auto dirty = std::exchange(dirty_, {});
     for (const auto &id : dirty) {
         auto it = houses_.find(id);
         if (it == houses_.end() || it->route.isEmpty() ||
-            (it->readings.isEmpty() && it->subscription.isEmpty())) continue;
+            (it->readings.isEmpty() && it->subscription.isEmpty() && it->requestedSubscription.isEmpty())) continue;
         QJsonArray bindings;
-        for (const auto &reading : std::as_const(it->readings)) {
-            if (it->templates || !reading.binding.contains("template"))
-                bindings.append(QJsonObject::fromVariantMap(reading.binding));
+        it->requestedKeys.clear();
+        for (auto watch = it->readings.cbegin(); watch != it->readings.cend(); ++watch) {
+            const auto &reading = watch.value();
+            if (it->templates || !reading.binding.contains("template")) {
+                auto ref = QJsonObject::fromVariantMap(reading.binding);
+                if (!reading.sample.isEmpty() && !reading.attributeReferences) ref.insert("prefer_local", true);
+                bindings.append(ref);
+                it->requestedKeys.insert(watch.key());
+            }
         }
         send(id, "subscribe", {{"bindings", bindings}});
     }
+}
+
+void DesktopHomeAssistant::retrySubscription(const QString &installation, const QString &id) {
+    auto house = houses_.find(installation);
+    if (house == houses_.end() || house->requestedSubscription != id) return;
+    const int delay = house->retryDelayMs;
+    house->retryDelayMs = qMin(delay * 2, 30000);
+    QTimer::singleShot(delay, this, [this, installation, id] {
+        auto house = houses_.constFind(installation);
+        if (house != houses_.cend() && house->requestedSubscription == id && !house->route.isEmpty())
+            scheduleSubscription(installation);
+    });
 }
 
 QString DesktopHomeAssistant::send(const QString &installation, const QString &op, QJsonObject parameters) {
@@ -256,6 +412,18 @@ QString DesktopHomeAssistant::send(const QString &installation, const QString &o
                                 : "This Home Assistant installation is offline or disabled.");
         return id;
     }
+    parameters.insert("id", id);
+    parameters.insert("op", op);
+    parameters.insert("type", "desktop_request");
+    if (op == "detail") {
+        if (house->detailQueue.size() >= maximumQueuedDetails)
+            failLater(id, "Too many detail reads are waiting for this installation.", "busy");
+        else {
+            house->detailQueue.append({parameters, 0});
+            scheduleDetails();
+        }
+        return id;
+    }
     qsizetype count = 0;
     for (const auto &job : std::as_const(pending_))
         if (job.installation == installation) ++count;
@@ -264,16 +432,43 @@ QString DesktopHomeAssistant::send(const QString &installation, const QString &o
         return id;
     }
     if (op == "subscribe") {
-        pending_.remove(house->subscription);
-        house->subscription = id;
+        pending_.remove(house->requestedSubscription);
+        house->requestedSubscription = id;
     }
-    parameters.insert("id", id);
-    parameters.insert("op", op);
-    parameters.insert("type", "desktop_request");
-    pending_.insert(id, {installation, house->route, op, QDeadlineTimer(20000)});
+    pending_.insert(id, {installation, house->route, op, QDeadlineTimer(20000), {}});
     if (!deadlineTimer_.isActive()) deadlineTimer_.start();
     emit request(installation, house->route, parameters);
     return id;
+}
+
+void DesktopHomeAssistant::scheduleDetails(int delayMs) {
+    if (!detailTimer_.isActive() || detailTimer_.remainingTime() > delayMs)
+        detailTimer_.start(delayMs);
+}
+
+void DesktopHomeAssistant::flushDetails() {
+    const auto installations = order_;
+    for (const auto &id : installations) {
+        auto home = houses_.find(id);
+        if (home == houses_.end() || home->detailQueue.isEmpty()) continue;
+        int active = 0;
+        for (const auto &job : std::as_const(pending_))
+            if (job.installation == id) ++active;
+        if (active >= maximumActiveDetails) continue;
+        const int delay = int(home->nextDetail.remainingTime());
+        if (delay > 0) {
+            scheduleDetails(delay);
+            continue;
+        }
+        const auto read = home->detailQueue.takeFirst();
+        const auto route = home->route;
+        const auto requestId = read.message["id"].toString();
+        pending_.insert(requestId, {id, route, "detail", QDeadlineTimer(20000), read});
+        home->nextDetail = QDeadlineTimer(detailSpacingMs);
+        if (!home->detailQueue.isEmpty()) scheduleDetails(detailSpacingMs);
+        if (!deadlineTimer_.isActive()) deadlineTimer_.start();
+        emit request(id, route, read.message);
+    }
 }
 
 QString DesktopHomeAssistant::search(const QString &installation, const QString &query, const QString &kind,
@@ -300,8 +495,17 @@ QString DesktopHomeAssistant::detail(const QString &installation, const QVariant
     return send(installation, "detail", parameters);
 }
 
+int DesktopHomeAssistant::maximumActionTemplates() const {
+    return DesktopLayoutYaml::maximumActionTemplates;
+}
+
 QString DesktopHomeAssistant::actWithTemplates(const QString &installation, const QVariantMap &binding,
         const QString &action, const QVariantMap &data, const QVariantMap &expressions) {
+    if (expressions.size() > maximumActionTemplates()) {
+        const auto id = newId();
+        failLater(id, QString("Use at most %1 action templates. Other fields can use literal values.").arg(maximumActionTemplates()));
+        return id;
+    }
     if (!houses_.value(installation).templates) {
         const auto id = newId();
         failLater(id, "Reconnect to a Home Assistant integration with widget template support.");
@@ -311,13 +515,13 @@ QString DesktopHomeAssistant::actWithTemplates(const QString &installation, cons
         {"action", action}, {"data", QJsonObject::fromVariantMap(data)}, {"templates", QJsonObject::fromVariantMap(expressions)}});
 }
 
-void DesktopHomeAssistant::acceptRows(const QString &installation, const QVariantMap &message, bool snapshot) {
+void DesktopHomeAssistant::acceptRows(const QString &installation, const QVariantMap &message) {
     auto house = houses_.find(installation);
     if (house == houses_.end()) return;
     QSet<QString> updated;
-    QSet<QString> received;
     for (const auto &value : message.value("rows").toList()) {
         auto row = value.toMap();
+        row.remove("local"); // Assigned only after a live PC sample has been found.
         const auto entity = row.value("entity_id").toString();
         const auto registry = row.value("registry_id").toString();
         const auto state = row.value("state").toString();
@@ -329,23 +533,40 @@ void DesktopHomeAssistant::acceptRows(const QString &installation, const QVarian
         for (const auto &key : rowKeys) {
             auto it = house->readings.find(key);
             if (it == house->readings.end() || key.isEmpty()) continue;
-            received.insert(key);
+            house->snapshotMissing.remove(key);
+            QVariantMap origin;
+            const auto localId = row.value("local_reading_id").toString();
+            if (!pc_.isEmpty() && row.value("local_pc").toString() == pc_ && !registry.isEmpty()
+                    && row.value("integration") == "what" && !localId.isEmpty() && localId.size() <= 256
+                    && (row.value("domain") == "sensor" || row.value("domain") == "binary_sensor")) {
+                for (const auto *field : {"local_pc", "local_reading_id", "entity_id", "registry_id", "name", "domain", "integration", "icon"})
+                    if (row.contains(field)) origin.insert(field, row.value(field));
+            }
+            if (it->origin != origin) {
+                it->origin = origin;
+                it->sample.clear();
+            }
+            if (it->binding.contains("registry_id")) rememberOrigin(installation, key, origin);
             if (it->row == row) continue;
             it->row = row;
             updated.insert(key);
         }
     }
-    if (snapshot) {
+    if (message.value("snapshot_complete").toBool()) {
         const QVariantMap unavailable{{"available", false}, {"state", "unavailable"},
                                       {"message", message["message"].toString()}};
-        for (auto it = house->readings.begin(); it != house->readings.end(); ++it) {
-            if (!received.contains(it.key()) && it->row != unavailable) {
+        for (const auto &key : std::exchange(house->snapshotMissing, {})) {
+            auto it = house->readings.find(key);
+            if (it != house->readings.end() && it->row != unavailable) {
                 it->row = unavailable;
+                it->origin.clear();
+                it->sample.clear();
+                if (it->binding.contains("registry_id")) rememberOrigin(installation, key, {});
                 updated.insert(it.key());
             }
         }
     }
-    for (const auto &key : updated) emit stateChanged(installation, key);
+    for (const auto &key : updated) notifyReading(installation, key);
 }
 
 void DesktopHomeAssistant::receiveMessage(const QString &installation, const QString &route,
@@ -368,20 +589,50 @@ void DesktopHomeAssistant::receiveMessage(const QString &installation, const QSt
     }
     const auto id = message["id"].toString();
     if (message["type"] == "desktop_states") {
-        if (!id.isEmpty() && id == house->subscription) acceptRows(installation, message, false);
+        if (!id.isEmpty() && id == house->subscription) acceptRows(installation, message);
         return;
     }
     const auto it = pending_.find(id);
     if (message["type"] != "desktop_result" || it == pending_.end() ||
         it->installation != installation || it->route != route) return;
-    const auto op = it->op;
+    const auto job = it.value();
+    const auto &op = job.op;
     pending_.erase(it);
     if (pending_.isEmpty()) deadlineTimer_.stop();
-    if (op == "subscribe") {
-        if (house->subscription == id) {
-            if (house->readings.isEmpty()) house->subscription.clear();
-            acceptRows(installation, message, true);
+    if (!house->detailQueue.isEmpty()) scheduleDetails();
+    if (op == "detail" && !message["ok"].toBool()) {
+        auto response = message;
+        // Older integrations describe transient failures with these exact messages.
+        if (!response.contains("code")) {
+            const auto reason = response.value("message").toString();
+            if (reason == "Home Assistant is busy. Try again.") response.insert("code", "busy");
+            else if (reason == "Home Assistant did not respond in time.") response.insert("code", "timeout");
         }
+        if (response.value("code") == "busy" && job.detail.busyReplies < 5) {
+            auto read = job.detail;
+            const int backoff = 250 * (1 << read.busyReplies);
+            ++read.busyReplies;
+            house->nextDetail = QDeadlineTimer(qMax(backoff, int(house->nextDetail.remainingTime())));
+            house->detailQueue.append(read);
+            scheduleDetails(backoff);
+        } else {
+            emit result(id, false, response);
+        }
+        return;
+    }
+    if (op == "subscribe") {
+        if (house->requestedSubscription != id) return;
+        if (!message["ok"].toBool()) {
+            retrySubscription(installation, id);
+            return;
+        }
+        house->requestedSubscription.clear();
+        house->retryDelayMs = 250;
+        house->subscription = house->readings.isEmpty() ? QString() : id;
+        // Older integrations send explicit unavailable rows but no end marker.
+        // Never infer a removal from the first packet of a multipart snapshot.
+        house->snapshotMissing = std::exchange(house->requestedKeys, {});
+        acceptRows(installation, message);
         return;
     }
     emit result(id, message["ok"].toBool(), message);
@@ -389,12 +640,18 @@ void DesktopHomeAssistant::receiveMessage(const QString &installation, const QSt
 
 void DesktopHomeAssistant::cancel(const QString &id) {
     auto it = pending_.find(id);
-    if (it == pending_.end() || (it->op != "detail" && it->op != "search")) return;
+    if (it == pending_.end()) {
+        for (auto &home : houses_)
+            if (home.detailQueue.removeIf([&id](const DetailRead &read) { return read.message["id"] == id; })) return;
+        return;
+    }
+    if (it->op != "detail" && it->op != "search") return;
     const auto job = pending_.take(id);
     // A service call may already have changed the house. Only cancellable reads
     // get a cancellation frame; actions keep their original result correlation.
     emit request(job.installation, job.route, {{"type", "desktop_request"}, {"op", "cancel"},
                                               {"id", newId()}, {"target", id}});
     if (pending_.isEmpty()) deadlineTimer_.stop();
+    scheduleDetails();
 }
 

@@ -104,9 +104,7 @@ public:
 
     // Most pages can be adopted directly from a worker. If a native event or
     // another module changed a page meanwhile, preserve its unrelated readings.
-    bool applyChanges(const SensorCatalog &before, const SensorCatalog &after, qsizetype limit,
-                      const QSet<QString> &evicted = {}) {
-        bool complete = true;
+    void applyChanges(const SensorCatalog &before, const SensorCatalog &after) {
         for (size_t p = 0; p < PageCount; ++p) {
             const auto &original = before.pages[p];
             const auto &updated = after.pages[p];
@@ -114,21 +112,16 @@ public:
             if (updated.isSharedWith(original))
                 continue;
             const auto growth = updated.size() - current.size();
-            if (current.isSharedWith(original) && count + growth <= limit) {
+            if (current.isSharedWith(original)) {
                 count += growth;
                 current = updated;
                 continue;
             }
             for (auto it = updated.cbegin(); it != updated.cend(); ++it) {
-                if (original.value(it.key()) == it.value() || evicted.contains(it.key()))
-                    continue;
-                if (count < limit || contains(it.key()))
+                if (original.value(it.key()) != it.value())
                     insert(it.key(), it.value());
-                else
-                    complete = false;
             }
         }
-        return complete;
     }
 
     const_iterator cbegin() const {

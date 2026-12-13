@@ -5,7 +5,14 @@
 #include "app/AppRuntime.h"
 #include "modules/windows/media/MediaSessions.h"
 #include "modules/beacn/InstalledFiles.h"
+#include "modules/voicemeeter/VoicemeeterButtons.h"
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#include <commctrl.h>
+#include <dbt.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
 #include <dbghelp.h>
 #include <shellapi.h>
 #include <shldisp.h>
@@ -61,6 +68,8 @@
 #include <QToolButton>
 #include <QJsonDocument>
 #include <QTcpServer>
+#include <QTcpSocket>
+#include <QNetworkProxy>
 #include <QSslConfiguration>
 #include <openssl/crypto.h>
 #include <openssl/pem.h>
@@ -98,6 +107,27 @@ public:
         keepGoing.store(false);
         return true;
     }
+};
+
+// Maximising a window can deliver a native hover leave after a synthetic pointer
+// move. Keep these hover checks independent of the physical desktop cursor.
+class ToolTipHoverInput final : public QObject {
+public:
+    void send(QQuickItem *control, QEvent::Type type) {
+        const QPointF position = control->boundingRect().center();
+        QHoverEvent event(type, position, control->mapToGlobal(position), position);
+        sending = true;
+        QCoreApplication::sendEvent(control, &event);
+        sending = false;
+    }
+
+    bool eventFilter(QObject *, QEvent *event) override {
+        return !sending && (event->type() == QEvent::HoverEnter ||
+                            event->type() == QEvent::HoverMove || event->type() == QEvent::HoverLeave);
+    }
+
+private:
+    bool sending = false;
 };
 
 class ControllerTests : public QObject {
@@ -155,6 +185,29 @@ class ControllerTests : public QObject {
         const bool completed = QTest::qWaitFor([&] { return result.has_value() || failed; }, 15000);
         qInfo("Windows collector test: %s", !completed ? "timed out" : failed ? "failed" : "completed");
         return result;
+    }
+
+    static quint16 availableFluxPort() {
+        QTcpServer probe;
+        probe.setProxy(QNetworkProxy::NoProxy);
+        return probe.listen(QHostAddress::LocalHost, 0) ? probe.serverPort() : 0;
+    }
+
+    static QByteArray fluxPost(quint16 port, const QByteArray &query,
+                               const QByteArray &headers = "Content-Length: 0\r\n") {
+        return "POST /flux?" + query + " HTTP/1.1\r\nHost: 127.0.0.1:" +
+               QByteArray::number(port) + "\r\n" + headers + "\r\n";
+    }
+
+    static QByteArray fluxExchange(quint16 port, const QByteArray &request) {
+        QTcpSocket socket;
+        socket.setProxy(QNetworkProxy::NoProxy);
+        socket.connectToHost(QHostAddress::LocalHost, port);
+        if (!socket.waitForConnected(1500) || socket.write(request) != request.size())
+            return {};
+        if (!QTest::qWaitFor([&] { return socket.state() == QAbstractSocket::UnconnectedState; }, 2500))
+            return {};
+        return socket.readAll();
     }
 
     static QQuickItem *visualItem(QQuickItem *parent, const QString &name) {
@@ -310,15 +363,89 @@ private slots:
         QVERIFY(!sources.timer.isActive());
     }
 
+    void optionalWindowsReenableWaitsForRetiredReader() {
+        OptionalWindowsSources sources;
+        auto calls = std::make_shared<std::atomic_int>(0);
+        auto release = std::make_shared<QSemaphore>();
+        sources.testCollector = [calls, release](const QString &, const QJsonObject &) {
+            const int n = ++*calls;
+            if (n == 1)
+                release->tryAcquire(1, 5000);
+            OptionalWindows::Result sample;
+            sample.rows.append(QJsonObject{{"id", "win_opt_printers_count"}, {"value", n}});
+            return sample;
+        };
+        const QJsonObject enabled{{"printers", true}};
+        QSignalSpy readings(&sources, &OptionalWindowsSources::readingsReady);
+        sources.configure(enabled, true, true, 500);
+        QTRY_COMPARE(calls->load(), 1);
+        for (int i = 0; i < 4; ++i) {
+            sources.configure({}, true, true, 500);
+            sources.configure(enabled, true, true, 500);
+        }
+        QVERIFY(sources.draining.contains("printers"));
+        QVERIFY(sources.jobs.empty());
+        readings.clear();
+        release->release();
+        QTRY_COMPARE(readings.size(), 1);
+        QCOMPARE(readings.first().at(1).toJsonArray().first().toObject()["value"].toInt(), 2);
+        QCOMPARE(calls->load(), 2);
+        QVERIFY(sources.draining.isEmpty());
+    }
+
+    void optionalWindowsKeepsUnrelatedDeadlinesAndInFlightSamples() {
+        OptionalWindowsSources sources;
+        auto updates = std::make_shared<std::atomic_int>(0);
+        auto release = std::make_shared<QSemaphore>();
+        sources.testCollector = [updates, release](const QString &feature, const QJsonObject &) {
+            OptionalWindows::Result result;
+            if (feature == "windows_updates") {
+                const int n = ++*updates;
+                if (n == 1)
+                    release->tryAcquire(1, 5000);
+                result.rows.append(QJsonObject{{"value", n}});
+            }
+            return result;
+        };
+        QSignalSpy readings(&sources, &OptionalWindowsSources::readingsReady);
+        QJsonObject options{{"windows_updates", true}};
+        sources.configure(options, true, true, 500);
+        QTRY_COMPARE(updates->load(), 1);
+        readings.clear();
+        sources.configure(options, true, true, 600);
+        release->release();
+        QTRY_COMPARE(readings.size(), 1);
+        QCOMPARE(readings.first().at(0).toString(), "windows_updates");
+        QCOMPARE(readings.first().at(1).toJsonArray().first().toObject()["value"].toInt(), 1);
+        readings.clear();
+        options["camera_usage"] = true;
+        sources.configure(options, true, true, 700);
+        QTRY_VERIFY(!readings.isEmpty());
+        QCOMPARE(readings.first().at(0).toString(), "camera_usage");
+        QCOMPARE(updates->load(), 1);
+    }
+
     void optionalAudioMetersSeparatePreviewFromPublishing() {
         OptionalWindowsSources sources;
         auto sequence = std::make_shared<std::atomic<int>>(0);
+        auto fullReads = std::make_shared<std::atomic<int>>(0);
+        auto wrongSelection = std::make_shared<std::atomic_bool>(false);
         const QString id = "win_opt_audio_levels_device_peak";
-        sources.testCollector = [sequence, id](const QString &, const QJsonObject &) {
+        const QString other = "win_opt_audio_levels_other_channel_2";
+        sources.testCollector = [sequence, fullReads, id, other](const QString &, const QJsonObject &) {
+            ++*fullReads;
             const int value = ++*sequence;
             OptionalWindows::Result result;
             result.meters[id] = value;
+            result.meters[other] = 44;
             result.rows.append(QJsonObject{{"id", id}, {"value", value}, {"available", true}});
+            return result;
+        };
+        sources.testMeterCollector = [sequence, wrongSelection, id](const QSet<QString> &ids) {
+            if (ids != QSet<QString>{id})
+                *wrongSelection = true;
+            OptionalWindows::Result result;
+            result.meters[id] = ++*sequence;
             return result;
         };
         QSignalSpy changes(&sources, &OptionalWindowsSources::metersChanged);
@@ -327,16 +454,19 @@ private slots:
         QTRY_VERIFY(sequence->load() >= 1);
         QTRY_VERIFY(!sources.meters().isEmpty());
         sources.watchMeter(id, true);
-        QCOMPARE(sources.timer.interval(), 33);
-        // Force due times through public reconfiguration, then let the normal timer sample.
-        sources.configure({{"audio_levels", true}}, true, true, 1000);
+        QVERIFY(sources.previewTimer.isActive());
+        QCOMPARE(sources.previewTimer.interval(), 33);
         changes.clear(); published.clear();
         QTRY_VERIFY_WITH_TIMEOUT(changes.size() >= 4, 2000);
-        int audioPublications = 0;
-        for (const auto &entry : published) if (entry[0].toString() == "audio_levels") ++audioPublications;
-        QVERIFY(audioPublications < changes.size());
+        QVERIFY(!wrongSelection->load());
+        QCOMPARE(sources.meters().value(other).toInt(), 44);
+        QVERIFY(fullReads->load() < sequence->load());
+        QTRY_VERIFY_WITH_TIMEOUT(!published.isEmpty(), 4000);
+        QCOMPARE(published.first().at(0).toString(), "audio_levels");
         sources.watchMeter(id, false);
-        QCOMPARE(sources.timer.interval(), 1000);
+        QVERIFY(!sources.previewTimer.isActive());
+        QVERIFY(sources.timer.isActive());
+        QCOMPARE(sources.publishMs, 2000);
         sources.configure({}, true, true, 500);
         QVERIFY(sources.meters().isEmpty());
         QVERIFY(sources.jobs.empty());
@@ -394,7 +524,15 @@ private slots:
 
     void failedInstallationSwitchKeepsCurrentPeer() {
         QTemporaryDir dir;
+        QSettings settings(SettingsStore::profilePath(dir.path(), true), SettingsStore::format());
+        settings.setValue("service_enabled", false);
+        settings.sync();
         Controller local(dir.path(), true);
+        QVERIFY(local.server.listen(QHostAddress::LocalHost, 0));
+        quint16 port = 0;
+        QMetaObject::invokeMethod(local.server.worker, [&] { port = local.server.worker->server->serverPort(); },
+                                  Qt::BlockingQueuedConnection);
+        QVERIFY(port);
         auto installation = local.installations().first().toMap();
         const auto id = installation["id"].toString();
         QWebSocket peer;
@@ -402,7 +540,7 @@ private slots:
         ssl.setPeerVerifyMode(QSslSocket::VerifyNone);
         peer.setSslConfiguration(ssl);
         QSignalSpy received(&peer, &QWebSocket::textMessageReceived);
-        peer.open(QUrl(QString("wss://127.0.0.1:%1").arg(local.activePort)));
+        peer.open(QUrl(QString("wss://127.0.0.1:%1").arg(port)));
         QTRY_COMPARE(peer.state(), QAbstractSocket::ConnectedState);
         peer.sendTextMessage(QString::fromUtf8(QJsonDocument(QJsonObject{
             {"type", "auth"}, {"protocol", 2}, {"token", local.token}, {"commands_v1", true}}).toJson()));
@@ -433,6 +571,34 @@ private slots:
         peer.sendTextMessage(QString::fromUtf8(QJsonDocument(QJsonObject{
             {"type", "command"}, {"id", "still-live"}, {"action", "unsupported"}, {"args", QJsonObject{}}}).toJson()));
         QTRY_COMPARE(commands.count(), 1);
+    }
+
+    void installationDirectAddressFollowsDiscovery() {
+        NetworkService service;
+        const QJsonObject options{{"id", "home"}, {"name", "Home"}, {"type", "mqtt"}, {"enabled", false}};
+        service.setInstallations({options});
+        auto profile = [&] {
+            QJsonObject config;
+            QMetaObject::invokeMethod(service.worker, [&] {
+                WirePeer mqtt(false);
+                config = service.worker->installations.value("home")->installationConnectionConfig(&mqtt);
+            }, Qt::BlockingQueuedConnection);
+            return config;
+        };
+        const auto initial = profile();
+        QVERIFY(initial["direct_host"].toString().isEmpty());
+        service.setDirectHost("192.0.2.1");
+        const auto found = profile();
+        QCOMPARE(found["direct_host"].toString(), QString("192.0.2.1"));
+        QVERIFY(found["revision"] != initial["revision"]);
+        service.setDirectHost("192.0.2.1");
+        QCOMPARE(profile(), found);
+        service.setDirectHost("192.0.2.2");
+        const auto changed = profile();
+        QCOMPARE(changed["direct_host"].toString(), QString("192.0.2.2"));
+        QVERIFY(changed["revision"] != found["revision"]);
+        service.setDirectHost({});
+        QVERIFY(profile()["direct_host"].toString().isEmpty());
     }
 
     void installationTokenReplacementIsScoped() {
@@ -2169,19 +2335,25 @@ private slots:
             overlay->screen()->grabWindow(overlay->winId()).save(
                 qEnvironmentVariable("WHAT_WEBVIEW_SCREENSHOTS") + "/web-pip-small.png");
         overlay->setGeometry(resized);
-        // Exercise Windows' actual sizing loop, not only setGeometry(). Key
-        // messages are addressed to this fixture window and finish the loop.
+        QTRY_COMPARE(overlay->geometry(), resized);
+        // Only send keys to the fixture once Windows enters its modal sizing
+        // loop. A fixed timer can fire while the resize request is still queued.
         const auto overlayHwnd = reinterpret_cast<HWND>(overlay->winId());
-        QTimer finishSizing;
-        finishSizing.setSingleShot(true);
-        connect(&finishSizing, &QTimer::timeout, this, [overlayHwnd] {
-            PostMessageW(overlayHwnd, WM_KEYDOWN, VK_RIGHT, 1);
-            PostMessageW(overlayHwnd, WM_KEYDOWN, VK_DOWN, 1);
-            PostMessageW(overlayHwnd, WM_KEYDOWN, VK_RETURN, 1);
-        });
-        finishSizing.start(100);
-        QVERIFY(overlay->startSystemResize(Qt::RightEdge | Qt::BottomEdge));
-        QTRY_VERIFY_WITH_TIMEOUT(overlay->width() > resized.width(), 3000);
+        {
+            const SUBCLASSPROC finishSizing = [](HWND hwnd, UINT message, WPARAM w, LPARAM l,
+                                                 UINT_PTR, DWORD_PTR) -> LRESULT {
+                if (message == WM_ENTERSIZEMOVE) {
+                    PostMessageW(hwnd, WM_KEYDOWN, VK_RIGHT, 1);
+                    PostMessageW(hwnd, WM_KEYDOWN, VK_DOWN, 1);
+                    PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN, 1);
+                }
+                return DefSubclassProc(hwnd, message, w, l);
+            };
+            QVERIFY(SetWindowSubclass(overlayHwnd, finishSizing, 1, 0));
+            const auto removeHook = qScopeGuard([&] { RemoveWindowSubclass(overlayHwnd, finishSizing, 1); });
+            QVERIFY(overlay->startSystemResize(Qt::RightEdge | Qt::BottomEdge));
+            QTRY_VERIFY_WITH_TIMEOUT(overlay->width() > resized.width(), 3000);
+        }
         QVERIFY(GetWindowLongPtrW(reinterpret_cast<HWND>(overlay->winId()), GWL_EXSTYLE) & WS_EX_TOPMOST);
         if (qEnvironmentVariableIsSet("WHAT_WEBVIEW_SCREENSHOTS")) {
             QTest::qWait(400);
@@ -2376,6 +2548,28 @@ private slots:
         }
     }
 
+    void longWmiQueryRunsWithUserCommandLimitPreserved() {
+        CustomModule module(true);
+        auto d = QJsonObject::fromVariantMap(module.newDefinition("sensor"));
+        d["source"] = "wmi";
+        d["name"] = "Operating system";
+        d["namespace"] = "root/cimv2";
+        d["property"] = "Version";
+        d["query"] = "SELECT Version FROM Win32_OperatingSystem WHERE Caption <> '" +
+                     QString(550, QChar(0x4e00)) + "'";
+        d["timeout"] = 10;
+        QVERIFY(CustomSources::validate(d).isEmpty());
+        const auto wrapper = CustomSources::wmiCommand(d);
+        QVERIFY(wrapper.size() > 2048);
+        QVERIFY(!ShellCommand::validate({{"shell", "powershell"}, {"command", wrapper}, {"timeout", 10}}).isEmpty());
+        const auto result = CustomSources::run(d, [] { return false; });
+        // WMI provider availability varies by machine; in every case the generated query must launch.
+        const auto execution = result["execution"].toObject();
+        QVERIFY2(execution.contains("exit_code"), qPrintable(result["error"].toString()));
+        if (result["ok"].toBool())
+            QVERIFY(!result["value"].toString().isEmpty());
+    }
+
     void sensorTextDoesNotLoadMarkup() {
         QTcpServer endpoint;
         QVERIFY(endpoint.listen(QHostAddress::LocalHost, 0));
@@ -2452,6 +2646,21 @@ private slots:
         QCOMPARE(reading["value"].toInt(), 123);
         QCOMPARE(reading["source"].toString(), "custom");
         QCOMPARE(reading["id"].toString(), "custom_" + output["id"].toString());
+
+        auto partial = definition;
+        auto missingOutput = output;
+        missingOutput["name"] = "Capacity";
+        missingOutput["path"] = "disk.total";
+        missingOutput["id"] = module.newId();
+        partial["outputs"] = QJsonArray{output, missingOutput};
+        const auto partialResult = CustomSources::run(partial, [] { return false; });
+        QVERIFY(partialResult["ok"].toBool());
+        QVERIFY(partialResult["output_warning"].toString().contains("Capacity"));
+        const auto partialRows = CustomSources::readings(partial, partialResult);
+        QVERIFY(partialRows[0].toObject()["available"].toBool());
+        QCOMPARE(partialRows[0].toObject()["value"].toInt(), 123);
+        QVERIFY(!partialRows[1].toObject()["available"].toBool());
+        QVERIFY(partialRows[1].toObject()["value"].isNull());
 
         // Text output remains text even when it happens to look like JSON.
         auto textDefinition = definition;
@@ -2753,6 +2962,13 @@ private slots:
         QVERIFY(manager->shared(true)["actions"].toArray().isEmpty());
         const auto commandId = manager->definitions().first().toObject()["id"].toString();
         QTRY_COMPARE(item("savedCommandList")->property("count").toInt(), 1);
+        auto *commandClock = item("commandsPage")->findChild<QObject *>("commandsRelativeTimeClock");
+        QVERIFY(commandClock);
+        QTRY_VERIFY(commandClock->property("running").toBool());
+        window->showMinimized();
+        QTRY_VERIFY(!commandClock->property("running").toBool());
+        window->showNormal();
+        QTRY_VERIFY(commandClock->property("running").toBool());
         capture("commands-page");
 
         // Editing a saved command keeps its ID and persists explicit HA grants.
@@ -2777,6 +2993,18 @@ private slots:
         window->setProperty("previewPage", 1);
         QVERIFY(QMetaObject::invokeMethod(item("sensorsPage"), "customSensorRequested"));
         QTRY_VERIFY(item("sensorEditor"));
+        auto *interval = item("customInterval");
+        auto *sourceField = item("customSource");
+        auto *warning = item("customIntervalWarning");
+        QVERIFY(interval && sourceField && warning);
+        const auto oldInterval = interval->property("value");
+        interval->setProperty("value", 1);
+        QVERIFY(!warning->isVisible());
+        for (int index : {4, 5, 0}) {
+            sourceField->setProperty("currentIndex", index);
+            QTRY_COMPARE(warning->isVisible(), index != 0);
+        }
+        interval->setProperty("value", oldInterval);
         item("customName")->setProperty("text", "Test Runner Active");
         item("customTarget")->setProperty("text", "controller_tests.exe");
         QVERIFY(!item("customScript")->isVisible());
@@ -2867,6 +3095,57 @@ private slots:
         QCOMPARE(warnings.count(), 0);
     }
 
+    void delayedMediaPreparationHonoursRevocationAndDeadline() {
+        Announcements audio(true);
+        audio.setPermitted(true);
+        QSignalSpy finished(&audio, &Announcements::completed);
+        auto entered = std::make_shared<QSemaphore>();
+        auto proceed = std::make_shared<QSemaphore>();
+        audio.testInitialization = [entered, proceed] {
+            entered->release();
+            proceed->tryAcquire(1, 5000);
+        };
+        auto unblock = qScopeGuard([proceed] { proceed->release(6); });
+        for (int test = 0; test < 4; ++test) {
+            auto lease = std::make_shared<std::atomic_bool>(true);
+            const bool url = test % 2 == 0;
+            audio.execute(url ? "play_audio" : "audio_control",
+                          url ? QJsonObject{{"url", "https://example.com/test.wav"}}
+                              : QJsonObject{{"operation", "play"}}, "test", lease,
+                          QDeadlineTimer(test == 2 ? 500 : 10000, Qt::PreciseTimer));
+            QVERIFY(entered->tryAcquire(1, 2000));
+            if (test == 0)
+                lease->store(false);
+            if (test == 1)
+                audio.setPermitted(false);
+            if (test == 2)
+                QTest::qWait(525);
+            proceed->release();
+            QTRY_COMPARE(finished.size(), 1);
+            const auto reply = finished.takeFirst();
+            QCOMPARE(reply.at(1).toBool(), test == 3);
+            if (test < 3)
+                QVERIFY(reply.at(2).toString().contains("cancelled"));
+            audio.setPermitted(true);
+        }
+    }
+
+    void mediaHelperRequiresFreshApproval() {
+        for (bool revoked : {true, false}) {
+            QProcess helper;
+            helper.setCreateProcessArgumentsModifier(
+                [](QProcess::CreateProcessArguments *args) { args->flags |= CREATE_NO_WINDOW; });
+            helper.start(QCoreApplication::applicationFilePath(), {"--simulate-media-session"});
+            QVERIFY(helper.waitForStarted(3000));
+            const auto result = WindowsCommands::authorizeMediaCommand(helper, [=] { return revoked; });
+            helper.closeWriteChannel();
+            QVERIFY(helper.waitForFinished(5000) || helper.state() == QProcess::NotRunning);
+            QCOMPARE(result.isEmpty(), !revoked);
+            QCOMPARE(helper.exitCode(), revoked ? 2 : 0);
+        }
+        QVERIFY(WindowsCommands::execute("mute", {{"value", true}}, [] { return true; }).contains("cancelled"));
+    }
+
     void announcementsAndRichNotificationValidation() {
         QVERIFY(Announcements::validate("speak", {{"message", "Fixture"}, {"rate", 1.2}}).isEmpty());
         QVERIFY(!Announcements::validate("speak", {{"message", "Fixture"}, {"rate", 99}}).isEmpty());
@@ -2911,6 +3190,38 @@ private slots:
         QVERIFY(notified.takeFirst()[1].toBool());
     }
 
+    void pausedAndBusyHomesDoNotRejectValidCredentials() {
+        QWebSocketServer endpoint("fixture", QWebSocketServer::NonSecureMode);
+        QVERIFY(endpoint.listen(QHostAddress::LocalHost, 0));
+        NetworkWorker router, home;
+        router.stopped = false;
+        router.installations.insert("test", &home);
+        home.token = "fixture-token";
+        home.installationAlive = std::make_shared<std::atomic_bool>(false);
+        connect(&endpoint, &QWebSocketServer::newConnection, &router, [&] {
+            router.acceptInstallation(endpoint.nextPendingConnection());
+        });
+        auto check = [&](const QString &token, QWebSocketProtocol::CloseCode expected) {
+            QWebSocket client;
+            QSignalSpy closed(&client, &QWebSocket::disconnected);
+            client.open(QUrl(QString("ws://127.0.0.1:%1/").arg(endpoint.serverPort())));
+            QTRY_COMPARE(client.state(), QAbstractSocket::ConnectedState);
+            client.sendTextMessage(QString::fromUtf8(QJsonDocument(QJsonObject{{"token", token}})
+                                                         .toJson(QJsonDocument::Compact)));
+            QTRY_COMPARE(closed.count(), 1);
+            QCOMPARE(client.closeCode(), expected);
+        };
+        home.stopped = true;
+        check(home.token, QWebSocketProtocol::CloseCodeGoingAway);
+        check("wrong", QWebSocketProtocol::CloseCodePolicyViolated);
+        home.stopped = false;
+        home.installationAlive->store(true);
+        for (int i = 0; i < 4; ++i)
+            home.clients.insert(new WirePeer(false, &home));
+        check(home.token, QWebSocketProtocol::CloseCodeGoingAway);
+        check("wrong", QWebSocketProtocol::CloseCodePolicyViolated);
+    }
+
     void notificationRepliesStayWithInstallation() {
         RichNotifications notifications(true);
         notifications.setPermitted(true);
@@ -2938,6 +3249,11 @@ private slots:
                 NetworkWorker target;
                 target.installationId = "A";
                 target.installationOptions = {{"controls", controls}};
+                const auto speech = target.installationSnapshot({
+                    {"announcements", QJsonObject{{"enabled", true}}},
+                    {"controls", QJsonObject{{"announcements_enabled", true}}}});
+                QCOMPARE(speech["announcements"].toObject()["enabled"].toBool(), controls);
+                QCOMPARE(speech["controls"].toObject()["announcements_enabled"].toBool(), controls);
                 PublishingPolicy policy;
                 auto frame = policy.apply(
                     target.installationSnapshot({{"notifications", state}, {"sensors", QJsonArray{}}}), cloud,
@@ -2990,6 +3306,437 @@ private slots:
         peer->deleteLater();
     }
 
+    void speechCompletionUsesOneRegistration() {
+        int registrations = 0;
+        QFuture<void> completion;
+        const auto error = Announcements::waitForSpeech(
+            [&](std::function<void()> done) {
+                ++registrations;
+                completion = QtConcurrent::run([done] {
+                    QThread::msleep(260);
+                    done();
+                });
+            }, [] { return false; }, QDeadlineTimer(3000));
+        completion.waitForFinished();
+        QVERIFY(error.isEmpty());
+        QCOMPARE(registrations, 1);
+
+        std::function<void()> late;
+        const auto hold = [&](std::function<void()> done) { late = std::move(done); };
+        QVERIFY(Announcements::waitForSpeech(hold, [] { return false; }, QDeadlineTimer(20))
+                    .contains("timed out"));
+        late(); // The provider can still complete after cancellation or shutdown.
+        int polls = 0;
+        QVERIFY(Announcements::waitForSpeech(hold, [&] { return ++polls > 1; }, QDeadlineTimer(3000))
+                    .contains("cancelled"));
+        late();
+    }
+
+    void verboseSavedActionDoesNotFailOnPreviewLimit() {
+        CustomModule module(true);
+        auto definition = QJsonObject::fromVariantMap(module.newDefinition("action"));
+        definition["name"] = "Long output";
+        definition["command"] = "[Console]::Write(('x' * 100000))";
+        definition["leave_running"] = true;
+        const auto run = [&] { return CustomSources::run(definition, [] { return false; }); };
+        const auto action = run();
+        QVERIFY2(action["ok"].toBool(), qPrintable(action["error"].toString()));
+        QVERIFY(action["execution"].toObject()["truncated"].toBool());
+        definition["leave_running"] = false;
+        definition["mode"] = "sensor";
+        const auto sensor = run();
+        QVERIFY(!sensor["ok"].toBool());
+        QVERIFY(sensor["error"].toString().contains("64 KiB"));
+    }
+
+    void windowsBootTimeUsesMilliseconds() {
+        const auto boot = QDateTime::fromString("2026-06-15T08:30:12.850Z", Qt::ISODateWithMs);
+        for (const auto elapsed : {60001, 60400, 60999, 61001})
+            QCOMPARE(WindowsCollector::bootTimestamp(boot.addMSecs(elapsed), elapsed),
+                     QString("2026-06-15T08:30:12Z"));
+    }
+
+    void hwinfoExpiryIndependentOfWindows() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.sampleTimer.stop();
+        local.sampleTimer.setInterval(60000);
+        QTRY_VERIFY(!local.hwinfoJob.isRunning());
+        local.latest.valid = true;
+        local.latest.pollPeriod = 2000;
+        local.initialAge = 0;
+        local.pollClock.restart();
+        local.updateHwinfoStatus();
+        QVERIFY(local.healthy());
+        QVERIFY(local.hwinfoExpiry.isActive());
+        QVERIFY(local.hwinfoExpiry.interval() <= 15000);
+        QSignalSpy changed(&local, &Controller::sensorsChanged);
+        local.initialAge = 16;
+        local.updateHwinfoStatus();
+        QVERIFY(!local.healthy());
+        QCOMPARE(changed.size(), 1);
+        local.updateHwinfoStatus();
+        QCOMPARE(changed.size(), 1);
+        local.initialAge = 0;
+        local.pollClock.restart();
+        local.updateHwinfoStatus();
+        QVERIFY(local.healthy());
+        QCOMPARE(changed.size(), 2);
+    }
+
+    void displayRecoveryNeedsVerifiedLayout() {
+        // These controls change the desktop immediately. No confirmation countdown exists.
+        for (const auto *file : {"components/DisplayControls.qml", "sensors/BrowserDeviceControls.qml",
+                                 "dialogs/DisplayRecoveryPopup.qml"}) {
+            QFile qml(QString(":/qml/") + file);
+            QVERIFY2(qml.open(QIODevice::ReadOnly), file);
+            const auto source = qml.readAll();
+            QVERIFY2(source.contains("Restore Previous") && source.contains("manually"), file);
+            QVERIFY2(!source.contains("automatic rollback") && !source.contains("Confirm the resulting")
+                     && !source.contains("ask you to keep"), file);
+        }
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        QJsonObject monitor{{"id", QString(24, 'a')}, {"group", QString(24, 'a')}, {"enabled", true},
+                            {"x", 0}, {"y", 0}, {"width", 1920}, {"height", 1080},
+                            {"rotation", 0}, {"refresh", 60}};
+        QJsonObject state{{"available", true}, {"monitors", QJsonArray{monitor}}};
+        const auto wanted = Displays::layout(state);
+        local.displayRollback = wanted;
+        local.settings.setValue("displays/recovery", QJsonDocument(wanted).toJson());
+        auto unavailable = state;
+        unavailable["available"] = false;
+        auto adjusted = state;
+        monitor["width"] = 1280;
+        adjusted["monitors"] = QJsonArray{monitor};
+        auto failed = state;
+        failed["error"] = "Apply failed";
+        for (const auto &result : {unavailable, adjusted, failed}) {
+            QVERIFY(!local.verifyDisplayChange(wanted, result).isEmpty());
+            QCOMPARE(local.displayRollback, wanted);
+            QVERIFY(local.settings.contains("displays/recovery"));
+        }
+        QVERIFY(local.verifyDisplayChange(wanted, state).isEmpty());
+        QVERIFY(local.displayRollback.isEmpty());
+        QVERIFY(!local.settings.contains("displays/recovery"));
+    }
+
+    void dashboardSuspendRecoversAfterRefusal() {
+        HomeAssistantWeb::Suspension state;
+        state.pending = true;
+        state.complete(false, true);
+        QVERIFY(!state.pending && !state.suspended);
+        QCOMPARE(state.retryMs, 1000);
+        for (int i = 0; i < 8; ++i)
+            state.complete(false, true);
+        QCOMPARE(state.retryMs, 30000);
+        state.pending = true;
+        state.complete(true, true);
+        QVERIFY(!state.pending && state.suspended);
+        QCOMPARE(state.retryMs, 0);
+        state.resume();
+        state.pending = true;
+        state.resume(); // Reopened before the accepted request completed.
+        QVERIFY(state.pending);
+        state.complete(true, false);
+        QVERIFY(!state.suspended && !state.pending);
+        QCOMPARE(state.retryMs, 0);
+    }
+
+    void activityLimitsNeverReportFalseIdle() {
+        using namespace OptionalWindows;
+        for (int limit : {maxAudioSessions, maxCameraRecords}) {
+            QVERIFY(activityKnown(false, true, limit, limit));
+            QVERIFY(!activityKnown(false, true, limit + 1, limit));
+            QVERIFY(!activityKnown(false, false, 1, limit));
+            QVERIFY(activityKnown(true, false, limit + 1, limit));
+        }
+    }
+
+    void inventoryExpiresOnlyUnconfiguredVolumes() {
+        WindowsCollector collector;
+        QJsonArray saved;
+        for (int i = 0; i < 200; ++i)
+            saved.append(QJsonObject{{"id", QString("win_disk_%1_connected").arg(i)}, {"group", "Storage"}});
+        collector.restoreVolumes(saved);
+        const auto pinned = collector.restoreVolumes({QJsonObject{{"id", "win_disk_3_percent"}}});
+        QCOMPARE(collector.disconnectedVolumes({}, pinned, 0).size(), 200);
+        const auto expired = collector.disconnectedVolumes({}, pinned, 86400);
+        QCOMPARE(expired.size(), 1);
+        QCOMPARE(expired.first().toObject()["id"].toString(), QString("win_disk_3_connected"));
+        QVERIFY(collector.disconnectedVolumes({"disk_3"}, pinned, 86500).isEmpty());
+        QCOMPARE(collector.volumes.size(), 1);
+        QCOMPARE(collector.disconnectedVolumes({}, {}, 86600).size(), 1);
+        QVERIFY(collector.disconnectedVolumes({}, {}, 86600 + 86400).isEmpty());
+    }
+
+    void stalledCustomReadsExpireWithoutBlockingOtherSensors() {
+        CustomModule module(true);
+        QStringList ids;
+        for (const auto &source : {"file", "counter", "process"}) {
+            auto definition = module.newDefinition("sensor");
+            definition["name"] = source;
+            definition["source"] = source;
+            definition["target"] = "fixture";
+            definition["property"] = "exists";
+            definition["timeout"] = 1;
+            definition["interval"] = 1;
+            QVERIFY(!module.save(definition).contains("error"));
+            ids.append(definition["id"].toString());
+        }
+        module.setEnabled(true);
+        auto release = std::make_shared<QSemaphore>();
+        auto entered = std::make_shared<std::atomic_int>(0);
+        auto releaseOnFailure = qScopeGuard([release] { release->release(2); });
+        module.testReader = [release, entered](const QJsonObject &d) {
+            if (d["source"] != "process") {
+                ++*entered;
+                release->tryAcquire(1, 8000);
+            }
+            return QJsonObject{{"ok", true}, {"value", true}};
+        };
+        for (const auto &id : ids) {
+            auto &state = module.states[id];
+            state.result = {{"ok", true}, {"value", false}};
+            state.deadline = module.pollClock.elapsed() + 5000;
+        }
+        module.schedule();
+        QTRY_COMPARE(entered->load(), 2);
+        QTRY_VERIFY(!module.states[ids[2]].running);
+        QVERIFY(module.readings().at(2).toObject()["value"].toBool());
+        // Force expiry without waiting for a real driver to hang.
+        for (int i = 0; i < 2; ++i) {
+            module.states[ids[i]].deadline = -1;
+            module.states[ids[i]].finishBy = -1;
+        }
+        module.schedule();
+        for (int i = 0; i < 2; ++i)
+            QVERIFY(!module.readings().at(i).toObject()["available"].toBool());
+        QVERIFY(module.readings().at(2).toObject()["available"].toBool());
+        release->release(2);
+        QTRY_VERIFY(!module.states[ids[0]].running && !module.states[ids[1]].running);
+        QVERIFY(!module.readings().first().toObject()["available"].toBool());
+        module.testReader = [](const QJsonObject &) { return QJsonObject{{"ok", true}, {"value", true}}; };
+        module.states[ids[1]].next = 0;
+        module.schedule();
+        QVERIFY(module.states[ids[1]].deadline >= 3000);
+        QTRY_VERIFY(module.readings().at(1).toObject()["available"].toBool());
+    }
+
+    void audioPreviewDoesNotAccelerateActivityOrDelayCamera() {
+        OptionalWindowsSources sources;
+        auto levels = std::make_shared<std::atomic_int>(0);
+        auto activity = std::make_shared<std::atomic_int>(0);
+        auto camera = std::make_shared<std::atomic_int>(0);
+        auto preview = std::make_shared<std::atomic_int>(0);
+        sources.testCollector = [=](const QString &feature, const QJsonObject &opts) {
+            if (feature == "camera_usage")
+                ++*camera;
+            if (feature == "audio_activity" && !opts["audio_levels"].toBool())
+                ++*activity;
+            if (feature == "audio_levels" && !opts["audio_activity"].toBool())
+                ++*levels;
+            return OptionalWindows::Result{};
+        };
+        sources.testMeterCollector = [preview](const QSet<QString> &) {
+            ++*preview;
+            return OptionalWindows::Result{};
+        };
+        sources.configure({{"audio_levels", true}, {"audio_activity", true}, {"camera_usage", true}},
+                          true, true, 2000);
+        QTRY_VERIFY(camera->load() == 1 && levels->load() == 1 && activity->load() == 1);
+        sources.watchMeter("win_opt_audio_levels_device_peak", true);
+        QTRY_VERIFY(preview->load() >= 4);
+        QCOMPARE(activity->load(), 1);
+        QCOMPARE(camera->load(), 1);
+        sources.watchMeter("win_opt_audio_levels_device_peak", false);
+        QTRY_VERIFY_WITH_TIMEOUT(activity->load() == 2 && camera->load() == 2, 1800);
+        QCOMPARE(levels->load(), 1);
+    }
+
+    void deviceEventsRefreshDisplaysAfterBusyQuery() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.sampleTimer.stop();
+        local.settings.setValue("modules/windows/displays", true);
+        MSG event{};
+        event.message = WM_DEVICECHANGE;
+        local.nativeEventFilter({}, &event, nullptr);
+        QTRY_VERIFY(local.displayClock.isValid() && !local.displayJob.isRunning());
+        QCOMPARE(local.displayInfo.value("status").toString(), QString("Test mode"));
+        local.displayClock.invalidate();
+        local.displayInfo["status"] = "Old display";
+        local.refreshDisplays();
+        QVERIFY(local.displayJob.isRunning());
+        for (int i = 0; i < 4; ++i)
+            local.nativeEventFilter({}, &event, nullptr);
+        QVERIFY(!local.displayClock.isValid());
+        QTRY_VERIFY(local.displayClock.isValid() && !local.displayJob.isRunning());
+        QCOMPARE(local.displayInfo.value("status").toString(), QString("Test mode"));
+        QVERIFY(local.displaySchedule.isValid());
+        QVERIFY(local.displayClock == local.displaySchedule);
+    }
+
+    void displayPowerEventsWhileWindowsDisabled() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.sampleTimer.stop();
+        local.setModuleEnabled("windows", false);
+        const QSet<QString> wanted{"app_display_on"};
+        const auto reading = [&] { return local.allReadings(&wanted).first().toObject(); };
+        const auto notify = [&](DWORD state) {
+            alignas(POWERBROADCAST_SETTING) unsigned char buffer[sizeof(POWERBROADCAST_SETTING) + sizeof(DWORD)]{};
+            auto *setting = reinterpret_cast<POWERBROADCAST_SETTING *>(buffer);
+            setting->PowerSetting = GUID_CONSOLE_DISPLAY_STATE;
+            setting->DataLength = sizeof(state);
+            memcpy(setting->Data, &state, sizeof(state));
+            MSG event{};
+            event.message = WM_POWERBROADCAST;
+            event.wParam = PBT_POWERSETTINGCHANGE;
+            event.lParam = reinterpret_cast<LPARAM>(setting);
+            local.nativeEventFilter({}, &event, nullptr);
+        };
+        QSignalSpy changes(&local, &Controller::sensorsChanged);
+        notify(1); // Initial notification arrives before the first enable.
+        QCOMPARE(changes.count(), 0);
+        QVERIFY(!reading()["available"].toBool());
+        QVERIFY(reading()["value"].isNull());
+        local.setModuleEnabled("windows", true);
+        QVERIFY(reading()["value"].toBool());
+        local.setModuleEnabled("windows", false);
+        changes.clear();
+        notify(0);
+        QCOMPARE(changes.count(), 0);
+        QVERIFY(reading()["value"].isNull());
+        local.setModuleEnabled("windows", true);
+        QVERIFY(reading()["available"].toBool());
+        QCOMPARE(reading()["value"], QJsonValue(false));
+        notify(2); // Dimmed still counts as on.
+        QCOMPARE(reading()["value"], QJsonValue(true));
+    }
+
+    void busyFastWindowsJobCoalescesDeviceRefresh() {
+        QTemporaryDir dir;
+        QSettings settings(SettingsStore::profilePath(dir.path(), true), SettingsStore::format());
+        settings.setValue("modules/windows/enabled", false);
+        settings.setValue("sources/hwinfo", false);
+        settings.setValue("service_enabled", false);
+        settings.sync();
+        Controller local(dir.path(), true);
+        local.sampleTimer.stop();
+        local.windowsJobsTimer.stop();
+        QVERIFY(!local.windowsJob.isRunning());
+        local.settings.setValue("modules/windows/enabled", true);
+        auto gate = std::make_shared<QSemaphore>();
+        auto calls = std::make_shared<std::atomic<int>>(0);
+        const auto release = qScopeGuard([gate] { gate->release(); });
+        const auto fixture = row("win_fast_fixture", false, "binary");
+        local.testFastWindows = [gate, calls, fixture](const QJsonObject &options) {
+            const int call = ++*calls;
+            if (call == 1)
+                gate->acquire();
+            if (call == 3)
+                throw std::runtime_error("Simulated collection error");
+            auto reading = fixture;
+            reading["value"] = options["foreground"];
+            return QJsonArray{reading};
+        };
+        local.sampleFastWindows(local.sourceOptions());
+        local.sampleFastWindows(local.sourceOptions()); // Ordinary ticks skip a busy worker.
+        QVERIFY(!local.windowsRefreshPending);
+        // Keep unrelated collectors occupied until event delivery, so these
+        // simulated device changes cannot launch native inventory scans.
+        local.inventoryJob.submit([] { return true; }, [](bool) {});
+        local.slowJob.submit([] { return true; }, [](bool) {});
+        local.mediaJob.submit([] { return true; }, [](bool) {});
+        MSG event{};
+        event.message = WM_DEVICECHANGE;
+        for (int i = 0; i < 4; ++i)
+            local.nativeEventFilter({}, &event, nullptr);
+        QVERIFY(local.windowsRefreshPending);
+        local.settings.setValue("sources/foreground", true);
+        gate->release();
+        QTRY_VERIFY(!local.windowsJob.isRunning());
+        QCOMPARE(calls->load(), 2);
+        QVERIFY(local.windowsClock.isValid());
+        QVERIFY(local.catalog.value("win_fast_fixture").value("value").toBool());
+        QVERIFY(!local.windowsRefreshPending);
+
+        local.sampleFastWindows(local.sourceOptions());
+        QTRY_VERIFY(!local.windowsJob.isRunning());
+        QCOMPARE(calls->load(), 3); // A failure alone must never schedule another scan.
+        QVERIFY(!local.windowsClock.isValid());
+        QVERIFY(local.workerErrors.contains("Windows sensors"));
+
+        local.sampleFastWindows(local.sourceOptions());
+        ++local.collectionGeneration;
+        local.sampleFastWindows(local.sourceOptions());
+        QVERIFY(local.windowsRefreshPending);
+        local.setModuleEnabled("windows", false);
+        QTRY_VERIFY(!local.windowsJob.isRunning());
+        QCOMPARE(calls->load(), 4);
+        QVERIFY(!local.windowsRefreshPending);
+        QVERIFY(!local.windowsClock.isValid());
+    }
+
+    void busySlowWindowsJobDoesNotForceInventoryOrMedia() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.sampleTimer.setInterval(60000);
+        QTRY_VERIFY(!local.slowJob.isRunning() && !local.mediaJob.isRunning() &&
+                    !local.inventoryJob.isRunning());
+        local.sampleWindowsJobs();
+        QVERIFY(local.windowsJobsTimer.isActive());
+        QVERIFY(local.windowsJobsTimer.interval() <= 10000);
+        auto release = std::make_shared<QSemaphore>();
+        const auto releaseOnFailure = qScopeGuard([release] { release->release(); });
+        local.slowJob.submit([release] { return release->tryAcquire(1, 8000); }, [](bool) {});
+        local.refreshWindowsJobs();
+        local.sampleWindowsJobs();
+        QTRY_VERIFY(!local.mediaJob.isRunning() && !local.inventoryJob.isRunning());
+        QVERIFY(!local.slowSchedule.isValid());
+        const auto media = local.mediaSchedule, inventory = local.inventorySchedule;
+        local.sampleTimer.setInterval(500);
+        for (int i = 0; i < 5; ++i)
+            local.sampleWindowsJobs();
+        QVERIFY(local.mediaSchedule == media);
+        QVERIFY(local.inventorySchedule == inventory);
+        QVERIFY(local.slowJob.isRunning());
+        release->release();
+        QTRY_VERIFY(!local.slowJob.isRunning());
+        local.sampleWindowsJobs();
+        QVERIFY(local.slowSchedule.isValid());
+    }
+
+    void selectedVoicemeeterReadingsScheduleSnapshotsWithoutControls() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.saveVoicemeeter(true, false, false);
+        QVERIFY(local.server.isListening());
+        QJsonObject channel{{"id", "strip_0"}, {"name", "Input"}, {"level", -2},
+                            {"gain", 0}, {"muted", false}};
+        auto send = [&] {
+            local.snapshotPending = false;
+            local.snapshotTimer.stop();
+            local.acceptVoicemeeter({{"connected", true}, {"channels", QJsonArray{channel}}});
+            return local.snapshotPending && local.snapshotTimer.isActive();
+        };
+        send();
+        for (const auto &suffix : {"level", "gain", "mute"})
+            local.selected.insert(QString("voicemeeter_strip_0_") + suffix);
+        QSignalSpy redraw(&local, &Controller::voicemeeterChanged);
+        channel["level"] = -25;
+        QVERIFY(send());
+        QCOMPARE(redraw.size(), 0);
+        channel["gain"] = 3;
+        QVERIFY(send());
+        channel["muted"] = true;
+        QVERIFY(send());
+        channel.remove("level");
+        QVERIFY(send());
+        QVERIFY(!send());
+    }
+
     void nativeSpeechAtZeroVolume() {
         if (!qEnvironmentVariableIsSet("WHAT_TEST_NATIVE_SPEECH"))
             QSKIP("Enable WHAT_TEST_NATIVE_SPEECH to check the local Windows speech provider silently");
@@ -3010,6 +3757,27 @@ private slots:
         QVERIFY(!player.state()["enabled"].toBool());
     }
 
+    void restartHandoffRequiresExplicitApproval() {
+        QVERIFY(!AppRestart::waitForApproval({}, 0));
+        for (const bool approve : {false, true}) {
+            auto parent = std::make_unique<AppRestart::Handoff>();
+            const auto token = parent->token();
+            QVERIFY(!token.isEmpty());
+            QVERIFY(!parent->approve()); // No child owns the decision handles yet.
+            auto child = QtConcurrent::run([token] { return AppRestart::waitForApproval(token, 10000); });
+            QVERIFY(parent->waitForChild(3000));
+            QVERIFY(!child.isFinished());
+            if (approve)
+                QVERIFY(parent->approve());
+            // Cancelling a restart and then quitting normally must never
+            // release the replacement as an approved restart.
+            parent.reset();
+            QTRY_VERIFY_WITH_TIMEOUT(child.isFinished(), 2000);
+            QCOMPARE(child.result(), approve);
+            QVERIFY(!AppRestart::waitForApproval(token, 0));
+        }
+    }
+
     void appProcessDiagnostics() {
         QCOMPARE(AppUsage::cpuPercent(10000000, 1000000000, 4), 25.0);
         QCOMPARE(AppUsage::cpuPercent(80000000, 1000000000, 4), 100.0);
@@ -3025,11 +3793,1152 @@ private slots:
         QVERIFY(!AppRestart::waitForPrevious(QCoreApplication::applicationPid(), 0));
     }
 
+    void voicemeeterVisibleMeterAndLocalRequests() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.saveVoicemeeter(true, false, false);
+        auto viewer = std::make_unique<QObject>();
+        local.watchVoicemeeterMeter(viewer.get(), "strip_0");
+        QVERIFY(!local.voicemeeterMeterTimer.isActive());
+        static std::atomic<float> amplitude;
+        amplitude.store(0.5f);
+        static std::atomic<int> logins, logouts;
+        logins = logouts = 0;
+        VoicemeeterRemote::Api api;
+        api.login = []() -> long { ++logins; return 0; };
+        api.logout = []() -> long { ++logouts; return 0; };
+        api.dirty = []() -> long { return 0; };
+        api.type = [](long *type) -> long { *type = 1; return 0; };
+        api.version = [](long *v) -> long { *v = 0x01010300; return 0; };
+        api.getFloat = [](char *key, float *v) -> long {
+            *v = 0;
+            return QByteArrayView(key).endsWith(".Mute") || QByteArrayView(key).endsWith(".Gain") ? 0 : -3;
+        };
+        api.getString = [](char *, unsigned short *label) -> long { label[0] = 0; return 0; };
+        api.level = [](long, long, float *v) -> long { *v = amplitude.load(); return *v < 0 ? -1 : 0; };
+        local.voicemeeterJob = std::make_unique<BackgroundWorker>("Meter test");
+        local.voicemeeterRemote = std::make_shared<VoicemeeterRemote>(api);
+        QSignalSpy samples(&local, &Controller::voicemeeterMeterSample);
+        QSignalSpy replies(&local, &Controller::localVoicemeeterResult);
+        local.pollVoicemeeter();
+        QTRY_VERIFY(local.voicemeeterMeterTimer.isActive());
+        QTRY_VERIFY(!samples.isEmpty());
+        QCOMPARE(samples.last().at(0).toString(), "strip_0");
+        QCOMPARE(samples.last().at(1).toDouble(), -6.0);
+        amplitude.store(-1.0f);
+        QTRY_VERIFY(qIsNaN(samples.last().at(1).toDouble()));
+        amplitude.store(0.25f);
+        QTRY_COMPARE(samples.last().at(1).toDouble(), -12.0);
+
+        // A late read cannot restore controls after the stale-state watchdog
+        // fired. Only a fresh SDK read from the next generation can do that.
+        local.voicemeeterMeterTimer.stop();
+        QTRY_VERIFY(!local.voicemeeterJob->isRunning());
+        local.pollVoicemeeter();
+        QVERIFY(local.voicemeeterJob->isRunning());
+        local.voicemeeterClock.invalidate();
+        local.pollVoicemeeter();
+        QTRY_VERIFY(!local.voicemeeterJob->isRunning());
+        QVERIFY(!local.voicemeeterHealthy());
+        local.pollVoicemeeter();
+        QTRY_VERIFY(local.voicemeeterHealthy());
+
+        local.voicemeeterCommand({{"op", "get"}, {"kind", "number"}, {"name", "Strip[0].Mute"}, {"request_id", "read-1"}});
+        QTRY_COMPARE(replies.size(), 1);
+        QCOMPARE(replies.first().at(0).toString(), "read-1");
+        QVERIFY(replies.first().at(1).toBool());
+        QCOMPARE(replies.first().at(2).toDouble(), 0.0);
+        local.saveVoicemeeter(true, true, false);
+        const auto shared = local.voicemeeterShared();
+        QVERIFY(!shared.contains("capabilities"));
+        QVERIFY(!shared["channels"].toArray().first().toObject().contains("level"));
+        viewer.reset();
+        QVERIFY(!local.voicemeeterMeterTimer.isActive());
+        const auto sampleCount = samples.count();
+        QTest::qWait(160);
+        QCOMPARE(samples.count(), sampleCount);
+        local.saveVoicemeeter(false, false, false);
+        local.voicemeeterCommand({{"op", "get"}, {"name", "Strip[0].Mute"}, {"request_id", "read-2"}});
+        QCOMPARE(replies.last().at(0).toString(), "read-2");
+        QVERIFY(!replies.last().at(1).toBool());
+        local.saveVoicemeeter(true, false, false);
+        QTRY_VERIFY(local.voicemeeterHealthy());
+        QCOMPARE(logins.load(), 2);
+        QCOMPARE(logouts.load(), 1);
+        bool stopped = false;
+        QObject lifetime;
+        local.voicemeeterJob->notifyWhenStopped(&lifetime, [&] { stopped = true; });
+        local.saveVoicemeeter(false, false, false);
+        QTRY_VERIFY(stopped);
+        QVERIFY(!local.voicemeeterJob && !local.voicemeeterRemote);
+        QCOMPARE(logouts.load(), 2);
+    }
+
+    void voicemeeterPotatoButtonEvents() {
+        static HWND receiver;
+        static long assigned, removed;
+        receiver = nullptr;
+        assigned = removed = 0;
+        const auto install = [](long, long type, long, WCHAR *, HWND target, long command) -> long {
+            if (type == -1) ++removed;
+            receiver = target;
+            assigned = command;
+            return 0;
+        };
+        VoicemeeterButtons buttons;
+        QJsonObject config{{"op", "custom_button"}, {"index", 1}, {"type", 2}, {"label", "Monitor"}, {"state", 0}};
+        const QJsonObject read{{"op", "custom_events"}};
+        QVERIFY(buttons.execute(install, config)["ok"].toBool());
+        QVERIFY(receiver && IsWindow(receiver));
+        const auto original = assigned;
+        QVERIFY(buttons.execute(install, config)["ok"].toBool());
+        QVERIFY(original != assigned);
+        QVERIFY(PostMessageW(receiver, WM_COMMAND, original, 1));
+        QVERIFY(PostMessageW(receiver, WM_COMMAND, assigned, 1));
+        QVERIFY(PostMessageW(receiver, WM_COMMAND, assigned, 2));
+        QCoreApplication::processEvents();
+        const auto value = buttons.execute(install, read)["value"].toObject();
+        const QJsonArray expected{QJsonObject{{"index", 1}, {"state", true}}};
+        QCOMPARE(value.value("events").toArray(), expected);
+        for (int i = 0; i < 66; ++i) SendMessageW(receiver, WM_COMMAND, assigned, i % 2);
+        const auto burst = buttons.execute(install, read)["value"].toObject();
+        QCOMPARE(burst.value("events").toArray().size(), 64);
+        QCOMPARE(burst.value("dropped").toInt(), 2);
+        config["index"] = 0.5;
+        QVERIFY(!buttons.execute(install, config)["ok"].toBool());
+        const auto window = receiver;
+        buttons.disconnect(install);
+        QVERIFY(!IsWindow(window));
+        QCOMPARE(removed, 1L);
+    }
+
+    void voicemeeterRemoteSdkOperations() {
+        VoicemeeterRemote::Api api;
+        static long edition, launchType, sent, stops, unregisters, registration, meterReads, dirtyReads;
+        static QByteArray parameter;
+        static QString text;
+        static float value;
+        static VoicemeeterRemote::Api::Callback callback;
+        static void *context;
+        edition = 0;
+        launchType = sent = stops = unregisters = registration = 0;
+        meterReads = dirtyReads = 0;
+        api.login = []() -> long { return 1; };
+        api.logout = []() -> long { return 0; };
+        api.type = [](long *v) -> long {
+            *v = edition;
+            return 0;
+        };
+        api.version = [](long *v) -> long {
+            *v = 0x03010203;
+            return 0;
+        };
+        api.dirty = []() -> long {
+            ++dirtyReads;
+            return edition ? 0 : -2;
+        };
+        api.getFloat = [](char *p, float *v) -> long {
+            *v = 0;
+            return qstrcmp(p, "Bad") ? 0 : -3;
+        };
+        api.getString = [](char *, unsigned short *s) -> long {
+            s[0] = u'Ω';
+            s[1] = 0;
+            return 0;
+        };
+        api.setFloat = [](char *p, float n) -> long {
+            parameter = p;
+            value = n;
+            return 0;
+        };
+        api.setString = [](char *p, unsigned short *s) -> long {
+            parameter = p;
+            text = QString::fromUtf16(reinterpret_cast<char16_t *>(s));
+            return 0;
+        };
+        api.script = [](unsigned short *s) -> long {
+            text = QString::fromUtf16(reinterpret_cast<char16_t *>(s));
+            return text == "bad" ? 2 : 0;
+        };
+        api.level = [](long type, long ch, float *v) -> long {
+            ++meterReads;
+            *v = type == 0 && ch == 1 ? 0.5f : type == 3 && ch == 63 ? 0.75f : 0;
+            return 0;
+        };
+        api.launch = [](long type) -> long {
+            launchType = type;
+            return 0;
+        };
+        api.midi = [](unsigned char *buffer, long) -> long {
+            buffer[0] = 0x90;
+            buffer[1] = 60;
+            buffer[2] = 100;
+            return 3;
+        };
+        api.midiSend = [](unsigned char *buffer, long n) -> long {
+            sent = buffer[0];
+            return n;
+        };
+        api.inputCount = api.outputCount = []() -> long { return 1; };
+        api.inputDescription =
+            api.outputDescription = [](long i, long *t, unsigned short *name, unsigned short *id) -> long {
+            *t = 3;
+            name[0] = u'Ω';
+            name[1] = 0;
+            id[0] = u'1';
+            id[1] = 0;
+            return i;
+        };
+        api.macroGet = [](long index, float *v, long mode) -> long {
+            *v = float(mode == 4 ? 7 : index != 0);
+            return 0;
+        };
+        api.macroSet = [](long, float v, long) -> long {
+            value = v;
+            return 0;
+        };
+        api.macroDirty = []() -> long { return 4; };
+        api.audioRegister = [](long mode, VoicemeeterRemote::Api::Callback cb, void *ctx, char *) -> long {
+            registration = mode;
+            callback = cb;
+            context = ctx;
+            return 0;
+        };
+        api.audioStart = []() -> long { return 0; };
+        api.audioStop = []() -> long {
+            ++stops;
+            return 0;
+        };
+        api.audioUnregister = []() -> long {
+            ++unregisters;
+            return 0;
+        };
+        VoicemeeterRemote mixer(api);
+        const auto permitted = [] { return false; };
+        const auto call = [&](QJsonObject args) { return mixer.execute(args, permitted, true); };
+        QVERIFY(mixer.read()["capabilities"].toArray().contains("launch"));
+        QVERIFY(call({{"op", "launch"}, {"type", 5}})["ok"].toBool());
+        QCOMPARE(launchType, 5);
+        QVERIFY(!call({{"op", "launch"}, {"type", 7}})["ok"].toBool());
+        QCOMPARE(call({{"op", "devices"}})["value"].toArray().size(), 2);
+        edition = 3;
+        const auto s = mixer.read();
+        const auto channels = s["channels"].toArray();
+        QCOMPARE(channels.first().toObject()["level"].toDouble(), -6.0);
+        QCOMPARE(channels.last().toObject()["level"].toDouble(), -2.5);
+        meterReads = dirtyReads = 0;
+        QCOMPARE(mixer.sampleMeter("strip_0")["level"].toDouble(), -6.0);
+        QCOMPARE(meterReads, 2);
+        QCOMPARE(mixer.sampleMeter("bus_7")["level"].toDouble(), -2.5);
+        QCOMPARE(meterReads, 10);
+        QVERIFY(mixer.sampleMeter("bus_8").isEmpty());
+        QCOMPARE(meterReads, 10);
+        QCOMPARE(dirtyReads, 0);
+        QCOMPARE(channels[1].toObject()["level"].toDouble(), -120.0);
+        QVERIFY(
+            mixer.set({{"channel", "strip_0"}, {"parameter", "a5"}, {"value", true}}, permitted).isEmpty());
+        QCOMPARE(parameter, QByteArray("Strip[0].A5"));
+        edition = 1;
+        QVERIFY(
+            !mixer.set({{"channel", "strip_0"}, {"parameter", "a5"}, {"value", true}}, permitted).isEmpty());
+        const QJsonObject write{{"op", "set"},
+                                {"name", "Bus[0].EQ.channel[1].cell[2].gain"},
+                                {"kind", "number"},
+                                {"value", -2.5}};
+        QVERIFY(!mixer.execute(write, permitted, false)["ok"].toBool());
+        QVERIFY(!mixer.execute(write, [] { return true; }, true)["ok"].toBool());
+        QVERIFY(call(write)["ok"].toBool());
+        QCOMPARE(parameter, QByteArray("Bus[0].EQ.channel[1].cell[2].gain"));
+        QCOMPARE(value, -2.5f);
+        QCOMPARE(call({{"op", "get"}, {"name", "Strip[0].Label"}, {"kind", "text"}})["value"].toString(),
+                 QStringLiteral("Ω"));
+        QVERIFY(!call({{"op", "get"}, {"name", "Bad"}, {"kind", "number"}})["ok"].toBool());
+        QVERIFY(call({{"op", "set"},
+                      {"name", "Strip[0].Label"},
+                      {"kind", "text"},
+                      {"value", QStringLiteral("音声")}})["ok"]
+                    .toBool());
+        QCOMPARE(text, QStringLiteral("音声"));
+        QVERIFY(!call({{"op", "set"},
+                       {"name", "Strip[0].Mute;Command.Shutdown"},
+                       {"kind", "number"},
+                       {"value", 1}})["ok"]
+                     .toBool());
+        QVERIFY(call({{"op", "script"}, {"text", "Strip[0].A1=1;"}})["ok"].toBool());
+        const auto relative = QStringLiteral("Strip[0].Gain+=3; Strip[1].Gain-=1");
+        QVERIFY(call({{"op", "script"}, {"text", relative}})["ok"].toBool());
+        QCOMPARE(text, relative);
+        QVERIFY(call({{"op", "script"}, {"text", "bad"}})["error"].toString().contains("line 2"));
+        QCOMPARE(call({{"op", "level"}, {"type", 0}, {"index", 1}})["value"].toDouble(), 0.5);
+        QCOMPARE(call({{"op", "midi"}})["value"].toArray(), QJsonArray({144, 60, 100}));
+        QVERIFY(call({{"op", "midi_send"}, {"bytes", QJsonArray{144, 60, 100}}})["ok"].toBool());
+        QCOMPARE(sent, 144);
+        QVERIFY(!call({{"op", "midi_send"}, {"bytes", QJsonArray{256}}})["ok"].toBool());
+        QCOMPARE(call({{"op", "macro_dirty"}})["value"].toInt(), 4);
+        QCOMPARE(call({{"op", "macro_get"}, {"index", 79}, {"mode", 4}})["value"].toInt(), 7);
+        QVERIFY(call({{"op", "macro_set"}, {"index", 0}, {"mode", 4}, {"value", 8}})["ok"].toBool());
+        QCOMPARE(value, 8.0f);
+        QVERIFY(!call({{"op", "macro_set"}, {"index", 80}, {"mode", 0}, {"value", true}})["ok"].toBool());
+        QVERIFY(call({{"op", "audio_start"}, {"mode", "main"}})["ok"].toBool());
+        QCOMPARE(registration, 4);
+
+        struct {
+            long rate, samples;
+        } info{48000, 2};
+
+        callback(context, 1, &info, 0);
+
+        struct {
+            long rate, samples, inputs, outputs;
+            float *read[128];
+            float *write[128];
+        } buf{48000, 2, 3, 1, {}, {}};
+
+        float microphone[]{0.3f, 0.2f}, bus[]{0.4f, -0.2f}, output[]{0, 0};
+        buf.read[0] = microphone;
+        buf.read[2] = bus;
+        buf.write[0] = output;
+        callback(context, 20, &buf, 0);
+        QCOMPARE(output[0], bus[0]);
+        QCOMPARE(output[1], bus[1]);
+        QVERIFY(call({{"op", "audio_gain"}, {"value", -6.0206}})["ok"].toBool());
+        callback(context, 20, &buf, 0);
+        QVERIFY(qAbs(output[0] - 0.2f) < 0.0001f);
+        auto status = call({{"op", "audio_status"}})["value"].toObject();
+        QCOMPARE(status["buffers"].toInt(), 2);
+        QCOMPARE(status["sample_rate"].toInt(), 48000);
+        callback(context, 3, nullptr, 0);
+        QVERIFY(call({{"op", "audio_status"}})["value"].toObject()["restart_required"].toBool());
+        QVERIFY(mixer.read()["connected"].toBool());
+        QVERIFY(!call({{"op", "audio_status"}})["value"].toObject()["restart_required"].toBool());
+        QVERIFY(call({{"op", "audio_stop"}})["ok"].toBool());
+        QCOMPARE(stops, 2);
+        QCOMPARE(unregisters, 1);
+        QVERIFY(call({{"op", "audio_start"}, {"mode", "all"}})["ok"].toBool());
+        QCOMPARE(registration, 7);
+        QCOMPARE(call({{"op", "audio_status"}})["value"].toObject()["mode_mask"].toInt(), 7);
+        mixer.disconnect();
+        QCOMPARE(stops, 3);
+        QCOMPARE(unregisters, 2);
+
+        // A missing reading is not a lost SDK session. An explicit no-server
+        // response releases the client-side insert even without a cached snapshot.
+        static HWND buttonReceiver;
+        static long sampleResult, buttonRemovals;
+        edition = 3;
+        buttonRemovals = 0;
+        buttonReceiver = nullptr;
+        api.version = [](long *v) -> long {
+            *v = 0x03010209;
+            return 0;
+        };
+        api.dirty = []() -> long { return edition ? 1 : -2; };
+        api.getFloat = [](char *, float *v) -> long {
+            *v = 0;
+            return sampleResult;
+        };
+        api.customButton = [](long, long type, long, WCHAR *, HWND w, long) -> long {
+            if (type == -1)
+                ++buttonRemovals;
+            else
+                buttonReceiver = w;
+            return 0;
+        };
+        VoicemeeterRemote lifecycle(api);
+        const QJsonObject button{
+            {"op", "custom_button"}, {"index", 0}, {"type", 1}, {"state", 0}, {"label", "Test"}};
+        for (bool completeFirst : {false, true}) {
+            stops = unregisters = 0;
+            edition = 3;
+            sampleResult = 0;
+            if (completeFirst)
+                QVERIFY(lifecycle.read()["connected"].toBool());
+            QVERIFY(lifecycle.execute(button, permitted, true)["ok"].toBool());
+            QVERIFY(lifecycle.execute({{"op", "audio_start"}, {"mode", "input"}}, permitted, true)["ok"]
+                        .toBool());
+            sampleResult = -3;
+            QVERIFY(!lifecycle.read()["connected"].toBool());
+            QVERIFY(IsWindow(buttonReceiver));
+            QCOMPARE(stops, 0);
+            QCOMPARE(unregisters, 0);
+            // Cover both ways a disappearance is reported: during the next
+            // poll, or between the successful poll and the channel read.
+            if (completeFirst)
+                sampleResult = -2;
+            else
+                edition = 0;
+            QVERIFY(!lifecycle.read()["connected"].toBool());
+            QVERIFY(!IsWindow(buttonReceiver));
+            QCOMPARE(stops, 1);
+            QCOMPARE(unregisters, 1);
+            QCOMPARE(buttonRemovals, 0);
+        }
+        edition = 3;
+        sampleResult = 0;
+        QVERIFY(lifecycle.execute(button, permitted, true)["ok"].toBool());
+        lifecycle.disconnect();
+        QCOMPARE(buttonRemovals, 1);
+        QVERIFY(!IsWindow(buttonReceiver));
+    }
+
+    void voicemeeterMixerAndPermissions() {
+        // Model the vendor ABI, including a registered client while the mixer is closed.
+        static long edition = 0, dirty = 0;
+        static int logins = 0, logouts = 0, reads = 0, writes = 0;
+        static QByteArray lastParameter;
+        static float lastValue = 0;
+        edition = dirty = 0;
+        logins = logouts = reads = writes = 0;
+        VoicemeeterRemote::Api api;
+        api.login = []() -> long { ++logins; return 1; };
+        api.logout = []() -> long { ++logouts; return 0; };
+        api.dirty = []() -> long { return edition == 0 ? -2 : std::exchange(dirty, 0L); };
+        api.type = [](long *v) -> long { *v = edition; return 0; };
+        api.version = [](long *v) -> long { *v = 0x03010203; return 0; };
+        api.getFloat = [](char *key, float *v) -> long {
+            ++reads;
+            *v = qstrcmp(key, "Strip[0].Gain") == 0 ? -11.5f : 0;
+            return 0;
+        };
+        api.getString = [](char *key, unsigned short *v) -> long {
+            const auto name = qstrcmp(key, "Strip[0].Label") == 0 ? QStringLiteral("Mic 🎙") : QString{};
+            name.toWCharArray(reinterpret_cast<wchar_t *>(v));
+            v[name.size()] = 0;
+            return 0;
+        };
+        api.setFloat = [](char *key, float v) -> long { ++writes; lastParameter = key; lastValue = v; return 0; };
+        QJsonObject state;
+        {
+            VoicemeeterRemote mixer(api);
+            QVERIFY(!mixer.read()["connected"].toBool());
+            for (edition = 1; edition <= 3; ++edition) {
+                const auto s = mixer.read();
+                QVERIFY(s["connected"].toBool());
+                QCOMPARE(s["channels"].toArray().size(), edition == 1 ? 5 : edition == 2 ? 10 : 16);
+                QCOMPARE(s["channels"].toArray().first().toObject()["gain"].toDouble(), -11.5);
+                QCOMPARE(s["channels"].toArray().first().toObject()["name"].toString(), QStringLiteral("Mic 🎙"));
+                QCOMPARE(s["version"].toString(), "3.1.2.3");
+                QCOMPARE(VoicemeeterRemote::readings(s).size(), 2 + 2 * s["channels"].toArray().size());
+                const auto before = reads;
+                QCOMPARE(mixer.read(), s);
+                QCOMPARE(reads, before);
+            }
+            edition = 1;
+            state = mixer.read();
+            QJsonObject cmd{{"channel", "bus_1"}, {"parameter", "gain"}, {"value", -2.5}};
+            const auto permitted = [] { return false; };
+            QVERIFY(mixer.set(cmd, permitted).isEmpty());
+            QCOMPARE(lastParameter, "Bus[1].Gain");
+            QCOMPARE(lastValue, -2.5f);
+            cmd["parameter"] = "mute";
+            cmd["value"] = true;
+            QVERIFY(mixer.set(cmd, permitted).isEmpty());
+            QCOMPARE(lastParameter, "Bus[1].Mute");
+            QCOMPARE(lastValue, 1.0f);
+            QVERIFY(!mixer.set(cmd, [] { return true; }).isEmpty());
+            cmd["channel"] = "bus_2";
+            QVERIFY(!mixer.set(cmd, permitted).isEmpty());
+            cmd["channel"] = "strip_0";
+            cmd["value"] = 1;
+            QVERIFY(!mixer.set(cmd, permitted).isEmpty());
+            cmd["parameter"] = "gain";
+            cmd["value"] = 13;
+            QVERIFY(!mixer.set(cmd, permitted).isEmpty());
+            cmd["parameter"] = "Command.Restart";
+            QVERIFY(!mixer.set(cmd, permitted).isEmpty());
+            edition = 0;
+            QVERIFY(!mixer.read()["connected"].toBool());
+            edition = 2;
+            QVERIFY(mixer.read()["connected"].toBool());
+            QCOMPARE(writes, 2);
+            QCOMPARE(logins, 1);
+        }
+        QCOMPARE(logouts, 1);
+
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        QVERIFY(!local.moduleEnabled("voicemeeter"));
+        local.saveVoicemeeter(true, false, false);
+        QSignalSpy mixerChanges(&local, &Controller::voicemeeterChanged);
+        local.acceptVoicemeeter(state);
+        QCOMPARE(mixerChanges.size(), 1);
+        auto peakSample = state;
+        auto channels = peakSample["channels"].toArray();
+        auto firstChannel = channels.at(0).toObject();
+        firstChannel["level"] = -18.5;
+        channels.replace(0, firstChannel);
+        peakSample["channels"] = channels;
+        local.acceptVoicemeeter(peakSample);
+        QCOMPARE(mixerChanges.size(), 1);
+        QCOMPARE(local.catalog.value("voicemeeter_strip_0_level").value("value").toDouble(), -18.5);
+        local.voicemeeterClock.restart();
+        const QString id = "voicemeeter_strip_0_gain";
+        local.selected.insert(id);
+        QVERIFY(local.voicemeeterState()["channels"].toList().size() == 5);
+        QVERIFY(!local.voicemeeterShared().contains("channels"));
+        const auto snapshot = local.snapshot();
+        const auto sensors = snapshot["sensors"].toArray();
+        QVERIFY(std::any_of(sensors.begin(), sensors.end(), [&](const QJsonValue &row) { return row.toObject()["id"] == id; }));
+        local.saveVoicemeeter(true, true, false);
+        QCOMPARE(local.voicemeeterShared()["channels"].toArray().size(), 5);
+        PublishingPolicy policy;
+        auto cloudInput = local.snapshot();
+        cloudInput["_default_scope"] = 3;
+        const auto cloud = policy.apply(cloudInput, true, 0);
+        QVERIFY(!cloud["voicemeeter"].toObject().contains("channels"));
+        const auto cloudRows = cloud["sensors"].toArray();
+        QVERIFY(std::none_of(cloudRows.begin(), cloudRows.end(), [&](const QJsonValue &row) { return row.toObject()["id"] == id; }));
+        local.setModuleEnabled("voicemeeter", false);
+        QVERIFY(local.voicemeeterState()["channels"].toList().isEmpty());
+    }
+
+    void voicemeeterStaleReadbackRevokesAndRestoresControls() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.saveVoicemeeter(true, true, false);
+        const QJsonObject channel{{"id", "bus_0"}, {"name", "Fixture"}, {"gain", -6}, {"muted", false}};
+        const QJsonObject sample{{"connected", true}, {"status", "Connected"}, {"channels", QJsonArray{channel}}};
+        local.acceptVoicemeeter(sample);
+        QVERIFY(local.voicemeeterHealthy());
+        QCOMPARE(local.voicemeeterShared()["channels"].toArray().size(), 1);
+        // Model a stalled SDK read. Hold a worker so polling cannot touch any device.
+        auto release = std::make_shared<QSemaphore>();
+        local.voicemeeterJob = std::make_unique<BackgroundWorker>("Stalled mixer fixture");
+        local.voicemeeterJob->submit([release] { release->tryAcquire(1, 5000); return 0; }, [](int) {});
+        local.voicemeeterRemote = std::make_shared<VoicemeeterRemote>();
+        local.voicemeeterClock.invalidate();
+        QVERIFY(!local.voicemeeterState()["connected"].toBool());
+        QVERIFY(!local.voicemeeterShared()["connected"].toBool());
+        QVERIFY(local.voicemeeterShared()["channels"].toArray().isEmpty());
+        QSignalSpy changes(&local, &Controller::voicemeeterChanged);
+        QSignalSpy replies(&local, &Controller::localVoicemeeterFinished);
+        local.pollVoicemeeter();
+        local.pollVoicemeeter();
+        QCOMPARE(changes.size(), 1);
+        local.voicemeeterCommand({{"channel", "bus_0"}, {"parameter", "gain"}, {"value", 0}});
+        QCOMPARE(replies.size(), 1);
+        QVERIFY(!replies.first().at(2).toBool());
+        QVERIFY(local.voicemeeterQueue.isEmpty());
+        local.acceptVoicemeeter(sample);
+        QCOMPARE(changes.size(), 2);
+        QVERIFY(local.voicemeeterState()["connected"].toBool());
+        QCOMPARE(local.voicemeeterShared()["channels"].toArray().size(), 1);
+        release->release();
+    }
+
+    void customReadersRotateIndependentlyAcrossPools() {
+        CustomModule module(true);
+        QStringList ids;
+        for (int i = 0; i <= 6; ++i) {
+            auto d = module.newDefinition("sensor");
+            d["name"] = QString("Source %1").arg(i);
+            d["interval"] = 1;
+            if (i < 6) {
+                d["source"] = "script";
+                d["command"] = "echo fixture";
+            } else {
+                d["source"] = "process";
+                d["target"] = "fixture";
+                d["property"] = "exists";
+            }
+            const auto result = module.save(d);
+            QVERIFY2(!result.contains("error"), qPrintable(result["error"].toString()));
+            ids.append(d["id"].toString());
+        }
+        module.setEnabled(true);
+        module.testReader = [](const QJsonObject &) { return QJsonObject{{"ok", true}, {"value", true}}; };
+        for (int turn = 0; turn < 6; ++turn) {
+            for (const auto &id : ids)
+                module.states[id].next = 0;
+            module.schedule();
+            // All six scripts compete for two workers. The unrelated final
+            // process is also eligible on every pass and gets its own slot.
+            for (int i = 0; i < 6; ++i)
+                QCOMPARE(module.states[ids[i]].running, i / 2 == turn % 3);
+            QVERIFY(module.states[ids.last()].running);
+            QTRY_VERIFY(std::none_of(module.states.cbegin(), module.states.cend(),
+                                     [](const auto &state) { return state.running; }));
+        }
+        for (const auto &id : ids)
+            QVERIFY(module.states[id].result["ok"].toBool());
+    }
+
+    void customSampleExpiryRespectsExecutionBudget() {
+        CustomModule module(true);
+        auto d = module.newDefinition("sensor");
+        d["name"] = "Late admission";
+        d["source"] = "file";
+        d["target"] = "fixture";
+        d["property"] = "exists";
+        d["timeout"] = 10;
+        QVERIFY(!module.save(d).contains("error"));
+        module.setEnabled(true);
+        const auto gate = std::make_shared<QSemaphore>();
+        const auto guard = qScopeGuard([gate] { gate->release(10); });
+        module.testReader = [gate](const QJsonObject &) {
+            gate->tryAcquire(1, 10000);
+            return QJsonObject{{"ok", true}, {"value", true}};
+        };
+        auto &state = module.states[d["id"].toString()];
+        for (bool overrun : {false, true}) {
+            state.next = 0;
+            state.deadline = module.pollClock.elapsed() + 10000;
+            state.result = {{"ok", true}, {"value", false}};
+            module.schedule();
+            QVERIFY(state.running);
+            // The previous sample expires during a new read. Only expire
+            // the execution deadline for the genuine timeout control.
+            state.deadline = -1;
+            if (overrun)
+                state.finishBy = -1;
+            module.schedule();
+            QVERIFY(!state.result["ok"].toBool());
+            QCOMPARE(state.timedOut, overrun);
+            gate->release();
+            QTRY_VERIFY(!state.running);
+            QCOMPARE(state.result["ok"].toBool(), !overrun);
+            QCOMPARE(state.failures, overrun ? 1 : 0);
+        }
+        // Simulate a busy event loop. The read finishes on time, but the
+        // worker's callback is delivered after the deadline.
+        state.next = 0;
+        gate->release();
+        module.schedule();
+        auto finished = std::make_shared<QSemaphore>();
+        module.fileCounterReaders[0]->post([finished] { finished->release(); });
+        QVERIFY(finished->tryAcquire(1, 5000));
+        state.finishBy = module.pollClock.elapsed() + 1;
+        QTest::qSleep(5);
+        module.schedule();
+        QVERIFY(state.timedOut);
+        QTRY_VERIFY(!state.running);
+        QVERIFY(state.result["ok"].toBool());
+        QVERIFY(!state.timedOut);
+    }
+
+    void customPreviewStopsWithoutWaitingForNativeCall() {
+        CustomModule module(true);
+        auto d = module.newDefinition("sensor");
+        d["name"] = "Unresponsive test";
+        d["source"] = "file";
+        d["target"] = "fixture";
+        d["property"] = "exists";
+        const auto gate = std::make_shared<QSemaphore>();
+        const auto guard = qScopeGuard([gate] { gate->release(10); });
+        module.testReader = [gate](const QJsonObject &) {
+            gate->tryAcquire(1, 10000);
+            return QJsonObject{{"ok", true}, {"value", true}};
+        };
+        QSignalSpy changed(&module, &CustomModule::previewChanged);
+        for (bool timeout : {false, true}) {
+            module.test(d);
+            QVERIFY(module.testing());
+            if (timeout) {
+                module.previewTimeout.start(1);
+                QTRY_VERIFY(!module.testing());
+            } else {
+                module.cancelTest();
+                QVERIFY(!module.testing());
+            }
+            QVERIFY(module.previewJob->isRunning());
+            QVERIFY(module.preview()["error"].toString().contains(timeout ? "timed out" : "cancelled"));
+            QVERIFY(!module.save(d).contains("error"));
+            module.test(d);
+            QVERIFY(!module.testing());
+            QVERIFY(module.preview()["error"].toString().contains("still stopping"));
+            const int before = changed.size();
+            gate->release();
+            QTRY_VERIFY(!module.previewJob->isRunning());
+            QCOMPARE(changed.size(), before);
+        }
+        gate->release();
+        module.test(d);
+        QTRY_VERIFY(!module.testing());
+        QVERIFY(module.preview()["ok"].toBool());
+    }
+
+    void optionalWindowsExpiredReadRetriedOnce() {
+        OptionalWindowsSources sources;
+        const auto gate = std::make_shared<QSemaphore>();
+        const auto guard = qScopeGuard([gate] { gate->release(); });
+        const auto calls = std::make_shared<std::atomic_int>(0);
+        sources.requestTimeoutMs = 200;
+        sources.testCollector = [gate, calls](const QString &, const QJsonObject &) {
+            const int n = ++*calls;
+            if (n == 1)
+                gate->tryAcquire(1, 10000);
+            OptionalWindows::Result result;
+            result.rows.append(QJsonObject{{"value", n}});
+            return result;
+        };
+        QSignalSpy readings(&sources, &OptionalWindowsSources::readingsReady);
+        sources.configure({{"windows_updates", true}}, true, true, 500);
+        QTRY_VERIFY(sources.issues().contains("windows_updates"));
+        QTRY_COMPARE(calls->load(), 1);
+        sources.tick();
+        QCOMPARE(calls->load(), 1);
+        sources.requestTimeoutMs = 30000;
+        gate->release();
+        QTRY_VERIFY(!sources.issues().contains("windows_updates"));
+        QCOMPARE(calls->load(), 2);
+        QList<int> seen;
+        for (const auto &event : readings) {
+            if (event[0].toString() == "windows_updates")
+                for (const auto &row : event[1].toJsonArray())
+                    seen.append(row.toObject()["value"].toInt());
+        }
+        QCOMPARE(seen, QList<int>{2});
+        sources.tick();
+        QCOMPARE(calls->load(), 2);
+    }
+
+    void fluxRapidTogglesBoundPendingWorkers() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        const auto port = availableFluxPort();
+        QVERIFY(port);
+        local.setFluxPort(port);
+        local.setModuleEnabled("flux", true);
+        auto entered = std::make_shared<QSemaphore>();
+        auto gate = std::make_shared<QSemaphore>();
+        const auto guard = qScopeGuard([gate] { gate->release(32); });
+        local.fluxProbeOverride = [entered, gate] {
+            entered->release();
+            gate->tryAcquire(1, 10000);
+            return QJsonObject{{"supported", true}, {"running", true}, {"outdoor", 3100}};
+        };
+        local.setFluxExtended(true);
+        QTRY_COMPARE(entered->available(), 1);
+        local.setFluxExtended(false);
+        QVERIFY(local.fluxProbeDraining);
+        local.setFluxExtended(true);
+        QTRY_COMPARE(entered->available(), 2);
+        auto *replacement = local.fluxWorker.get();
+        for (int i = 0; i < 10; ++i) {
+            local.setFluxExtended(false);
+            local.setFluxExtended(true);
+            QCOMPARE(local.fluxWorker.get(), replacement);
+        }
+        QCOMPARE(entered->available(), 2);
+        local.fluxProbeOverride = [] {
+            return QJsonObject{{"supported", false}, {"running", true}, {"status", "Current probe"}};
+        };
+        gate->release(2);
+        QTRY_COMPARE(local.fluxControlsStatus(), QString("Current probe"));
+        QTRY_VERIFY(!local.fluxProbeDraining);
+        QVERIFY(!local.fluxControlsAvailable());
+        QCOMPARE(entered->available(), 2);
+        local.setFluxExtended(false);
+    }
+
+    void trayAddFailureHonoursRetryAndExplorerRestart() {
+        int adds = 0, modifications = 0, deletes = 0;
+        bool accept = false;
+        QString addedTip;
+        NativeSensorIcon icon("fixture", "tray-test", nullptr);
+        icon.notifyShell = [&](DWORD operation, PNOTIFYICONDATAW data) -> BOOL {
+            if (operation == NIM_ADD) {
+                ++adds;
+                addedTip = QString::fromWCharArray(data->szTip);
+                return accept;
+            }
+            if (operation == NIM_MODIFY)
+                ++modifications;
+            if (operation == NIM_DELETE)
+                ++deletes;
+            return TRUE;
+        };
+        QPixmap pixels(16, 16);
+        pixels.fill(Qt::cyan);
+        icon.setIcon(QIcon(pixels));
+        icon.show();
+        QCOMPARE(adds, 1);
+        QVERIFY(icon.retry.isActive());
+        for (int i = 0; i < 30; ++i) {
+            icon.setToolTip(QString::number(i));
+            icon.setIcon(QIcon(pixels));
+            icon.show();
+        }
+        QCOMPARE(adds, 1);
+        QCOMPARE(modifications, 0);
+        icon.retry.start(1);
+        QTRY_COMPARE(adds, 2);
+        QCOMPARE(addedTip, QString("29"));
+        icon.hide();
+        QCOMPARE(deletes, 0);
+        icon.show();
+        QCOMPARE(adds, 3);
+        accept = true;
+        MSG restarted{};
+        restarted.hwnd = icon.hwnd();
+        restarted.message = icon.taskbarCreated;
+        icon.nativeEventFilter({}, &restarted, nullptr);
+        QCOMPARE(adds, 4);
+        QVERIFY(icon.isVisible());
+        QVERIFY(!icon.retry.isActive());
+        icon.setToolTip("Current");
+        QCOMPARE(modifications, 1);
+        icon.hide();
+        QCOMPARE(deletes, 1);
+        QVERIFY(!icon.isVisible());
+    }
+
+    void trayModifyFailureRecovery_data() {
+        QTest::addColumn<QString>("scenario");
+        for (const auto *name : {"dropped", "retained", "hide", "restart", "restart-retained"})
+            QTest::newRow(name) << QString::fromLatin1(name);
+    }
+
+    void trayModifyFailureRecovery() {
+        QFETCH(QString, scenario);
+        int adds = 0, modifications = 0, deletes = 0;
+        bool present = false;
+        QString applied;
+        NativeSensorIcon icon("fixture", "tray-recovery", nullptr);
+        icon.notifyShell = [&](DWORD operation, PNOTIFYICONDATAW data) -> BOOL {
+            if (operation == NIM_ADD) {
+                ++adds;
+                if (present)
+                    return FALSE;
+                present = true;
+            } else if (operation == NIM_MODIFY) {
+                if (++modifications == 1) {
+                    present = scenario != "dropped";
+                    return FALSE;
+                }
+                if (!present)
+                    return FALSE;
+            } else {
+                if (operation == NIM_DELETE) {
+                    ++deletes;
+                    present = false;
+                }
+                return TRUE;
+            }
+            applied = QString::fromWCharArray(data->szTip);
+            return TRUE;
+        };
+        QPixmap pixels(16, 16);
+        pixels.fill(Qt::cyan);
+        icon.setIcon(QIcon(pixels));
+        icon.show();
+        icon.setToolTip("current");
+        QCOMPARE(adds, 2);
+        if (scenario != "dropped") {
+            QVERIFY(!icon.isVisible());
+            QVERIFY(!icon.error().isEmpty());
+            QVERIFY(icon.retry.isActive());
+            icon.setToolTip("latest");
+            icon.show();
+            QCOMPARE(adds, 2);
+            QCOMPARE(modifications, 1);
+            if (scenario.startsWith("restart")) {
+                present = scenario == "restart-retained";
+                MSG restarted{};
+                restarted.hwnd = icon.hwnd();
+                restarted.message = icon.taskbarCreated;
+                icon.nativeEventFilter({}, &restarted, nullptr);
+                QCOMPARE(modifications, 1);
+                QCOMPARE(adds, 3);
+            }
+            if (scenario == "retained" || scenario == "restart-retained") {
+                QVERIFY(icon.retry.isActive());
+                icon.retry.start(1);
+                QTRY_VERIFY(icon.isVisible());
+                QCOMPARE(modifications, 2);
+                QCOMPARE(adds, scenario == "retained" ? 2 : 3);
+            }
+        }
+        if (scenario != "hide") {
+            QVERIFY(icon.isVisible());
+            QVERIFY(icon.error().isEmpty());
+            QVERIFY(!icon.retry.isActive());
+            QCOMPARE(applied, icon.toolTip());
+        }
+        icon.hide();
+        QVERIFY(!icon.retry.isActive());
+        QVERIFY(!present);
+        QCOMPARE(deletes, 1);
+    }
+
+    void slowIconRenderingMakesProgressWithoutReusingOldStyles() {
+        auto entered = std::make_shared<QSemaphore>();
+        auto gate = std::make_shared<QSemaphore>();
+        IconRenderer renderer([entered, gate](const IconRenderer::Request &, int size) {
+            entered->release();
+            gate->tryAcquire(1, 10000);
+            return QImage(size, size, QImage::Format_RGB32);
+        });
+        const auto guard = qScopeGuard([gate] { gate->release(10); });
+        IconRenderer::Request request{"cpu", "0", {}, {16}, false};
+        QVERIFY(!renderer.get(request));
+        for (int n = 1; n <= 3; ++n) {
+            QTRY_COMPARE(entered->available(), n);
+            request.text = QString::number(n);
+            renderer.get(request);
+            gate->release();
+            QTRY_COMPARE(entered->available(), n+1);
+            const auto artwork = renderer.get(request);
+            QVERIFY(artwork.has_value());
+            QCOMPARE(artwork->request.text, QString::number(n-1));
+        }
+        request.style["font"] = "new";
+        QVERIFY(!renderer.get(request));
+        gate->release();
+        QTRY_COMPARE(entered->available(), 5);
+        QVERIFY(!renderer.get(request));
+        gate->release();
+        QTRY_VERIFY(renderer.get(request).has_value());
+        const auto final = renderer.get(request);
+        QCOMPARE(final->request.text, request.text);
+        QCOMPARE(final->request.style, request.style);
+    }
+
+    void beacnDriverSampleRateIndependentOfAppControls() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.saveBeacn(true, false, false);
+        const QString id = "beacn_sample_rate";
+        const QSet<QString> wanted{id};
+        const auto check = [&](bool connected, bool ready, int rate) {
+            local.acceptBeacn({{"connected", connected}, {"ready", ready}, {"sample_rate", rate}});
+            local.selected.insert(id);
+            const auto rows = local.allReadings(&wanted);
+            QCOMPARE(rows.size(), 1);
+            const auto row = rows.first().toObject();
+            const bool available = connected && rate > 0;
+            QCOMPARE(row["available"].toBool(), available);
+            QCOMPARE(row["value"], available ? QJsonValue(rate) : QJsonValue(QJsonValue::Null));
+            const auto published = local.snapshot()["sensors"].toArray();
+            const auto found = std::find_if(published.cbegin(), published.cend(),
+                                            [&](auto value) { return value.toObject()["id"] == id; });
+            QVERIFY(found != published.cend());
+            QCOMPARE((*found).toObject()["value"], row["value"]);
+        };
+        check(true, false, 48000);
+        check(true, true, 44100);
+        check(true, false, 44100);
+        check(true, false, 0);
+        check(false, false, 44100);
+    }
+
+    void beacnInstallationRecoversAfterInitialMiss() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto old = qgetenv("WHAT_BEACN_LOG_DIR");
+        qputenv("WHAT_BEACN_LOG_DIR", dir.path().toUtf8());
+        const auto restore = qScopeGuard([old] {
+            if (old.isNull())
+                qunsetenv("WHAT_BEACN_LOG_DIR");
+            else
+                qputenv("WHAT_BEACN_LOG_DIR", old);
+        });
+        // Simulate the driver and process checks without opening a device or running BEACN.
+        BeacnBackend backend;
+        auto &files = backend.m_installation;
+        const QString missing = "BEACN app was not found.";
+        const auto selected = dir.filePath("BEACN.exe");
+        files = {{"appPath", selected}, {"appValid", false}, {"appVerified", false},
+                 {"driverValid", true}, {"driverVersion", "6.16.0.0"}, {"helperPresent", true},
+                 {"errors", QStringList{missing}}, {"status", missing}};
+        backend.m_connected = true;
+        backend.m_status = "Connected";
+        auto snapshot = [&] { return BeacnModule::readState(&backend); };
+        QVERIFY(!snapshot()["ready"].toBool());
+        QVERIFY(snapshot()["status"].toString().startsWith(missing));
+
+        const QByteArray knownHash("fc95adc04b0f443bd70d067a18e720f79dff8b15b579c294257f1a3dfd43d400");
+        recordCompatibleBeacnApp(files, knownHash, "1.4.2.25");
+        QVERIFY(!snapshot()["ready"].toBool()); // Still waiting for the mixer.
+        backend.m_globalState = {{"valid", true}, {"profilesValid", true}, {"assignmentsValid", true},
+                                 {"autoResetValid", true}, {"lightingValid", true}};
+        const auto recovered = snapshot();
+        QVERIFY(recovered["ready"].toBool());
+        QCOMPARE(recovered["status"].toString(), QString("Connected"));
+        QVERIFY(recovered["compatibility_warning"].toString().isEmpty());
+        const auto installation = recovered["installation"].toMap();
+        QVERIFY(installation["appValid"].toBool());
+        QVERIFY(installation["appVerified"].toBool());
+        QCOMPARE(installation["appPath"].toString(), selected);
+        QCOMPARE(installation["appVersion"].toString(), QString("1.4.2.25"));
+        QCOMPARE(installation["appSha256"].toString(), QString::fromLatin1(knownHash));
+        QCOMPARE(installation["driverVersion"].toString(), QString("6.16.0.0"));
+        QVERIFY(installation["errors"].toStringList().isEmpty());
+        QVERIFY(!installation["status"].toString().contains(missing));
+        const QJsonObject command{{"control", "submix"}, {"value", true}};
+        QVERIFY(BeacnModule::validate(command, recovered["controls"].toList()).isEmpty());
+
+        recordCompatibleBeacnApp(files, QByteArray(64, 'a'), "1.4.2.26");
+        QVERIFY(snapshot()["ready"].toBool());
+        QVERIFY(!files["appVerified"].toBool());
+        QVERIFY(snapshot()["compatibility_warning"].toString().contains("1.4.2.26"));
+        backend.m_globalUncertain = true;
+        QVERIFY(!snapshot()["ready"].toBool());
+        QVERIFY(snapshot()["status"].toString().contains("outcome unknown"));
+        backend.m_globalUncertain = false;
+        files["helperPresent"] = false;
+        QVERIFY(!snapshot()["ready"].toBool());
+        QVERIFY(!BeacnModule::validate(command, snapshot()["controls"].toList()).isEmpty());
+        files["helperPresent"] = true;
+        files["driverValid"] = false;
+        files["status"] = "Driver missing";
+        recordCompatibleBeacnApp(files, knownHash, "1.4.2.25");
+        QVERIFY(!snapshot()["ready"].toBool());
+        QVERIFY(snapshot()["status"].toString().startsWith("Driver missing"));
+    }
+
+    void beacnVerificationCacheRetriesAndResets() {
+        BeacnBackend::NativeCache cache;
+        QVERIFY(cache.beginCheck(17, 123, "fixture", 0));
+        QVERIFY(!cache.verified);
+        QVERIFY(!cache.beginCheck(17, 123, "fixture", 9999));
+        QVERIFY(cache.beginCheck(17, 123, "fixture", 10000));
+        QVERIFY(!cache.verified);
+        cache.verified = true;
+        cache.faders = {123};
+        QVERIFY(!cache.beginCheck(17, 123, "fixture", 20000));
+        QVERIFY(cache.beginCheck(17, 456, "fixture", 20001));
+        QVERIFY(!cache.verified);
+        QVERIFY(cache.faders.isEmpty());
+        QVERIFY(cache.beginCheck(17, 456, "new", 20002));
+        BeacnBackend::NativeCache afterReconnect;
+        QVERIFY(afterReconnect.beginCheck(17, 456, "new", 20003));
+        QVERIFY(!afterReconnect.verified);
+    }
+
+    void beacnDisconnectedDriverBacksOffAndLimitsLogWrites() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto old = qgetenv("WHAT_BEACN_LOG_DIR");
+        qputenv("WHAT_BEACN_LOG_DIR", dir.path().toUtf8());
+        const auto restore = qScopeGuard([old] {
+            if (old.isNull())
+                qunsetenv("WHAT_BEACN_LOG_DIR");
+            else
+                qputenv("WHAT_BEACN_LOG_DIR", old);
+        });
+        BeacnBackend backend;
+        // The device API is a stub. Never connect to the installed driver.
+        std::uint32_t rate = 48000;
+        backend.m_device = &rate;
+        backend.m_api.getCurrentSampleRate = [](void *device, std::uint32_t *out) -> std::uint32_t {
+            *out = *static_cast<std::uint32_t *>(device);
+            return *out ? 0 : 1;
+        };
+        backend.refreshSampleRate();
+        QCOMPARE(backend.sampleRate(), 48000u);
+        rate = 44100;
+        backend.refreshSampleRate();
+        QCOMPARE(backend.sampleRate(), 44100u);
+        rate = 0;
+        backend.refreshSampleRate();
+        QCOMPARE(backend.sampleRate(), 0u);
+        rate = 48000;
+        backend.refreshSampleRate();
+        QCOMPARE(backend.sampleRate(), 48000u);
+        backend.m_device = nullptr;
+        backend.m_verboseLogging = false;
+        backend.m_dllPath = dir.filePath("missing.dll");
+        backend.m_reconnectPending = true;
+        QSignalSpy logs(&backend, &BeacnBackend::logMessage);
+        QVERIFY(backend.m_logFile && backend.m_logFile->isOpen());
+        const auto start = backend.m_logFile->size();
+        int attempts = 0;
+        for (int elapsed = 0; elapsed < 3600000; ) {
+            QVERIFY(!backend.connectDriver());
+            QVERIFY(backend.m_reconnectTimer->isActive());
+            QCOMPARE(backend.m_reconnectTimer->interval(), qMin(60000, 3000 << qMin(attempts, 5)));
+            elapsed += backend.m_reconnectTimer->interval();
+            ++attempts;
+        }
+        QCOMPARE(attempts, 64);
+        QCOMPARE(logs.size(), 1);
+        const auto written = backend.m_logFile->size() - start;
+        qInfo() << "BEACN simulated absent hour" << attempts << "attempts," << written << "log bytes";
+        QVERIFY(written > 0 && written < 1024);
+        backend.m_globalUncertain = true;
+        backend.retryAfterDeviceChange();
+        QCOMPARE(backend.m_reconnectTimer->interval(), 60000);
+        backend.m_globalUncertain = false;
+        backend.retryAfterDeviceChange();
+        QCOMPARE(backend.m_reconnectTimer->interval(), 750);
+        QVERIFY(!backend.connectDriver());
+        QCOMPARE(backend.m_reconnectTimer->interval(), 60000);
+        QCOMPARE(logs.size(), 1);
+        backend.disconnectDriver();
+        backend.retryAfterDeviceChange();
+        QVERIFY(!backend.m_reconnectTimer->isActive());
+        QCOMPARE(backend.m_retryDelay, 3000);
+        QVERIFY(!backend.m_reconnectPending);
+    }
+
+    void beacnDeviceArrivalCoalescesWithoutWindowsCollection() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.settings.setValue("modules/windows/enabled", false);
+        QVERIFY(!local.moduleEnabled("windows"));
+        auto &module = local.beacnModule;
+        MSG event{};
+        event.message = WM_DEVICECHANGE;
+        event.wParam = DBT_DEVICEARRIVAL;
+        local.nativeEventFilter({}, &event, nullptr);
+        QVERIFY(!module.lastDeviceNotice.isValid());
+        module.enabled = true; // Retain the test worker without a real driver.
+        local.nativeEventFilter({}, &event, nullptr);
+        QVERIFY(module.lastDeviceNotice.isValid());
+        const auto first = module.lastDeviceNotice;
+        event.wParam = DBT_DEVNODES_CHANGED;
+        local.nativeEventFilter({}, &event, nullptr);
+        QVERIFY(module.deferredDeviceNotice->isActive());
+        const auto scheduled = module.deferredDeviceNotice->id();
+        for (int i = 0; i < 100; ++i)
+            local.nativeEventFilter({}, &event, nullptr);
+        QVERIFY(module.lastDeviceNotice == first);
+        QCOMPARE(module.deferredDeviceNotice->id(), scheduled);
+        // The driver becomes ready after the early retry. Expire the cooldown
+        // and deliver its pending notice without waiting five real seconds.
+        module.lastDeviceNotice.invalidate();
+        module.deferredDeviceNotice->start(1);
+        QTRY_VERIFY(module.lastDeviceNotice.isValid());
+        QVERIFY(!module.deferredDeviceNotice->isActive());
+        event.wParam = DBT_DEVICEARRIVAL;
+        local.nativeEventFilter({}, &event, nullptr);
+        QVERIFY(module.deferredDeviceNotice->isActive());
+        module.configure(false, {}, {});
+        QVERIFY(!module.lastDeviceNotice.isValid());
+        QVERIFY(!module.deferredDeviceNotice->isActive());
+    }
+
     void beacnNativeSourceSupport() {
         for (int source : {0, 1, 2, 3, 4, 7})
             QVERIFY(BeacnBackend::nativeSourceType(source) >= 0);
         for (int source : {-1, 5, 6, 8})
             QCOMPARE(BeacnBackend::nativeSourceType(source), -1);
+    }
+
+    void beacnDiscoverySleepsWithValidObjectsAndBacksOffOnFailure() {
+        BeacnBackend::NativeScanSchedule schedule;
+        int scans = 0;
+        for (qint64 now = 1000; now <= 3600000; now += 1000) {
+            if (schedule.due(true, now))
+                ++scans;
+        }
+        QCOMPARE(scans, 0);
+        QVERIFY(schedule.due(false, 3601000));
+        schedule.completed(3601000);
+        QVERIFY(!schedule.due(false, 3605999));
+        QVERIFY(schedule.due(false, 3606000));
+        schedule.completed(3606000);
+        QVERIFY(!schedule.due(false, 3615999));
+        for (qint64 now = 3616000; now <= 7200000; now += 1000) {
+            if (schedule.due(false, now)) {
+                ++scans;
+                schedule.completed(now);
+            }
+        }
+        QVERIFY(scans <= 17);
+        QVERIFY(!schedule.due(true, 7200000));
+        QVERIFY(schedule.due(false, 7201000));
     }
 
     void beacnValidationAndPermissionIsolation() {
@@ -3414,10 +5323,14 @@ private slots:
         state["status"] = "BEACN device disconnected";
         local.acceptBeacn(state);
         QTRY_VERIFY(!volume->isEnabled());
+        window->setProperty("previewPage", 5);
+        QTRY_VERIFY(item("beacnConnectionStatus")->isVisible());
         QTRY_COMPARE(item("beacnConnectionStatus")->property("text").toString(), QString("Needs Attention"));
         local.setModuleEnabled("beacn", false);
-        QTRY_VERIFY(!item("beacnFilter")->isVisible());
         QTRY_COMPARE(item("beacnConnectionStatus")->property("text").toString(), QString("Disabled"));
+        window->setProperty("previewPage", 1);
+        QTRY_VERIFY(item("sensorsPage")->isVisible());
+        QTRY_VERIFY(!item("beacnFilter")->isVisible());
         QVERIFY2(bindingWarnings.isEmpty(), qPrintable(bindingWarnings.join('\n')));
     }
 
@@ -3474,6 +5387,256 @@ private slots:
         put(object, 0, quint64(base + BeacnLayout::FaderTable));
         put(object, BeacnLayout::FaderData, quint64(1));
         QVERIFY(!valid()); // Freed/unreadable model cannot be dispatched.
+    }
+
+    void qmlVoicemeeterChannelControls() {
+        QQmlApplicationEngine engine;
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        engine.loadData(R"QML(
+            import QtQuick
+            import QtQuick.Window
+            import "modules"
+            Window {
+                width: 620; height: 540; visible: true
+                QtObject {
+                    id: mixer
+                    objectName: "mixerFixture"
+                    property var info: ({})
+                    property var voicemeeter: ({
+                        enabled:true, connected:true, edition:"Banana", version:"2.1.3.0",
+                        capabilities:["level"],
+                        channels:[{id:"strip_0",name:"Microphone",gain:-9,muted:false,level:-21},
+                                  {id:"bus_1",name:"Headphones",gain:-5,muted:false,level:-35,controls:[
+                                      {id:"eq",name:"Equalizer",type:"switch",value:false},
+                                      {id:"limit",name:"Limiter",type:"number",min:-20,max:12,step:1,value:0}]}]
+                    })
+                    property var sent: []
+                    property string watched: ""
+                    function watchVoicemeeterMeter(viewer, channelId) { watched = channelId; }
+                    signal voicemeeterMeterSample(string channelId, double level)
+                    signal localVoicemeeterFinished(string channel, string parameter, bool ok, string message)
+                    function voicemeeterCommand(args) { sent = sent.concat([args]); }
+                    function reply(ok) {
+                        const last = sent[sent.length - 1];
+                        localVoicemeeterFinished(last.channel, last.parameter, ok, ok ? "" : "Refused");
+                    }
+                    function readback(gainValue, muted) {
+                        const rows = voicemeeter.channels.slice();
+                        rows[1] = Object.assign({}, rows[1], {gain:gainValue, muted:muted});
+                        voicemeeter = Object.assign({}, voicemeeter, {channels:rows});
+                    }
+                }
+                VoicemeeterSettings { anchors.fill: parent; controller: mixer; collapsed: false }
+            }
+        )QML", QUrl("qrc:/qml/voicemeeter-fixture.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window && QTest::qWaitForWindowExposed(window));
+        auto *card = window->findChild<QQuickItem *>("voicemeeterModuleCard");
+        auto *selector = window->findChild<QQuickItem *>("voicemeeterChannel");
+        auto *gain = window->findChild<QQuickItem *>("voicemeeterGain");
+        auto *mute = window->findChild<QQuickItem *>("voicemeeterMute");
+        auto *mixer = window->findChild<QObject *>("mixerFixture");
+        QVERIFY(card && selector && gain && mute && mixer);
+        QTRY_VERIFY(card->isVisible() && gain->isVisible() && gain->width() > 100);
+        auto sent = [&] { return mixer->property("sent").value<QJSValue>().toVariant().toList(); };
+        auto reply = [&](bool ok) { return QMetaObject::invokeMethod(mixer, "reply", Q_ARG(QVariant, ok)); };
+        auto readback = [&](double level, bool muted) {
+            return QMetaObject::invokeMethod(mixer, "readback", Q_ARG(QVariant, level), Q_ARG(QVariant, muted));
+        };
+        auto pos = [](QQuickItem *item, qreal fraction) {
+            return item->mapToScene(QPointF(item->width() * fraction, item->height() / 2)).toPoint();
+        };
+
+        QCOMPARE(selector->property("currentText").toString(), "Microphone");
+        QTRY_COMPARE(mixer->property("watched").toString(), "strip_0");
+        selector->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Down);
+        QTRY_COMPARE(selector->property("currentText").toString(), "Headphones");
+        QTRY_COMPARE(mixer->property("watched").toString(), "bus_1");
+        auto *meter = window->findChild<QQuickItem *>("voicemeeterSignal");
+        QVERIFY(meter);
+        QVERIFY(QMetaObject::invokeMethod(mixer, "voicemeeterMeterSample", Q_ARG(QString, "strip_0"), Q_ARG(double, -4.0)));
+        QCOMPARE(meter->property("text").toString(), "-35.0 dBFS");
+        QVERIFY(QMetaObject::invokeMethod(mixer, "voicemeeterMeterSample", Q_ARG(QString, "bus_1"), Q_ARG(double, -6.0)));
+        QCOMPARE(meter->property("text").toString(), "-6.0 dBFS");
+        QVERIFY(QMetaObject::invokeMethod(mixer, "voicemeeterMeterSample", Q_ARG(QString, "bus_1"), Q_ARG(double, qQNaN())));
+        QVERIFY(!meter->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(mixer, "voicemeeterMeterSample", Q_ARG(QString, "bus_1"), Q_ARG(double, -6.0)));
+        QVERIFY(meter->isVisible());
+        QCOMPARE(gain->property("value").toDouble(), -5.0);
+        QCOMPARE(sent().size(), 0);
+
+        QTest::mousePress(window, Qt::LeftButton, {}, pos(gain, 0.6));
+        QVERIFY(gain->property("pressed").toBool());
+        QTest::mouseMove(window, pos(gain, 0.4));
+        QVERIFY(readback(-4, false));
+        QCOMPARE(sent().size(), 0);
+        QTest::mouseRelease(window, Qt::LeftButton, {}, pos(gain, 0.4));
+        QTRY_COMPARE(sent().size(), 1);
+        const auto dragged = sent().last().toMap();
+        QCOMPARE(dragged["channel"].toString(), "bus_1");
+        QCOMPARE(dragged["parameter"].toString(), "gain");
+        const double target = dragged["value"].toDouble();
+        QVERIFY(target < -20 && target > -45);
+        QVERIFY(reply(true));
+        QCOMPARE(gain->property("value").toDouble(), target);
+        QVERIFY(readback(target, false));
+        QTRY_COMPARE(gain->property("value").toDouble(), target);
+
+        gain->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Right);
+        QTRY_COMPARE(sent().size(), 2);
+        const auto keyboard = sent().last().toMap();
+        QCOMPARE(keyboard["channel"].toString(), "bus_1");
+        QCOMPARE(keyboard["value"].toDouble(), qRound((target + 0.1) * 10) / 10.0);
+        QVERIFY(reply(false));
+        QTRY_COMPARE(gain->property("value").toDouble(), target);
+        QCOMPARE(card->property("message").toString(), "Refused");
+
+        QTest::mouseClick(window, Qt::LeftButton, {}, pos(mute, 0.5));
+        QTRY_COMPARE(sent().size(), 3);
+        const auto muted = sent().last().toMap();
+        QCOMPARE(muted["channel"].toString(), "bus_1");
+        QCOMPARE(muted["parameter"].toString(), "mute");
+        QCOMPARE(muted["value"].toBool(), true);
+        QVERIFY(reply(false));
+        QTRY_VERIFY(!mute->property("checked").toBool());
+        QTest::mouseClick(window, Qt::LeftButton, {}, pos(mute, 0.5));
+        QTRY_COMPARE(sent().size(), 4);
+        QVERIFY(reply(true));
+        QVERIFY(mute->property("checked").toBool());
+        QVERIFY(readback(target, true));
+        QTRY_VERIFY(mute->property("checked").toBool());
+        QVERIFY(readback(-13, false));
+        QTRY_COMPARE(gain->property("value").toDouble(), -13.0);
+        QTRY_VERIFY(!mute->property("checked").toBool());
+        QCOMPARE(sent().size(), 4);
+        auto *limiter = window->findChild<QQuickItem *>("voicemeeterSettingValue");
+        QVERIFY(limiter && limiter->isVisible());
+        limiter->forceActiveFocus();
+        QTest::keyClick(window, Qt::Key_Left);
+        QTRY_COMPARE(sent().size(), 5);
+        QCOMPARE(sent().last().toMap()["parameter"].toString(), "limit");
+        QCOMPARE(sent().last().toMap()["value"].toInt(), -1);
+        QVERIFY(reply(true));
+        QCOMPARE(limiter->property("value").toInt(), -1);
+        card->setProperty("collapsed", true);
+        QTRY_COMPARE(mixer->property("watched").toString(), "");
+        QVERIFY2(warnings.isEmpty(), warnings.isEmpty() ? "" : qPrintable(warnings.first().first().value<QList<QQmlError>>().first().toString()));
+    }
+
+    void qmlVoicemeeterAdvancedTools() {
+        QQmlApplicationEngine engine;
+        QSignalSpy warnings(&engine, &QQmlEngine::warnings);
+        engine.loadData(R"QML(
+            import QtQuick
+            import QtQuick.Window
+            import "modules"
+            Window {
+                visible: true; width: 580; height: 780
+                QtObject {
+                    id: api
+                    signal localVoicemeeterResult(string requestId, bool ok, var result, string error)
+                    function voicemeeterCommand(args) {
+                        panel.received = args;
+                        localVoicemeeterResult("another-request", false, null, "wrong request");
+                        if (args.op === "devices")
+                            localVoicemeeterResult(args.request_id, true, [{direction:"output",type:3,name:"Headphones",hardware_id:"id",index:0}], "");
+                        else localVoicemeeterResult(args.request_id, true, args.value ?? 0, "");
+                    }
+                }
+                VoicemeeterTools {
+                    id: panel; objectName: "mixerTools"; width: parent.width
+                    controller: api
+                    mixer: ({connected: true, edition: "Potato", version: "3.1.3.0", capabilities:
+                        ["get","set","set_string","script","devices","level","midi","midi_send","macro_get",
+                         "macro_set","macro_dirty","launch","custom_button","custom_events","audio_start","audio_status","audio_gain","audio_stop"]})
+                    channel: ({id:"bus_0",name:"A1"})
+                    property var received: ({})
+                    function choose(op) { chosenOp = op; }
+                    function configure(values) { entries = values; }
+                }
+            }
+        )QML", QUrl("qrc:/qml/voicemeeter-tools-fixture.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window && QTest::qWaitForWindowExposed(window));
+        auto *tools = window->findChild<QQuickItem *>("mixerTools");
+        auto *run = window->findChild<QQuickItem *>("voicemeeterRunTool");
+        auto *assign = window->findChild<QQuickItem *>("voicemeeterAssignDevice");
+        auto *label = window->findChild<QQuickItem *>("voicemeeterToolResult");
+        QVERIFY(tools && run && assign && label);
+        auto click = [&](QQuickItem *item) {
+            QVERIFY(item->isVisible() && item->isEnabled());
+            QTest::mouseClick(window, Qt::LeftButton, {},
+                              item->mapToScene(QPointF(item->width()/2, item->height()/2)).toPoint());
+        };
+        auto choose = [&](QString op) {
+            return QMetaObject::invokeMethod(tools, "choose", Q_ARG(QVariant, op));
+        };
+        auto configure = [&](QVariantMap fields) {
+            return QMetaObject::invokeMethod(tools, "configure", Q_ARG(QVariant, fields));
+        };
+        auto received = [&] { return tools->property("received").value<QJSValue>().toVariant().toMap(); };
+        const QStringList toolsOnPotato{"get", "set", "script", "devices", "level", "midi", "midi_send",
+            "macro_get", "macro_set", "macro_dirty", "launch", "custom_button", "custom_events",
+            "audio_start", "audio_status", "audio_gain", "audio_stop"};
+        for (const auto &op : toolsOnPotato) {
+            QVERIFY(choose(op));
+            QCOMPARE(tools->property("op").toString(), op);
+            QCoreApplication::processEvents();
+            QVERIFY(run->isVisible());
+        }
+        QVERIFY(choose("script"));
+        QVERIFY(configure({{"text", "Strip[0].A1 = 1;\nStrip[0].Gain = -6;"}}));
+        click(run);
+        QCOMPARE(received()["text"].toString(), "Strip[0].A1 = 1;\nStrip[0].Gain = -6;");
+        QVERIFY(choose("audio_start"));
+        auto *stages = visualItem(tools, "voicemeeterTool_mode");
+        QVERIFY(stages && stages->isVisible());
+        const QStringList stageModes{"input", "output", "main", "input_output", "input_main", "output_main", "all"};
+        QCOMPARE(stages->property("count").toInt(), stageModes.size());
+        for (qsizetype index = 0; index < stageModes.size(); ++index) {
+            if (index > 0) {
+                stages->forceActiveFocus();
+                QTest::keyClick(window, Qt::Key_Down);
+            }
+            QTRY_COMPARE(stages->property("currentIndex").toInt(), int(index));
+            click(run);
+            QCOMPARE(received()["mode"].toString(), stageModes[index]);
+        }
+        QVERIFY(choose("midi_send"));
+        QVERIFY(configure({{"bytes", "90 xx 00"}}));
+        QVERIFY(!run->isEnabled());
+        QVERIFY(configure({{"bytes", "90 3c 00"}}));
+        click(run);
+        QCOMPARE(received()["bytes"].toList(), QVariantList({144, 60, 0}));
+        QVERIFY(!received()["request_id"].toString().isEmpty());
+        QVERIFY(choose("macro_set"));
+        QVERIFY(configure({{"index", 7}, {"mode", 4}, {"colour", 3}}));
+        click(run);
+        QCOMPARE(received()["value"].toInt(), 3);
+        QVERIFY(!received().contains("colour"));
+        QVERIFY(choose("set"));
+        QVERIFY(configure({{"name", "Strip[0].Gain"}, {"kind", "number"}, {"value", ""}}));
+        QVERIFY(!run->isEnabled());
+        QVERIFY(configure({{"name", "Strip[0].Gain"}, {"kind", "number"}, {"value", "-3.25"}}));
+        click(run);
+        QCOMPARE(received()["value"].toDouble(), -3.25);
+        QCOMPARE(label->property("text").toString(), "-3.25");
+        QVERIFY(choose("devices"));
+        click(run);
+        QTRY_VERIFY(assign->isVisible() && assign->isEnabled());
+        click(assign);
+        QCOMPARE(received()["op"].toString(), "set");
+        QCOMPARE(received()["name"].toString(), "Bus[0].device.wdm");
+        QCOMPARE(received()["value"].toString(), "Headphones");
+        tools->setProperty("channel", QVariantMap{{"id", "strip_0"}, {"name", "Microphone"}});
+        QTRY_VERIFY(!assign->isEnabled());
+        tools->setProperty("mixer", QVariantMap{{"connected", false}, {"capabilities", QStringList{"get", "launch"}}});
+        QCOMPARE(tools->property("op").toString(), "launch");
+        QCOMPARE(warnings.size(), 0);
     }
 
     void qmlBeacnSliderKeepsLatestEdit() {
@@ -3703,6 +5866,110 @@ private slots:
         QVERIFY(!ConfigurationFile::permission("ui/timing/logo"));
     }
 
+    void configurationRestoresImplicitLocalSharing() {
+        QTemporaryDir dir;
+        QSettings source(dir.filePath("source.yaml"), SettingsStore::format());
+        const QString key = "publishing/win_audio_volume";
+        const QString longestId(512, 'x');
+        const auto longestKey = "publishing/" + longestId;
+        source.setValue("selected", QStringList{"win_audio_volume", "gpu", longestId});
+        source.setValue("publishing/gpu", QVariantMap{{"scope", 3}, {"high", true}, {"decimals", 2}});
+        const auto backup = ConfigurationFile::snapshot(source);
+        QCOMPARE(backup[key].toObject()["scope"].toInt(), 1);
+        QCOMPARE(backup[longestKey].toObject()["scope"].toInt(), 1);
+        QVERIFY(ConfigurationFile::permission(key));
+        for (bool legacy : {false, true}) {
+            QSettings dest(dir.filePath(legacy ? "old.yaml" : "new.yaml"), SettingsStore::format());
+            dest.setValue(key, QVariantMap{{"scope", 2}, {"high", true}, {"decimals", 1}});
+            dest.setValue(longestKey, QVariantMap{{"scope", 2}, {"high", true}, {"decimals", 0}});
+            dest.setValue("publishing/untouched", QVariantMap{{"scope", 2}});
+            auto values = backup;
+            if (legacy) {
+                values.remove(key);
+                values.remove(longestKey);
+            }
+            QVERIFY(ConfigurationFile::write(dest.fileName() + ".import.yaml",
+                                              ConfigurationFile::encode(values)).isEmpty());
+            QVERIFY(ConfigurationFile::applyPending(dest).startsWith("Configuration imported."));
+            dest.sync();
+            QCOMPARE(dest.value(key).toMap()["scope"].toInt(), 1);
+            QCOMPARE(dest.value(longestKey).toMap()["scope"].toInt(), 1);
+            QVERIFY(!dest.value(key).toMap()["high"].toBool());
+            QCOMPARE(dest.value("publishing/gpu").toMap()["scope"].toInt(), 3);
+            QCOMPARE(dest.value("publishing/untouched").toMap()["scope"].toInt(), 2);
+        }
+    }
+
+    void configurationSettingsOnlyLeavesDamagedDesktopAlone() {
+        QTemporaryDir dir;
+        QSettings local(dir.filePath("settings.yaml"), SettingsStore::format());
+        QVERIFY(QDir().mkpath(dir.filePath("desktop/profiles")));
+        QFile damaged(dir.filePath("desktop/profiles/default.yaml"));
+        const QByteArray original("widgets: [");
+        QVERIFY(damaged.open(QIODevice::WriteOnly));
+        QCOMPARE(damaged.write(original), original.size());
+        damaged.close();
+        QString error;
+        ConfigurationFile::snapshot(local, &error);
+        QVERIFY(!error.isEmpty());
+        const auto data = ConfigurationFile::encode({{"ui/animations", false}});
+        QVERIFY(ConfigurationFile::write(local.fileName() + ".import.yaml", data).isEmpty());
+        QVERIFY(ConfigurationFile::applyPending(local).startsWith("Configuration imported."));
+        QVERIFY(!local.value("ui/animations", true).toBool());
+        QVERIFY(damaged.open(QIODevice::ReadOnly));
+        QCOMPARE(damaged.readAll(), original);
+        ConfigurationFile::snapshot(local, &error);
+        QVERIFY(!error.isEmpty());
+    }
+
+    void driveExclusionsRoundTripWithoutCachedCatalogue() {
+        QTemporaryDir from, to;
+        Controller source(from.path(), true);
+        const QString disk = "win_disk_known_connected", percent = "win_disk_known_percent",
+                      added = "win_disk_fresh_connected";
+        source.settings.setValue("sources/auto_drives", true);
+        const QJsonArray rows{row(disk, true, "binary"), row(percent, 40)};
+        source.mergeReadings("windows", rows, 1);
+        QVERIFY(source.selected.contains(disk));
+        QVERIFY(source.selected.contains(percent));
+        source.setSensorEnabled(percent, false);
+        source.setBrowserFilters("", "windows", false, false);
+        source.selectFiltered(false);
+        QVERIFY(!source.selected.contains(disk));
+        QCOMPARE(source.publishingPolicies[disk].toObject()["scope"].toInt(-1), 0);
+        source.setSensorEnabled(disk, true);
+        source.selectSensors("none");
+        source.settings.sync();
+        const auto backup = ConfigurationFile::snapshot(source.settings);
+        QVERIFY(backup["selected"].toArray().isEmpty());
+        for (const auto &id : {disk, percent})
+            QCOMPARE(backup["publishing/" + id].toObject()["scope"].toInt(-1), 0);
+        const auto path = SettingsStore::profilePath(to.path(), true);
+        QVERIFY(ConfigurationFile::write(path + ".import.yaml", ConfigurationFile::encode(backup)).isEmpty());
+        Controller restored(to.path(), true);
+        QVERIFY(restored.settings.value("sensor_selection_restored").toBool());
+        auto next = rows;
+        next.append(row(added, true, "binary"));
+        restored.mergeReadings("windows", next, 1);
+        QVERIFY(!restored.selected.contains(disk));
+        QVERIFY(!restored.selected.contains(percent));
+        QVERIFY(restored.selected.contains(added));
+        restored.setSensorEnabled(disk, true);
+        QCOMPARE(restored.publishingPolicies[disk].toObject()["scope"].toInt(), 1);
+    }
+
+    void restoredExclusionsSurviveDriveRediscovery() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        const QString known = "win_disk_known_connected", fresh = "win_disk_fresh_connected";
+        local.settings.setValue("sensor_selection_restored", true);
+        local.settings.setValue("sources/auto_drives", true);
+        local.publishingPolicies.insert(known, QJsonObject{{"scope", 2}});
+        local.mergeReadings("windows", {row(known, true, "binary"), row(fresh, true, "binary")}, 3);
+        QVERIFY(!local.selected.contains(known));
+        QVERIFY(local.selected.contains(fresh));
+    }
+
     void configurationAppliesOnRestartAndPreservesIdentity() {
         QTemporaryDir dir;
         QSettings profile(dir.filePath("settings.yaml"), SettingsStore::format());
@@ -3738,12 +6005,176 @@ private slots:
         QCOMPARE(profile.value("selected").toStringList(), QStringList{"cpu"});
         QVERIFY(QFile::exists(profile.fileName() + ".before-import"));
         QVERIFY(!QFile::exists(profile.fileName() + ".import.yaml"));
-        QVERIFY(ConfigurationFile::write(profile.fileName() + ".import.yaml", "invalid").isEmpty());
+        QFile damaged(profile.fileName() + ".import.yaml");
+        QVERIFY(damaged.open(QIODevice::WriteOnly));
+        QCOMPARE(damaged.write("invalid"), 7);
+        damaged.close();
         QVERIFY(ConfigurationFile::applyPending(profile).startsWith("Configuration import rejected"));
         QCOMPARE(profile.value("device_id").toString(), QString("keep-device"));
     }
 
+    void largeSavedSensorSelectionsReopen() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("settings.yaml");
+        QStringList ids;
+        for (int i = 0; i < 100001; ++i)
+            ids.append("sensor_" + QString::number(i));
+        {
+            QSettings settings(path, SettingsStore::format());
+            settings.setValue("selected", ids);
+            settings.setValue("favourites", ids);
+            settings.sync();
+            QCOMPARE(settings.status(), QSettings::NoError);
+        }
+        const auto copy = dir.filePath("reopened.yaml");
+        QVERIFY(QFile::copy(path, copy));
+        QSettings reopened(copy, SettingsStore::format());
+        QCOMPARE(reopened.value("selected").toStringList(), ids);
+        QCOMPARE(reopened.value("favourites").toStringList(), ids);
+        QCOMPARE(reopened.status(), QSettings::NoError);
+    }
+
+    void largePublishingPolicyMergeRoundTrips() {
+        QTemporaryDir dir, restored;
+        QSettings settings(dir.filePath("settings.yaml"), SettingsStore::format());
+        const auto pending = settings.fileName() + ".import.yaml";
+        const QJsonObject policy{{"scope", 1}, {"high", false}, {"decimals", -1}};
+        QJsonObject first, second;
+        for (int i = 0; i < 5501; ++i) {
+            first.insert("publishing/a" + QString::number(i), policy);
+            second.insert("publishing/b" + QString::number(i), policy);
+        }
+        QVERIFY(ConfigurationFile::write(pending, ConfigurationFile::encode(first)).isEmpty());
+        QVERIFY(ConfigurationFile::applyPending(settings).startsWith("Configuration imported."));
+        QVERIFY(ConfigurationFile::write(pending, ConfigurationFile::encode(second)).isEmpty());
+        QVERIFY(ConfigurationFile::applyPending(settings).startsWith("Configuration imported."));
+        for (auto it = second.begin(); it != second.end(); ++it)
+            first.insert(it.key(), it.value());
+        QString error;
+        const auto backup = ConfigurationFile::snapshot(settings, &error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QCOMPARE(backup, first);
+        QSettings fresh(restored.filePath("settings.yaml"), SettingsStore::format());
+        QVERIFY(ConfigurationFile::write(fresh.fileName() + ".import.yaml", ConfigurationFile::encode(backup)).isEmpty());
+        QVERIFY(ConfigurationFile::applyPending(fresh).startsWith("Configuration imported."));
+        QCOMPARE(ConfigurationFile::snapshot(fresh), backup);
+    }
+
+    void windowedDesktopGeometrySurvivesProductionSettingsWrites() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("settings.yaml");
+        QVariantList expected;
+        {
+            QSettings settings(path, SettingsStore::format());
+            WhatDesktop desktop(settings, dir.path(), true);
+            desktop.setWindowed(true);
+            desktop.setEnabled(true);
+            QVERIFY2(desktop.window(), qPrintable(desktop.lastError()));
+            auto rect = desktop.window()->geometry();
+            expected = {rect.x(), rect.y(), rect.width(), rect.height()};
+            QVERIFY(desktop.open(false));
+            QCOMPARE(settings.value("modules/desktop/window_geometry").toList(), expected);
+            QVERIFY(desktop.open(true));
+            rect = desktop.window()->geometry();
+            expected = {rect.x(), rect.y(), rect.width(), rect.height()};
+            desktop.shutdown();
+            settings.setValue("ui/animations", false);
+            settings.sync();
+            QCOMPARE(settings.status(), QSettings::NoError);
+        }
+        QSettings reopened(path, SettingsStore::format());
+        QCOMPARE(reopened.value("modules/desktop/window_geometry").toList().size(), 4);
+        const auto actual = reopened.value("modules/desktop/window_geometry").toList();
+        for (int i = 0; i < actual.size(); ++i)
+            QCOMPARE(actual[i].toInt(), expected[i].toInt());
+        QVERIFY(reopened.contains("ui/animations"));
+        QVERIFY(!reopened.value("ui/animations").toBool());
+    }
+
+    void firstLaunchRestoresBooleanBrowserFilters() {
+        QTemporaryDir dir;
+        const auto path = SettingsStore::profilePath(dir.path(), true);
+        QSettings profile(path, SettingsStore::format());
+        profile.setValue("service_enabled", false);
+        profile.setValue("sources/hwinfo", false);
+        profile.setValue("modules/windows/enabled", false);
+        profile.setValue("browser/favourites", QString("false"));
+        profile.sync();
+        const QJsonObject values{{"browser/selected", true}, {"browser/favourites", true}, {"browser/unshared", true}};
+        QVERIFY(ConfigurationFile::write(path + ".import.yaml", ConfigurationFile::encode(values)).isEmpty());
+        Controller local(dir.path(), true);
+        const auto restored = local.browserFilters();
+        QVERIFY(restored["selected"].toBool());
+        QVERIFY(restored["favourites"].toBool());
+        QVERIFY(restored["unshared"].toBool());
+    }
+
+    void importedSelectionSurvivesFirstModuleSample_data() {
+        QTest::addColumn<bool>("restoreSelection");
+        QTest::newRow("restore-explicit-empty-selection") << true;
+        QTest::newRow("retain-defaults-without-selection") << false;
+    }
+
+    void importedSelectionSurvivesFirstModuleSample() {
+        if (!Architecture::moduleAvailable("nvidia"))
+            QSKIP("NVIDIA readings require the x64 module.");
+        QFETCH(bool, restoreSelection);
+        QTemporaryDir dir;
+        const auto path = SettingsStore::profilePath(dir.path(), true);
+        QSettings profile(path, SettingsStore::format());
+        profile.setValue("service_enabled", false);
+        profile.setValue("sources/hwinfo", false);
+        profile.setValue("modules/windows/enabled", false);
+        profile.sync();
+        QJsonObject imported{{"modules/nvidia/enabled", true}};
+        if (restoreSelection)
+            imported["selected"] = QJsonArray{};
+        QVERIFY(ConfigurationFile::write(path + ".import.yaml", ConfigurationFile::encode(imported)).isEmpty());
+        Controller local(dir.path(), true);
+        const QString id = "nvidia_fixture_temperature";
+        auto reading = row(id, 42);
+        reading["recommended"] = true;
+        QVERIFY(!local.selected.contains(id));
+        local.acceptNvidia({{"connected", true}, {"readings", QJsonArray{reading}}});
+        QCOMPARE(local.selected.contains(id), !restoreSelection);
+        QCOMPARE(local.settings.value("selected").toStringList().contains(id), !restoreSelection);
+        const auto frame = PublishingPolicy{}.apply(local.snapshot(), false, 0);
+        bool shared = false;
+        for (const auto &sensor : frame["sensors"].toArray())
+            shared |= sensor.toObject()["id"].toString() == id;
+        QCOMPARE(shared, !restoreSelection);
+    }
+
+    void configurationRejectsShortReads() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("settings.yaml");
+        const auto yaml = ConfigurationFile::encode({{"ui/animations", true}});
+        QVERIFY(ConfigurationFile::write(path, yaml).isEmpty());
+        // Even a syntactically complete YAML prefix must not become a backup.
+        struct ShortFile : QFile {
+            using QFile::QFile;
+            qint64 size() const override { return QFile::size() + 1; }
+        };
+        ShortFile partial(path);
+        QByteArray data("previous");
+        QVERIFY(!ConfigurationFile::readComplete(partial, data).isEmpty());
+        QVERIFY(data.isEmpty());
+        QFile complete(path);
+        QCOMPARE(ConfigurationFile::readComplete(complete, data), QString());
+        QCOMPARE(data, yaml);
+        QFile tooLarge(path);
+        QVERIFY(!ConfigurationFile::readComplete(tooLarge, data, yaml.size() - 1).isEmpty());
+        QVERIFY(data.isEmpty());
+    }
+
+    void configurationIncludesAllDesktopProfiles_data() {
+        QTest::addColumn<int>("profileCount");
+        QTest::newRow("large-layout") << 3;
+        QTest::newRow("many-small-layouts") << 257;
+    }
+
     void configurationIncludesAllDesktopProfiles() {
+        QFETCH(int, profileCount);
         QTemporaryDir dir, imported;
         QSettings profile(dir.filePath("settings.yaml"), SettingsStore::format());
         profile.setValue("ui/animations", true);
@@ -3751,8 +6182,14 @@ private slots:
             DesktopBackend desktop(nullptr, dir.filePath("desktop"));
             const QVariantMap document{{"profile", QVariantMap{{"name", "Work"}, {"version", 1}}},
                 {"settings", QVariantMap{{"board.gridSize", 40}}}, {"widgets", QVariantList{}}};
-            QVERIFY(desktop.saveProfile("Work", document));
+            auto large = document;
+            if (profileCount == 3)
+                large["settings"] = QVariantMap{{"board.large", QString(4 * 1024 * 1024, 'x')}};
+            QVERIFY(desktop.saveProfile("Work", large));
             QVERIFY(desktop.saveProfile("Gaming", document));
+            // The backend already created the default layout.
+            for (int i = 3; i < profileCount; ++i)
+                QVERIFY(desktop.saveProfile(QStringLiteral("Layout %1").arg(i), document));
             QVERIFY(desktop.saveSetting("profile.current", "Gaming"));
             QVERIFY(desktop.saveSetting("profile.default", "Work"));
             QVERIFY(desktop.flushPendingWrites());
@@ -3761,7 +6198,7 @@ private slots:
         const auto original = ConfigurationFile::snapshot(profile, &error);
         QVERIFY2(error.isEmpty(), qPrintable(error));
         QVERIFY(original.contains("desktop/profiles"));
-        QCOMPARE(original["desktop/profiles"].toObject()["profiles"].toArray().size(), 3);
+        QCOMPARE(original["desktop/profiles"].toObject()["profiles"].toArray().size(), profileCount);
         const auto decoded = ConfigurationFile::decode(ConfigurationFile::encode(original));
         QVERIFY2(decoded.error.isEmpty(), qPrintable(decoded.error));
         QCOMPARE(decoded.values, original);
@@ -3776,6 +6213,45 @@ private slots:
         QVERIFY(!destination.contains("desktop/profiles"));
         QCOMPARE(DesktopArchive::capture(imported.filePath("desktop"), error), original["desktop/profiles"].toObject());
         QCOMPARE(QDir(imported.path()).entryList({"desktop.before-import-*"}, QDir::Dirs).size(), 1);
+        auto invalid = original["desktop/profiles"].toObject();
+        auto profiles = invalid["profiles"].toArray();
+        profiles.append(profiles.at(0));
+        invalid["profiles"] = profiles;
+        QVERIFY(!DesktopArchive::valid(invalid));
+    }
+
+    void configurationImportResolvesTheDefaultAgainstRetainedHomes() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        auto a = local.settings.value("connections/installations").toList().value(0).toMap();
+        QVERIFY(!a.isEmpty());
+        a["id"] = QString(32, 'a');
+        auto b = a;
+        b["id"] = QString(32, 'b');
+        const QVariantList homes{a, b};
+        local.settings.setValue("connections/installations", homes);
+        local.settings.setValue("connections/default_installation", b["id"]);
+        auto backup = ConfigurationFile::snapshot(local.settings);
+        auto foreign = backup["connections/installations"].toArray().first().toObject();
+        foreign["id"] = QString(32, 'c');
+        backup["connections/installations"] = QJsonArray{foreign};
+        backup["connections/default_installation"] = foreign["id"];
+        const auto apply = [&](bool includeHomes) {
+            local.configurationDraft = backup;
+            QSignalSpy finished(&local, &Controller::configurationResult);
+            local.stageConfiguration(includeHomes);
+            QTRY_COMPARE(finished.size(), 1);
+            QVERIFY(ConfigurationFile::applyPending(local.settings).startsWith("Configuration imported."));
+        };
+        apply(false);
+        QCOMPARE(local.settings.value("connections/installations").toList(), homes);
+        QCOMPARE(local.defaultInstallationId(), b["id"].toString());
+        backup["connections/default_installation"] = a["id"].toString();
+        apply(false);
+        QCOMPARE(local.defaultInstallationId(), a["id"].toString());
+        apply(true); // A is no longer present, so the incoming first home becomes the default.
+        QCOMPARE(local.defaultInstallationId(), foreign["id"].toString());
+        QVERIFY(!local.settings.contains("connections/default_installation"));
     }
 
     void configurationPermissionsRequireOptIn() {
@@ -3812,6 +6288,8 @@ private slots:
         window->show();
         QVERIFY(QTest::qWaitForWindowExposed(window));
         updater.available = "0.8.0-beta.1";
+        window->requestActivate();
+        QVERIFY(QTest::qWaitForWindowActive(window));
         emit updater.changed();
         emit updater.updateAvailable("0.8.0-beta.1");
         auto *dialog = window->findChild<QObject *>("updateAvailablePrompt");
@@ -3820,6 +6298,9 @@ private slots:
         QCOMPARE(dialog->property("title").toString(), QString("Update Available"));
         auto *promptLogo = window->findChild<QQuickItem *>("updatePromptLogo");
         QVERIFY(promptLogo);
+        // Repeated runs can start with the pointer already at the logo's centre.
+        QTest::mouseMove(window, QPoint(2, 2));
+        QTRY_VERIFY(!promptLogo->property("hovered").toBool());
         QTest::mouseMove(
             window,
             promptLogo->mapToScene(QPointF(promptLogo->width() / 2, promptLogo->height() / 2)).toPoint());
@@ -3851,6 +6332,9 @@ private slots:
             QTest::qWait(350);
             QVERIFY(window->grabWindow().save(folder + "/update-dialog.png"));
         }
+        // Rendering works in an inactive window, but Qt only routes Escape to a focused popup.
+        window->requestActivate();
+        QTRY_VERIFY(dialog->property("activeFocus").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!dialog->property("opened").toBool());
         auto *install = window->findChild<QObject *>("installUpdatePrompt");
@@ -3861,6 +6345,8 @@ private slots:
             QTest::qWait(350);
             QVERIFY(window->grabWindow().save(folder + "/install-dialog.png"));
         }
+        window->requestActivate();
+        QTRY_VERIFY(install->property("activeFocus").toBool());
         QTest::keyClick(window, Qt::Key_Escape);
         QTRY_VERIFY(!install->property("opened").toBool());
         window->hide();
@@ -4146,6 +6632,42 @@ private slots:
         QVERIFY(!leaked);
     }
 
+    void stoppedServiceSkipsCapturesAndRestartsWithCurrentState() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        QTRY_VERIFY(!local.snapshotJob.isRunning());
+        QSignalSpy updates(&local, &Controller::changed);
+        for (int i = 0; i < 24; ++i) {
+            local.publish();
+            local.publishEvent({"fixture"});
+            local.publishPolicy();
+            local.dispatchSnapshot();
+        }
+        QVERIFY(updates.count() > 0);
+        QVERIFY(!local.snapshotTimer.isActive());
+        QVERIFY(local.snapshotTasks.isEmpty());
+        QVERIFY(!local.snapshotPending);
+        QVERIFY(!local.snapshotJob.isRunning());
+        QTcpServer unusedPort;
+        QVERIFY(unusedPort.listen(QHostAddress::LocalHost, 0));
+        local.settings.setValue("port", unusedPort.serverPort());
+        QVERIFY(!local.startService());
+        QVERIFY(local.settings.value("service_enabled").toBool());
+        local.publish();
+        local.publishEvent({"fixture"});
+        local.publishPolicy();
+        QVERIFY(!local.snapshotTimer.isActive());
+        QVERIFY(!local.snapshotJob.isRunning());
+        unusedPort.close();
+        QVERIFY(local.startService());
+        QTRY_VERIFY(!local.snapshotJob.isRunning() && local.snapshotTasks.isEmpty());
+        QJsonObject latest;
+        QMetaObject::invokeMethod(local.server.worker, [&] { latest = local.server.worker->latest; },
+                                  Qt::BlockingQueuedConnection);
+        QVERIFY(latest.contains("sensors"));
+    }
+
     void uiSelectionCountsRefreshAfterSelectionAndModuleChanges() {
         QTemporaryDir dir;
         Controller local(dir.path(), true);
@@ -4291,62 +6813,192 @@ private slots:
         QCOMPARE(local.reportedReadingIds.value("coretemp"), QSet<QString>({"core_new"}));
     }
 
-    void preparedReadingsRespectConcurrentCapacityLimit() {
+    void localCataloguePreservesAllReadingsBeyondWireLimit() {
         QTemporaryDir dir;
         Controller local(dir.path(), true);
         ++local.collectionGeneration;
         local.catalog.clear();
         local.selected.clear();
-        for (int n = 0; n < 9989; ++n)
-            local.catalog.insert(QString("filler_%1").arg(n), {{"source", "windows"}, {"value", n}});
+        QStringList ids;
+        for (int n = 0; n < 10020; ++n) {
+            const auto id = QString("filler_%1").arg(n);
+            ids.append(id);
+            local.catalog.insert(id, row(id, n));
+        }
         auto recommended = row("hw_new", 1);
         recommended["name"] = "CPU Package";
         const auto update = local.prepareReadingsUpdate("hwinfo")({recommended});
         local.catalog.insert("win_last_slot", {{"source", "windows"}, {"value", 2}});
         local.settings.setValue("selection_initialized", false);
         local.applyReadingsUpdate("hwinfo", update);
-        QCOMPARE(local.catalog.size(), 9990);
+        QCOMPARE(local.catalog.size(), 10022);
         QVERIFY(local.catalog.contains("win_last_slot"));
-        QVERIFY(!local.catalog.contains("hw_new"));
-        QVERIFY(!local.reportedReadingIds.value("hwinfo").contains("hw_new"));
-        QVERIFY(!local.selected.contains("hw_new"));
+        QVERIFY(local.catalog.contains("hw_new"));
+        QVERIFY(local.reportedReadingIds.value("hwinfo").contains("hw_new"));
+        QVERIFY(local.selected.contains("hw_new"));
+        local.settings.setValue("modules/flux/enabled", true);
+        local.updateFluxReadings();
+        const QSet<QString> standardFlux{"flux_colour_temperature", "flux_relative_brightness", "flux_unit_fade",
+                                         "flux_hue_colour_temperature"};
+        QCOMPARE(local.reportedReadingIds.value("flux"), standardFlux);
+        auto missing = standardFlux;
+        const auto browser = local.captureBrowserInput(true)();
+        for (const auto &value : browser.rows)
+            missing.remove(value.toMap().value("id").toString());
+        QVERIFY(missing.isEmpty());
+        local.settings.setValue("favourites", ids);
+        local.settings.setValue("selected", ids);
+        const auto portable = ConfigurationFile::decode(ConfigurationFile::encode(ConfigurationFile::snapshot(local.settings)));
+        QVERIFY2(portable.error.isEmpty(), qPrintable(portable.error));
+        QCOMPARE(portable.values["selected"].toArray().size(), ids.size());
+        QCOMPARE(portable.values["favourites"].toArray().size(), ids.size());
+        local.persistCatalog();
+        QTRY_VERIFY(!local.metadataJob.isRunning());
+        local.catalog.clear();
+        local.restoreCatalog();
+        QVERIFY(local.catalog.contains(ids.first()));
+        QVERIFY(local.catalog.contains(ids.last()));
+        for (const auto &id : standardFlux)
+            QVERIFY(local.catalog.contains(id));
     }
 
-    void fullCatalogReclaimsOnlyUnconfiguredHistory() {
+    void stableSensorMetadataChangesArePersisted() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        ++local.collectionGeneration;
+        auto sensor = row("fixture_thermometer", 20);
+        sensor["unit"] = "°C";
+        local.mergeReadings("hwinfo", {sensor});
+        const auto revision = local.catalogMetadataRevision;
+        sensor["value"] = 21;
+        local.mergeReadings("hwinfo", {sensor});
+        QCOMPARE(local.catalogMetadataRevision, revision);
+        sensor["value"] = 68;
+        sensor["unit"] = "°F";
+        local.mergeReadings("hwinfo", {sensor});
+        QCOMPARE(local.catalogMetadataRevision, revision + 1);
+        QVERIFY(local.metadataPending);
+        local.persistCatalog();
+        QTRY_VERIFY(!local.metadataJob.isRunning());
+        local.catalog.clear();
+        local.restoreCatalog();
+        const auto saved = local.catalog.value("fixture_thermometer");
+        QCOMPARE(saved["unit"].toString(), "°F");
+        QVERIFY(saved["value"].isNull());
+        QVERIFY(!saved["available"].toBool());
+    }
+
+    void catalogCacheMigrationAndRecovery() {
+        QTemporaryDir dir;
+        const auto file = SettingsStore::profilePath(dir.path(), true);
+        const auto cached = row("win_legacy_reading", 42);
+        {
+            QSettings old(file, SettingsStore::format());
+            old.setValue("catalog", QJsonDocument(QJsonArray{cached}).toJson(QJsonDocument::Compact));
+            old.setValue("selected", QStringList{"win_legacy_reading"});
+            old.sync();
+            QCOMPARE(old.status(), QSettings::NoError);
+        }
+        {
+            Controller local(dir.path(), true);
+            QVERIFY(local.catalog.contains("win_legacy_reading"));
+            QVERIFY(local.catalog.value("win_legacy_reading").value("value").isNull());
+            local.persistCatalog();
+            QTRY_VERIFY(!local.metadataJob.isRunning() && !local.settings.contains("catalog"));
+            QVERIFY(QFile::exists(file + ".catalog.jsonl"));
+        }
+        // A partial cache cannot prevent startup or supply a partial catalogue.
+        QFile partial(file + ".catalog.jsonl");
+        QVERIFY(partial.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QVERIFY(partial.write("{\"version\":1,\"count\":2}\n{\"id\":\"partial_row\"}\n") > 0);
+        partial.close();
+        Controller recovered(dir.path(), true);
+        QVERIFY(!recovered.catalog.contains("partial_row"));
+        QVERIFY(recovered.selected.contains("win_legacy_reading"));
+    }
+
+    void networkHistoryCleanupPreservesConfiguredAndLiveReadings() {
         QTemporaryDir dir;
         Controller local(dir.path(), true);
         ++local.collectionGeneration;
         local.catalog.clear();
-        local.selected = {"keep_share"};
-        local.favourites = {"keep_favourite"};
-        local.publishingPolicies = {{"keep_policy", QJsonObject{{"scope", 1}}}};
+        local.selected = {"win_net_old_share"};
+        local.favourites = {"win_net_old_favourite"};
+        local.publishingPolicies = {{"win_net_old_policy", QJsonObject{{"scope", 1}}},
+                                   {"win_net_old_precision", QJsonObject{{"scope", 0}, {"decimals", 1}}},
+                                   {"win_net_old_fast", QJsonObject{{"scope", 0}, {"high", true}}}};
         QVariantList iconRows;
-        for (const auto &id : {"keep_tray", "keep_taskbar"})
+        for (const auto &id : {"win_net_old_tray", "win_net_old_taskbar"})
             iconRows.append(QVariantMap{{"id", id}, {"name", id}, {"available", false}});
         local.sensorTray->setReadings(iconRows);
-        local.sensorTray->add("keep_tray");
-        local.sensorTray->taskbarIcons()->addSelected({"keep_taskbar"});
-        const QStringList protectedIds{"keep_share", "keep_favourite", "keep_policy", "keep_tray", "keep_taskbar"};
-        for (const auto &id : protectedIds)
+        local.sensorTray->add("win_net_old_tray");
+        local.sensorTray->taskbarIcons()->addSelected({"win_net_old_taskbar"});
+        local.settings.setValue("desktop/local_origins", QVariantMap{{"home", QVariantMap{
+            {"entity", QVariantMap{{"local_reading_id", "win_net_old_widget"}}}}}});
+        const QStringList protectedIds{"win_net_old_share", "win_net_old_favourite", "win_net_old_policy",
+                                       "win_net_old_tray", "win_net_old_taskbar", "win_net_old_widget",
+                                       "win_net_old_precision", "win_net_old_fast", "win_net_wifi_ssid"};
+        for (const auto &id : protectedIds) {
+            if (!local.publishingPolicies.contains(id))
+                local.publishingPolicies.insert(id, QJsonObject{{"scope", 0}});
             local.catalog.insert(id, {{"id", id}, {"source", "windows"}, {"available", false}, {"value", QJsonValue::Null}});
-        local.catalog.insert("old_adapter", {{"source", "windows"}, {"available", false}, {"value", QJsonValue::Null}});
-        for (int n = 0; local.catalog.size() < 9990; ++n)
-            local.catalog.insert(QString("live_%1").arg(n), {{"source", "windows"}, {"value", n}, {"available", true}});
-        local.mergeReadings("hwinfo", {row("new_device", 42)});
-        QVERIFY(local.catalog.contains("new_device"));
-        QVERIFY(!local.catalog.contains("old_adapter"));
-        QCOMPARE(local.catalog.size(), 9990);
-        local.mergeReadings("coretemp", {row("other_device", 45)});
-        QCOMPARE(local.catalogRejected.value("coretemp").value(0), 1);
-        const auto revision = local.catalogMetadataRevision;
-        local.mergeReadings("coretemp", {row("other_device", 46)});
-        QCOMPARE(local.catalogMetadataRevision, revision);
-        local.mergeReadings("hwinfo", {});
-        local.mergeReadings("coretemp", {row("other_device", 47)});
-        QCOMPARE(local.catalogRejected.value("coretemp").value(0), 0);
-        QCOMPARE(local.catalog.value("other_device").value("value").toInt(), 47);
+        }
+        local.catalog.insert("win_net_old_link", row("win_net_old_link", QJsonValue::Null));
+        local.mergeReadings("windows", {row("win_net_wifi_connected", true)}, 1);
+        QVERIFY(local.catalog.contains("win_net_old_link")); // Failed or partial scans cannot purge the cache.
+        local.pruneMissingNetworkReadings();
+        QVERIFY(!local.catalog.contains("win_net_old_link"));
+        QVERIFY(local.catalog.contains("win_net_wifi_connected"));
         for (const auto &id : protectedIds)
             QVERIFY2(local.catalog.contains(id), qPrintable(id));
+        QVERIFY(!local.networkPrunePending);
+        local.setFavourite("win_net_old_favourite", false);
+        QVERIFY(local.networkPrunePending);
+        local.pruneMissingNetworkReadings();
+        QVERIFY(!local.catalog.contains("win_net_old_favourite"));
+        QVERIFY(!local.networkPrunePending);
+        local.mergeReadings("windows", {row("win_net_new_connected", true)}, 1);
+        local.pruneMissingNetworkReadings();
+        QVERIFY(!local.catalog.contains("win_net_wifi_ssid"));
+        QVERIFY(!local.catalog.contains("win_net_wifi_connected"));
+    }
+
+    void disabledNetworkReadingsKeepTheirPolicyAfterRetirement() {
+        QTemporaryDir dir;
+        const auto path = SettingsStore::profilePath(dir.path(), true);
+        const QString id = "win_net_old_download";
+        const auto key = "publishing/" + id;
+        {
+            QSettings profile(path, SettingsStore::format());
+            profile.setValue(key, QVariantMap{{"scope", 0}});
+            profile.setValue("sensor_selection_restored", true);
+            profile.setValue("modules/windows/enabled", false);
+            profile.setValue("sources/hwinfo", false);
+            profile.setValue("service_enabled", false);
+            profile.sync();
+        }
+        {
+            Controller local(dir.path(), true);
+            local.mergeReadings("windows", {row(id, 40)}, 1);
+            local.mergeReadings("windows", {row("win_net_present_connected", true)}, 1);
+            QVERIFY(local.catalog.contains(id));
+            local.pruneMissingNetworkReadings();
+            QVERIFY(!local.catalog.contains(id));
+            QVERIFY(local.settings.contains(key));
+            local.persistCatalog();
+            QTRY_VERIFY(!local.metadataJob.isRunning());
+        }
+        Controller reopened(dir.path(), true);
+        QVERIFY(!reopened.catalog.contains(id));
+        QVERIFY(reopened.publishingPolicies.contains(id));
+        QCOMPARE(reopened.publishingPolicies.value(id).toObject().value("scope").toInt(-1), 0);
+        reopened.mergeReadings("windows", {row(id, 42)}, 1);
+        QVERIFY(reopened.catalog.contains(id));
+        QVERIFY(!reopened.selected.contains(id));
+        const auto frame = reopened.snapshot();
+        QVERIFY(!frame.value("selected_sensor_ids").toArray().contains(id));
+        for (const auto &sensor : frame.value("sensors").toArray())
+            QVERIFY(sensor.toObject().value("id").toString() != id);
     }
 
     void reconnectionsAreCountedPerInstallation() {
@@ -4374,6 +7026,31 @@ private slots:
         local.sampleTimer.setInterval(1000);
         QVERIFY(!local.collectionReadingFresh(30000, 30000));
         QVERIFY(local.collectionReadingFresh(30000, 45000));
+    }
+
+    void collectionTimestampsIncludeDeliveryDelay() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.sampleTimer.stop();
+        local.windowsJobsTimer.stop();
+        const auto dispatched = Controller::sampleStart();
+        // Hold delivery briefly without a real driver stall or a timeout-length sleep.
+        QTest::qSleep(5);
+        QTRY_VERIFY_WITH_TIMEOUT(!local.windowsJob.isRunning() && !local.inventoryJob.isRunning() &&
+                                     !local.slowJob.isRunning() && !local.mediaJob.isRunning(), 15000);
+        QVERIFY(local.windowsClock.isValid());
+        QVERIFY(local.windowsClock.msecsSinceReference() <= dispatched.msecsSinceReference());
+        QVERIFY(local.inventoryClock.isValid() && local.inventoryClock == local.inventorySchedule);
+        QVERIFY(local.mediaClock.isValid() && local.mediaClock == local.mediaSchedule);
+        QVERIFY(local.windowsSlowClock.isValid() && local.windowsSlowClock == local.slowSchedule);
+        local.acceptNvidia({{"connected", true}}, dispatched);
+        local.acceptCoreTemp({{"connected", true}}, dispatched);
+        local.acceptIcue({{"connected", true}}, dispatched);
+        local.acceptIcueAutomation({{"connected", true}}, dispatched);
+        QVERIFY(local.nvidiaClock == dispatched);
+        QVERIFY(local.coretempClock == dispatched);
+        QVERIFY(local.icueClock == dispatched);
+        QVERIFY(local.automationClock == dispatched);
     }
 
     void sensorValueUpdatesDoNotInvalidateMetadata() {
@@ -4544,6 +7221,198 @@ private slots:
         QVERIFY(local.displayMessage.contains("disabled in test mode"));
     }
 
+    void dynamicLightingRequiresFreshApproval() {
+        // Hold the helper's ready frame until after the simulated device query.
+        // No LampArray devices or child processes are used.
+        struct LightingPipe final : QProcess {
+            LightingPipe() {
+                QIODevice::open(QIODevice::WriteOnly | QIODevice::Unbuffered);
+                setProcessState(Running);
+            }
+            ~LightingPipe() override { setProcessState(NotRunning); }
+            QByteArray sent;
+            qint64 writeData(const char *bytes, qint64 size) override {
+                sent.append(bytes, size);
+                return size;
+            }
+        } pipe;
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.setDynamicLightingOption("enabled", true);
+        local.setDynamicLightingOption("control", true);
+        auto *lighting = local.lighting;
+        lighting->process = &pipe;
+        const auto detach = qScopeGuard([lighting] { lighting->process = nullptr; });
+        const QString session = "lighting-approval";
+        auto lease = std::make_shared<std::atomic_bool>(true);
+        local.server.running = true;
+        {
+            auto control = local.server.worker->control;
+            QMutexLocker lock(&control->mutex);
+            control->leases[session] = lease;
+            control->leaseIdentities[session] = control->identityGeneration.load();
+        }
+        const QJsonObject args{{"device", "test-device"}, {"operation", "set"},
+                               {"rgb", QJsonArray{0, 128, 255}}, {"brightness", 50}};
+        const QJsonObject command{{"action", "dynamic_lighting"}, {"id", "remote"}, {"args", args}};
+        for (int scenario = 0; scenario < 4; ++scenario) {
+            lease->store(true);
+            pipe.sent.clear();
+            const QDeadlineTimer startBy(scenario == 2 ? 100 : 10000, Qt::PreciseTimer);
+            local.handleCommand(session, command, startBy);
+            const auto sent = QJsonDocument::fromJson(pipe.sent).object();
+            QCOMPARE(sent["operation"].toString(), QString("guarded_set"));
+            const auto id = sent["request"].toString();
+            QVERIFY(!id.isEmpty());
+            pipe.sent.clear();
+            if (scenario == 0)
+                lease->store(false);
+            if (scenario == 1)
+                ++*local.commandEpoch;
+            if (scenario == 2)
+                QTest::qSleep(125);
+            lighting->handleReply({{"request", "obsolete"}, {"ready", true}});
+            QVERIFY(pipe.sent.isEmpty());
+            const QJsonObject ready{{"request", id}, {"ready", true}};
+            lighting->handleReply(ready);
+            lighting->handleReply(ready); // Never approve the same request twice.
+            QCOMPARE(pipe.sent, QByteArray(scenario == 3 ? "Y" : "N"));
+            QCOMPARE(lighting->pending, id);
+            lighting->handleReply({{"request", id}, {"ok", scenario == 3}});
+            QVERIFY(lighting->pending.isEmpty());
+            QVERIFY(!lighting->pendingApproval);
+        }
+        pipe.sent.clear();
+        local.applyDynamicLighting(args.toVariantMap());
+        QCOMPARE(QJsonDocument::fromJson(pipe.sent).object()["operation"].toString(), QString("set"));
+        lighting->handleReply({{"request", lighting->pending}, {"ok", true}});
+        QCOMPARE(local.lightingFeedback, QString("Colour applied"));
+    }
+
+    void dynamicLightingInvalidatesUncertainReadback() {
+        // Drive the reply path without starting the helper or opening devices.
+        DynamicLighting lighting;
+        const QJsonObject first{{"id", "first"}, {"available", true},
+                                {"rgb", QJsonArray{100, 50, 25}}, {"brightness", 60}};
+        auto second = first;
+        second["id"] = "second";
+        const QJsonArray known{first, second};
+        const auto scan = [&](const QJsonArray &devices) {
+            lighting.pending = "scan";
+            lighting.handleReply({{"request", "scan"}, {"ok", true}, {"devices", devices}});
+        };
+        const auto devices = [&] { return lighting.state()["devices"].toArray(); };
+        const auto failure = [&](QJsonObject reply) {
+            lighting.pending = "set";
+            bool failed = false;
+            lighting.completion = [&](bool ok, QString) { failed = !ok; };
+            reply["request"] = "set";
+            reply["ok"] = false;
+            lighting.handleReply(reply);
+            return failed;
+        };
+        scan(known);
+        QVERIFY(failure({})); // Approval denied before any write.
+        QCOMPARE(devices(), known);
+        QVERIFY(failure({{"unknown_device", "second"}})); // Partial native write.
+        auto unknown = second;
+        unknown["rgb"] = QJsonValue::Null;
+        unknown["brightness"] = QJsonValue::Null;
+        QCOMPARE(devices(), (QJsonArray{first, unknown}));
+        scan(known);
+        QVERIFY(failure({{"unknown_device", "second"}, {"unavailable", true}}));
+        unknown["available"] = false;
+        QCOMPARE(devices(), (QJsonArray{first, unknown}));
+        unknown["available"] = true;
+        scan({first, unknown}); // Control returned without a known colour.
+        QCOMPARE(devices(), (QJsonArray{first, unknown}));
+        scan(known);
+        QCOMPARE(devices(), known);
+    }
+
+    void displayRevertChecksPermissionAfterQuery() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.settings.setValue("modules/windows/displays", true);
+        local.setDisplayControl(true);
+        const QString session = "display-recovery";
+        local.server.running = true;
+        {
+            auto control = local.server.worker->control;
+            QMutexLocker lock(&control->mutex);
+            control->leases[session] = std::make_shared<std::atomic_bool>(true);
+            control->leaseIdentities[session] = control->identityGeneration.load();
+        }
+        auto entered = std::make_shared<QSemaphore>();
+        auto resume = std::make_shared<QSemaphore>();
+        auto calls = std::make_shared<std::atomic_int>(0);
+        local.testDisplayQuery = [entered, resume] {
+            entered->release();
+            resume->tryAcquire(1, 4000);
+            return QJsonObject{{"available", true}, {"monitors", QJsonArray{}}};
+        };
+        local.testDisplayApply = [calls](const QJsonArray &) { ++*calls; return QString(); };
+        local.displayRollback = QJsonArray{QJsonObject{{"id", "prior"}}};
+        auto release = qScopeGuard([resume] { resume->release(6); });
+        local.runDisplayCommand(session, {{"operation", "revert"}}, "restore");
+        QVERIFY(entered->tryAcquire(1, 2000));
+        local.setDisplayControl(false);
+        resume->release();
+        QTRY_VERIFY(local.displayMessage.contains("cancelled"));
+        QCOMPARE(calls->load(), 0);
+        QVERIFY(!local.displayRollback.isEmpty());
+        local.runDisplayCommand({}, {{"operation", "revert"}});
+        QVERIFY(entered->tryAcquire(1, 2000));
+        local.setDisplayControl(false);
+        resume->release(2);
+        QTRY_COMPARE(calls->load(), 1);
+        QTRY_VERIFY(!local.displayJob.isRunning());
+    }
+
+    void displayCancellationDuringDriverValidation() {
+        QList<bool> calls;
+        bool cancelled = false;
+        bool revokeDuringValidation = true;
+        QString validationError;
+        auto run = [&] {
+            calls.clear();
+            return Displays::validateAndApply([&] { return cancelled; }, [&](bool validateOnly) {
+                calls.append(validateOnly);
+                if (validateOnly && revokeDuringValidation)
+                    cancelled = true;
+                return validateOnly ? validationError : QString();
+            });
+        };
+        QVERIFY(run().contains("cancelled"));
+        QCOMPARE(calls, QList<bool>{true});
+        QVERIFY(run().contains("cancelled"));
+        QVERIFY(calls.isEmpty());
+        cancelled = revokeDuringValidation = false;
+        validationError = "Driver rejected the layout";
+        QCOMPARE(run(), validationError);
+        QCOMPARE(calls, QList<bool>{true});
+        validationError.clear();
+        QCOMPARE(run(), QString());
+        QCOMPARE(calls, (QList<bool>{true, false}));
+    }
+
+    void queuedDisplayCommandIsCancelledAfterDisconnect() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        local.queuedDisplaySession = "disconnected";
+        local.queuedDisplayId = "queued";
+        local.queuedDisplayArgs = {{"operation", "extend"}, {"monitor", QString(24, 'a')}};
+        local.queuedDisplayEpoch = local.commandEpoch->load();
+        local.displayCommandQueued = true;
+        const auto priorMessage = local.displayMessage;
+        local.drainDisplayCommand();
+        QVERIFY(!local.displayCommandQueued);
+        QVERIFY(local.queuedDisplayArgs.isEmpty());
+        QVERIFY(!local.displayJob.isRunning());
+        QCOMPARE(local.displayMessage, priorMessage);
+    }
+
     void windowModePersistenceAndRestore() {
         QTemporaryDir dir;
         Controller local(dir.path(), true);
@@ -4616,6 +7485,48 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(hasPhase("retrying"), 12000);
         QCOMPARE(progress.last()[1].toInt(), 5000);
         bridge.stop();
+    }
+
+    void mqttPendingSubscriptionRetired_data() {
+        QTest::addColumn<bool>("enableReplacement");
+        QTest::newRow("disable") << false;
+        QTest::newRow("replace") << true;
+    }
+
+    void mqttPendingSubscriptionRetired() {
+        QFETCH(bool, enableReplacement);
+        QTcpServer broker;
+        QVERIFY(broker.listen(QHostAddress::LocalHost, 0));
+        MqttBridge bridge;
+        QJsonObject options{{"enabled", true}, {"host", "127.0.0.1"},
+                            {"port", int(broker.serverPort())}, {"tls", false}};
+        bridge.configure(options, "test-device", "test-token");
+        QTRY_VERIFY_WITH_TIMEOUT(broker.hasPendingConnections(), 12000);
+        auto *socket = broker.nextPendingConnection();
+        auto acknowledgeConnect = [](QTcpSocket *socket) {
+            QTRY_VERIFY(socket->bytesAvailable() >= 2);
+            const auto header = socket->peek(2);
+            QCOMPARE(uchar(header[0]) >> 4, 1); // CONNECT
+            const int length = uchar(header[1]);
+            QVERIFY(length < 128); // Short fixture client ID, no credentials.
+            QTRY_VERIFY(socket->bytesAvailable() >= 2 + length);
+            socket->read(2 + length);
+            socket->write(QByteArray::fromHex("20020000")); // CONNACK
+        };
+        acknowledgeConnect(socket);
+        QTRY_VERIFY(bridge.online && socket->bytesAvailable() >= 2);
+        QCOMPARE(uchar(socket->peek(1)[0]) >> 4, 8); // Leave SUBSCRIBE pending.
+
+        options["enabled"] = enableReplacement;
+        bridge.configure(options, "test-device", "test-token");
+        QCoreApplication::sendPostedEvents(&bridge, QEvent::MetaCall);
+        QVERIFY(!bridge.retry.isActive());
+        QCOMPARE(bridge.client != nullptr, enableReplacement);
+        if (enableReplacement) {
+            QTRY_VERIFY_WITH_TIMEOUT(broker.hasPendingConnections(), 12000);
+            acknowledgeConnect(broker.nextPendingConnection());
+            QTRY_VERIFY(bridge.online);
+        }
     }
 
     void mqttBrokerDiagnostics_data() {
@@ -4697,6 +7608,34 @@ private slots:
             QVERIFY(!line.contains("127.0.0.1"));
             QCOMPARE(DiagnosticReport::activity(line), line);
         }
+    }
+
+    void mqttLostDesktopUpdateFollowedByPingReplacesSession() {
+        MqttBridge bridge;
+        bridge.configure({{"enabled", false}, {"preferred", true}}, "test-device", "test-token");
+        bridge.online = true;
+        bridge.epoch = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const auto first = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const auto next = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        auto send = [&](const QString &sid, int seq, const QString &message) {
+            bridge.receive(bridge.base + "/in", bridge.envelope(message, sid, seq, "ha"), false);
+        };
+        send(first, 1, R"({"type":"auth"})");
+        QVERIFY(bridge.peer);
+        QSignalSpy disconnected(bridge.peer, &WirePeer::disconnected);
+        QSignalSpy messages(bridge.peer, &WirePeer::textMessageReceived);
+        // Sequence 2 carried the final state change. The next keepalive must
+        // retire the stale peer even if that entity never changes again.
+        send(first, 3, R"({"type":"ping"})");
+        QCOMPARE(disconnected.size(), 1);
+        QVERIFY(!bridge.peer);
+        send(first, 4, R"({"type":"command"})");
+        QVERIFY(messages.isEmpty());
+        send(next, 1, R"({"type":"auth"})");
+        QVERIFY(bridge.peer);
+        QCOMPARE(bridge.session, next);
+        QCOMPARE(bridge.received, 1);
+        bridge.stop();
     }
 
     void mqttMessageDiagnosticsAreBoundedAndPrivate() {
@@ -5500,7 +8439,7 @@ private slots:
         local.beacnData["status"] = "New status";
         const auto text = build();
         for (const auto *name : {"Windows", "HWiNFO", "Core Temp", "NVIDIA NVML", "iCUE RGB and Automation",
-                                 "BEACN", "Wallpaper Engine", "Dynamic Lighting", "media sample age"})
+                                 "BEACN", "f.lux", "Wallpaper Engine", "Dynamic Lighting", "media sample age"})
             QVERIFY2(text.contains(name), name);
         QVERIFY(text.contains("Fixture BEACN ready"));
         QVERIFY(text.contains("Fixture Wallpaper ready"));
@@ -6083,6 +9022,47 @@ private slots:
         window->hide();
     }
 
+    void cleanupDoesNotFollowAReconnectedSession() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        const auto home = local.installations().first().toMap()["id"].toString();
+        local.installationStates[home] = {{"scope", "local"}, {"clients", 1}};
+        const auto changeSession = [&](QString from, QString to) {
+            auto control = local.server.worker->control;
+            QMutexLocker lock(&control->mutex);
+            control->installationLeases.remove(from);
+            control->installationLeases[to] = local.server.installationGuards[home];
+        };
+        const auto preview = [&](QString session) {
+            local.previewEntityCleanup(home);
+            const QJsonObject result{{"request_id", local.entityCleanupRequest["id"]}, {"status", "preview"},
+                                     {"count", 1}, {"token", QString(32, 'b')},
+                                     {"entities", QJsonArray{"sensor.pc_old"}}};
+            local.handleEntityCleanupResult(session, {{"id", "reply"}, {"args", result}});
+            QCOMPARE(local.entityCleanupSession, session);
+        };
+        changeSession({}, "first");
+        preview("first");
+        changeSession("first", "second");
+        local.confirmEntityCleanup();
+        QVERIFY(local.entityCleanupRequest.isEmpty());
+        QVERIFY(local.entityCleanupToken.isEmpty());
+        QVERIFY(local.entityCleanupState["message"].toString().contains("fresh preview"));
+        preview("second");
+        local.confirmEntityCleanup();
+        const auto frame = local.snapshot();
+        PublishingPolicy policy;
+        const auto matching = policy.apply(frame, false, 0, false, "second");
+        QCOMPARE(matching["entity_cleanup"].toObject()["operation"].toString(), "remove");
+        QVERIFY(!matching.contains("_cleanup_session"));
+        QVERIFY(!policy.apply(frame, false, 1, false, "third").contains("entity_cleanup"));
+        changeSession("second", "third");
+        emit local.server.worker->commandSessionEnded("second");
+        QTRY_VERIFY(!local.entityCleanupState["busy"].toBool());
+        QVERIFY(local.entityCleanupState["message"].toString().contains("Check Home Assistant"));
+    }
+
     void entityCleanupPreviewAndConfirmation() {
         QTemporaryDir dir;
         Controller local(dir.path(), true);
@@ -6199,6 +9179,55 @@ private slots:
         QVERIFY(!frame.contains("ha.example"));
         QVERIFY(!frame.contains(local.token.toUtf8()));
         QVERIFY(!frame.contains("connections/credentials"));
+    }
+
+    void largeSelectionsRespectEachPeerAndKeepCleanupSafe() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        local.selected.clear();
+        const int limit = PublishingPolicy::maximumWireReadings;
+        for (int i = 0; i < limit + 2; ++i) {
+            const auto id = QString("win_test_%1").arg(i, 5, 10, QLatin1Char('0'));
+            QJsonObject row{{"id", id}, {"source", "windows"}, {"name", id}, {"group", "Test"},
+                            {"kind", "number"}, {"unit", "%"}, {"value", i}, {"available", true}};
+            if (i == 1)
+                row.remove("available"); // An incomplete cached reading must be sent as unavailable.
+            local.catalog.insert(id, row);
+            local.selected.insert(id);
+        }
+        const QString cloudOnly = "win_test_00000";
+        const QString last = "win_test_10001";
+        local.publishingPolicies.insert(cloudOnly, QJsonObject{{"scope", 2}});
+        const auto frame = local.snapshot();
+        QCOMPARE(frame["sensors"].toArray().size(), limit + 2);
+        QVERIFY(!frame.contains("selected_sensor_ids"));
+        QVERIFY(!frame.contains("entity_cleanup"));
+        QVERIFY(!local.info()["sharingLimitNotice"].toString().isEmpty());
+        local.previewEntityCleanup();
+        QVERIFY(local.entityCleanupRequest.isEmpty());
+        QVERIFY(local.entityCleanupState.value("message").toString().contains("complete selection"));
+
+        PublishingPolicy lan, cloud;
+        const auto lanRows = lan.apply(frame, false, 0)["sensors"].toArray();
+        QCOMPARE(lanRows.size(), limit);
+        QCOMPARE(lanRows.first().toObject()["id"].toString(), QString("win_test_00001"));
+        QCOMPARE(lanRows.first().toObject().value("available"), QJsonValue(false));
+        QCOMPARE(lanRows.last().toObject()["id"].toString(), QString("win_test_10000"));
+        const auto cloudRows = cloud.apply(frame, true, 0)["sensors"].toArray();
+        QCOMPARE(cloudRows.size(), 1);
+        QCOMPARE(cloudRows.first().toObject()["id"].toString(), cloudOnly);
+        QCOMPARE(lan.apply(frame, false, 1000)["sensors"].toArray(), lanRows);
+
+        local.selected.remove("win_test_00001");
+        local.selected.remove(cloudOnly);
+        const auto smaller = local.snapshot();
+        QCOMPARE(smaller["selected_sensor_ids"].toArray().size(), limit);
+        QVERIFY(smaller.contains("entity_cleanup"));
+        const auto updated = lan.apply(smaller, false, 2000)["sensors"].toArray();
+        QCOMPARE(updated.size(), limit);
+        QCOMPARE(updated.last().toObject()["id"].toString(), last);
+        QVERIFY(local.info()["sharingLimitNotice"].toString().isEmpty());
     }
 
     void cleanupSelectionPrivacy() {
@@ -7147,13 +10176,18 @@ private slots:
         Controller local(dir.path(), true);
         local.stopService();
         local.sampleTimer.stop();
+        local.windowsJobsTimer.stop();
         local.sensorTrayTimer.stop();
+        // The constructor already submitted scans. A late result can change the
+        // catalogue revision and correctly invalidate our single tray refresh.
+        ++local.collectionGeneration;
         auto reading = row("tray-primary", 42);
         local.mergeReadings("windows", {reading}, 1);
         auto *manager = local.trayManager();
         manager->setReadings({reading.toVariantMap()});
         manager->setSensor("main", "tray-primary");
         QVERIFY(!manager->browsing);
+        QCOMPARE(manager->values()["main"].toMap()["text"].toString(), QString("42"));
         reading["value"] = 67;
         local.mergeReadings("windows", {reading}, 1);
         local.windowsClock.start();
@@ -7237,6 +10271,49 @@ private slots:
         manager.closePicker(); // Destruction must also tolerate work still in flight.
     }
 
+    void taskbarPageOnlyCollectsFullCatalogueForPicker() {
+        QTemporaryDir dir;
+        SensorTrayManager manager(dir.filePath("tray.yaml"), true);
+        manager.setBrowsing(true); // The page remains visible for icon previews.
+        for (int tick = 0; tick < 40; ++tick)
+            QVERIFY(!manager.needsPickerCatalogue());
+        manager.searchPicker("second");
+        QVERIFY(manager.needsPickerCatalogue());
+        const auto first = row("first", 10).toVariantMap();
+        auto second = row("second", 20).toVariantMap();
+        second["name"] = "Second";
+        QVariantList catalogue{first, second};
+        for (int i = 2; i < 8500; ++i) {
+            auto extra = first;
+            extra["id"] = QString::number(i);
+            catalogue.append(extra);
+        }
+        manager.setReadings(catalogue);
+        QTRY_VERIFY(!manager.pickerBusy());
+        manager.setPickerViewport(2, 1);
+        QCOMPARE(manager.pickerPreviewIds(), QSet<QString>{"second"});
+        for (int tick = 0; tick < 16; ++tick) {
+            manager.setReadings({first}, false);
+            QVERIFY(!manager.needsPickerCatalogue());
+        }
+        // Both consumers can still add a reading absent from every icon-only tick.
+        manager.addSelected({"second"});
+        manager.taskbarIcons()->addSelected({"second"});
+        QCOMPARE(manager.entries().last().toMap().value("id").toString(), QString("second"));
+        QCOMPARE(manager.taskbarIcons()->entries().last().toMap().value("sensor").toString(), QString("second"));
+        second["value"] = 97;
+        manager.setReadings({second}, false);
+        QCOMPARE(manager.property("pickerPreviews").toMap().value("second").toString(), QString("97 B"));
+        manager.closePicker();
+        QVERIFY(!manager.needsPickerCatalogue());
+        manager.searchPicker("second");
+        QVERIFY(!manager.needsPickerCatalogue());
+        manager.taskbarIcons()->setSensor("main", "second");
+        QCOMPARE(manager.taskbarIcons()->entries().first().toMap().value("sensor").toString(), QString("second"));
+        manager.invalidatePickerCatalogue();
+        QVERIFY(manager.needsPickerCatalogue());
+    }
+
     void sensorTrayBatchSelection() {
         QTemporaryDir dir;
         SensorTrayManager manager(dir.filePath("settings.yaml"), true);
@@ -7247,9 +10324,13 @@ private slots:
             ids << id;
             rows << QVariantMap{{"id", id}, {"name", "Temperature"}, {"source", "hwinfo"}, {"group", "CPU"}};
         }
+        rows << QVariantMap{{"id", "control"}, {"name", "CPU control"}, {"controlOnly", true}};
         manager.setReadings(rows);
         manager.searchPicker("CPU");
         QTRY_VERIFY(!manager.pickerBusy());
+        QVERIFY(manager.hasIconReading("0"));
+        QVERIFY(!manager.hasIconReading("control"));
+        QVERIFY(!manager.hasIconReading("missing"));
         QCOMPARE(manager.pickerModel()->rowCount(), 152);
         QSignalSpy changed(&manager, &SensorTrayManager::configurationChanged);
         manager.addSelected({"missing", "0", "0", "1"});
@@ -7590,13 +10671,16 @@ private slots:
         Controller local(dir.path(), true);
         local.stopService();
         local.sampleTimer.stop();
+        local.windowsJobsTimer.stop();
         local.sensorTrayTimer.stop();
+        ++local.collectionGeneration; // Isolate the injected readings from constructor scans.
         auto reading = row("app-only", 42);
         local.mergeReadings("windows", {reading}, 1);
         auto *manager = local.trayManager();
         manager->setReadings({reading.toVariantMap()});
         manager->taskbarIcons()->setSensor("main", "app-only");
         QCOMPARE(manager->entries().size(), 1);
+        QCOMPARE(manager->taskbarIcons()->values()["main"].toMap()["text"].toString(), QString("42"));
         manager->browsing = false;
         reading["value"] = 67;
         local.mergeReadings("windows", {reading}, 1);
@@ -8159,6 +11243,57 @@ private slots:
         QVERIFY(!Nvidia::collect({})["connected"].toBool());
     }
 
+    void nvidiaDriverSessionReusesAndRecoversWithoutHardware() {
+        static int loads, starts, stops, unloads, samples, countError, uuidError;
+        loads = starts = stops = unloads = samples = countError = uuidError = 0;
+        Nvidia::Session session(+[] {
+            ++loads;
+            Nvidia::Driver driver;
+            driver.path = "fixture";
+            driver.init = +[] { ++starts; return 0; };
+            driver.shutdown = +[] { ++stops; return 0; };
+            driver.unload = [] { ++unloads; };
+            driver.api.count = +[](unsigned *count) { ++samples; *count = 2; return countError; };
+            driver.api.handle = +[](unsigned i, Nvidia::Device *device) {
+                *device = reinterpret_cast<void *>(quintptr(i + 1));
+                return 0;
+            };
+            driver.api.uuid = +[](Nvidia::Device device, char *text, unsigned length) {
+                if (device == reinterpret_cast<void *>(quintptr(2)) && uuidError)
+                    return uuidError;
+                return int(strcpy_s(text, length, device == reinterpret_cast<void *>(quintptr(1)) ? "A" : "B"));
+            };
+            driver.api.name = +[](Nvidia::Device, char *text, unsigned length) {
+                return int(strcpy_s(text, length, "fixture"));
+            };
+            return driver;
+        });
+        for (int i = 0; i < 100; ++i)
+            QVERIFY(session.read().value("connected").toBool());
+        QCOMPARE(loads, 1);
+        QCOMPARE(starts, 1);
+        QCOMPARE(stops, 0);
+        QCOMPARE(samples, 100);
+        countError = 15;
+        QVERIFY(!session.read().value("connected").toBool());
+        QVERIFY(!session.read().value("connected").toBool());
+        QCOMPARE(samples, 101);
+        QCOMPARE(stops, 1);
+        QCOMPARE(unloads, 1);
+        session.reset(); // Re-enabling the module can recover immediately.
+        countError = 0;
+        QVERIFY(session.read().value("connected").toBool());
+        uuidError = 15;
+        QVERIFY(session.read().value("connected").toBool());
+        QCOMPARE(stops, 2); // Reset once for the missing GPU.
+        for (int i = 0; i < 5; ++i)
+            QVERIFY(session.read().value("connected").toBool()); // The remaining GPU stays live.
+        session.reset();
+        QCOMPARE(starts, 3);
+        QCOMPARE(stops, 3);
+        QCOMPARE(unloads, 3);
+    }
+
     void outboundRejectsUntrustedCertificate() {
         QTemporaryDir dir;
         const auto identity = TlsIdentity::renew(dir.path(), true);
@@ -8256,6 +11391,323 @@ private slots:
             QVERIFY(local.info()["connectionTls"].toString().isEmpty());
         }
         local.stopService();
+    }
+
+    void publishingStatsRollingWindow() {
+        PublishingStats stats;
+        const QJsonObject cpu{{"id", "cpu"}, {"source", "hwinfo"}, {"name", "Temp"}, {"value", "private"}};
+        const QJsonObject gpu{{"id", "gpu"}, {"source", "nvidia"}, {"name", "Temp"}, {"value", 60}};
+        stats.sent(0, 500, {cpu}, true, false, {});
+        stats.sent(1000, 400, {cpu, gpu}, false, false, {{"cpu", cpu}});
+        stats.sent(2000, 150, {cpu}, false, true, {});
+        stats.suppress(2200, 3);
+        PublishingStats::Report full;
+        stats.collect(5000, full);
+        const auto report = full.toMap();
+        QCOMPARE(report.value("seconds").toDouble(), 5.0);
+        QCOMPARE(report.value("changed").toInt(), 2);
+        QCOMPARE(report.value("held").toInt(), 3);
+        QCOMPARE(report.value("initial").toInt(), 1);
+        QCOMPARE(report.value("bytes").toInt(), 1050);
+        QCOMPARE(report.value("modules").toList().size(), 2);
+        QVERIFY(!QJsonDocument::fromVariant(report).toJson().contains("private"));
+        PublishingStats::Report partial;
+        stats.collect(61000, partial);
+        QCOMPARE(partial.toMap().value("changed").toInt(), 1);
+        QCOMPARE(partial.toMap().value("bytes").toInt(), 150);
+        QCOMPARE(partial.toMap().value("initial").toInt(), 0);
+        PublishingStats::Report idle;
+        stats.collect(130000, idle);
+        QCOMPARE(idle.toMap().value("held").toInt(), 0);
+        QVERIFY(idle.toMap().value("sensors").toList().isEmpty());
+    }
+
+    void publishingStatsPanel() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl("qrc:/qml/components/PublishingStats.qml"));
+        QVERIFY2(component.isReady(), qPrintable(component.errorString()));
+        std::unique_ptr<QObject> view(component.createWithInitialProperties({
+            {"controller", QVariant::fromValue(&local)}, {"active", false}}));
+        QVERIFY2(view != nullptr, qPrintable(component.errorString()));
+        QSignalSpy ready(&local, &Controller::publishingStatsReady);
+        view->setProperty("active", true);
+        QTRY_VERIFY(!ready.isEmpty());
+        const QVariantMap home{{"id", "one"}, {"name", "Home"}, {"seconds", 5}, {"changed", 10}};
+        emit local.publishingStatsReady({{"summary", QVariantMap{}}, {"homes", QVariantList{home}}});
+        view->setProperty("selectedId", "one");
+        QCOMPARE(view->property("rate").toDouble(), 2.0);
+        view->setProperty("active", false);
+        emit local.publishingStatsReady({{"summary", QVariantMap{}}, {"homes", QVariantList{}}});
+        QCOMPARE(view->property("rate").toDouble(), 2.0);
+    }
+
+    void publishingStatsSeparateInstallations() {
+        NetworkWorker manager;
+        NetworkWorker one, two;
+        manager.managedInstallations = true;
+        manager.installations = {{"one", &one}, {"two", &two}};
+        one.installationOptions = {{"name", "Home"}, {"token", "private"}};
+        one.publishClock.start();
+        two.publishClock.start();
+        const QJsonObject cpu{{"id", "cpu"}, {"source", "hwinfo"}, {"name", "Temperature"}};
+        one.publishingStats.sent(0, 20, {cpu}, false, true, {});
+        two.publishingStats.sent(0, 40, {cpu}, false, true, {});
+        two.publishingStats.suppress(0, 2);
+        const auto report = manager.publishingReport();
+        const auto homes = report.value("homes").toList();
+        QCOMPARE(homes.size(), 2);
+        QCOMPARE(homes.at(0).toMap().value("name").toString(), QString("Home"));
+        QCOMPARE(homes.at(0).toMap().value("held").toInt(), 0);
+        QCOMPARE(homes.at(1).toMap().value("held").toInt(), 2);
+        const auto summary = report.value("summary").toMap();
+        QCOMPARE(summary.value("bytes").toInt(), 60);
+        QCOMPARE(summary.value("changed").toInt(), 2);
+        const auto sensors = summary.value("sensors").toList();
+        QCOMPARE(sensors.size(), 1);
+        QCOMPARE(sensors.first().toMap().value("changes").toInt(), 2);
+        QVERIFY(!QJsonDocument::fromVariant(report).toJson().contains("private"));
+    }
+
+    void deliveryPresetsAndMinimumChanges() {
+        auto reading = [](QString name, QString unit, QString id = "temp", QString source = "hwinfo") {
+            return QJsonObject{{"source", source}, {"name", name}, {"unit", unit}, {"id", id},
+                               {"kind", "number"}, {"available", true}};
+        };
+        const auto rates = DeliveryRates::forPreset("balanced");
+        const auto core = reading("P-core 1 T0 Usage", "%");
+        auto resolve = [&](QJsonObject row) { return SensorDelivery::resolve(row, {}, rates, true); };
+        QCOMPARE(resolve(core).intervalMs, 15000);
+        QCOMPARE(resolve(core).threshold, 1.0);
+        QCOMPARE(resolve(reading("Core Max", "°C")).intervalMs, 5000);
+        QCOMPARE(resolve(reading("Core Max", "°C")).threshold, 0.5);
+        QCOMPARE(resolve(reading("CPU Fan", "RPM")).threshold, 50.0);
+        QCOMPARE(resolve(reading("CPU Clock", "MHz")).threshold, 50.0);
+        QCOMPARE(resolve(reading("GPU Power", "W")).threshold, 1.0);
+        QCOMPARE(resolve(reading("Physical Memory Load", "%")).intervalMs, 10000);
+        QCOMPARE(resolve(reading("Free", "GB", "win_disk_c_free", "windows")).intervalMs, 60000);
+        QCOMPARE(resolve(reading("Volume", "%", "win_audio_volume", "windows")).intervalMs, 0);
+        QCOMPARE(resolve(reading("Temperature", "°C", "my_temp", "custom")).threshold, 0.0);
+        QCOMPARE(SensorDelivery::resolve(core, {}, DeliveryRates::forPreset("efficient"), true).intervalMs, 30000);
+        QCOMPARE(SensorDelivery::resolve(core, {{"high", true}}, rates, true).threshold, 0.0);
+
+        PublishingPolicy policy;
+        auto sample = [&](qint64 now, double value, bool event = false, bool available = true) {
+            auto row = core;
+            row["value"] = value;
+            row["available"] = available;
+            const auto out = policy.apply({{"_delivery_preset", "balanced"}, {"sensors", QJsonArray{row}},
+                                           {"_event_ids", QJsonArray{"temp"}}}, false, now, event);
+            return out.value("sensors").toArray().first().toObject();
+        };
+        QCOMPARE(sample(0, 50).value("value").toDouble(), 50.0);
+        QCOMPARE(sample(1000, 50.2).value("value").toDouble(), 50.0);
+        QCOMPARE(policy.suppressedChanges(), 1);
+        QCOMPARE(policy.nextWake(), 59000);
+        sample(2000, 50.2);
+        QCOMPARE(policy.suppressedChanges(), 0);
+        QCOMPARE(sample(3000, 51).value("value").toDouble(), 50.0);
+        QCOMPARE(policy.nextWake(), 12000);
+        QCOMPARE(sample(15000, 51).value("value").toDouble(), 51.0);
+        sample(16000, 51.2);
+        sample(17000, 51);
+        QCOMPARE(policy.nextWake(), 0);
+        QCOMPARE(sample(74999, 51.1).value("value").toDouble(), 51.0);
+        QCOMPARE(sample(75000, 51.1).value("value").toDouble(), 51.1);
+        QCOMPARE(sample(75001, 51.2, true).value("value").toDouble(), 51.2);
+        QVERIFY(!sample(75002, 51.3, false, false).value("available").toBool());
+        QVERIFY(sample(75003, 51.4).value("available").toBool());
+    }
+
+    void deliveryNumericOverridesAndPeerIsolation() {
+        PublishingPolicy local, cloud;
+        auto frame = [](double value, int scope = 3, int wait = 0) {
+            const QJsonObject row{{"kind", "number"}, {"id", "test"}, {"value", value}};
+            const QJsonObject rule{{"scope", scope}, {"threshold", 0.5}, {"intervalMs", 250}, {"maxWaitMs", wait}};
+            return QJsonObject{{"_delivery_preset", "balanced"}, {"sensors", QJsonArray{row}},
+                               {"_publishing", QJsonObject{{"test", rule}}}};
+        };
+        auto value = [](QJsonObject out) { return out.value("sensors").toArray().first().toObject().value("value").toDouble(); };
+        QVERIFY(!local.apply(frame(10), false, 0).contains("_delivery_preset"));
+        QCOMPARE(value(local.apply(frame(10.1), false, 120000)), 10.0);
+        QCOMPARE(local.nextWake(), 0);
+        QCOMPARE(value(cloud.apply(frame(10.1), true, 120000)), 10.1);
+        QCOMPARE(value(local.apply(frame(10.5), false, 120000)), 10.5);
+        QCOMPARE(value(local.apply(frame(11), false, 120010)), 10.5);
+        QCOMPARE(local.nextWake(), 240);
+        QCOMPARE(value(local.apply(frame(11), false, 120250)), 11.0);
+        QCOMPARE(value(local.apply(frame(11.2, 3, 500), false, 120260)), 11.0);
+        QCOMPARE(local.nextWake(), 490);
+        QCOMPARE(value(local.apply(frame(11.2, 3, 500), false, 120750)), 11.2);
+        QVERIFY(cloud.apply(frame(11, 1), true, 120750).value("sensors").toArray().isEmpty());
+        QCOMPARE(value(cloud.apply(frame(10.2), true, 120751)), 10.2);
+    }
+
+    void deliverySettingsAndEditor() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        local.sampleTimer.stop();
+        local.hwinfoTimer.stop();
+        const QString id = "win_test_power";
+        const QJsonObject row{{"id", id}, {"kind", "number"}, {"unit", "W"}, {"name", "Test"},
+                              {"source", "windows"}, {"available", true}, {"value", 80}};
+        local.mergeReadings("windows", {row}, 1);
+        QCOMPARE(local.info().value("publishingPreset").toString(), QString("balanced"));
+        QVERIFY(!local.setPublishingPreset("missing", 0, 0));
+        QVERIFY(!local.setPublishingPreset("custom", 100, 300));
+        QVERIFY(!local.setSensorDelivery(id, 49, 3, 100));
+        QVERIFY(!local.setSensorDelivery(id, 150, -2, 0));
+        QVERIFY(!local.setSensorDelivery(id, 150, 0, 3600001));
+        QVERIFY(!local.setSensorDelivery("missing", 150, 0, 0));
+        local.setSensorPublishing(id, 0, false);
+        QCOMPARE(local.sensorDelivery(id).value("effectiveThreshold").toDouble(), 1.0);
+
+        QQmlEngine engine;
+        QQmlComponent presets(&engine, QUrl("qrc:/qml/components/SensorPublishingSettings.qml"));
+        QVERIFY2(presets.isReady(), qPrintable(presets.errorString()));
+        std::unique_ptr<QObject> panel(presets.createWithInitialProperties({
+            {"controller", QVariant::fromValue(&local)}, {"status", local.info()}}));
+        QVERIFY2(panel, qPrintable(presets.errorString()));
+        auto *choice = panel->findChild<QObject *>("publishingPreset");
+        auto *apply = panel->findChild<QObject *>("applyPublishingPreset");
+        QVERIFY(choice && apply);
+        QCOMPARE(choice->property("currentIndex").toInt(), 0);
+        choice->setProperty("currentIndex", 1);
+        QVERIFY(apply->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        QCOMPARE(local.settings.value("publishingPreset").toString(), QString("efficient"));
+        QCOMPARE(local.sensorDelivery(id).value("effectiveIntervalMs").toInt(), 15000);
+
+        QQmlComponent editor(&engine, QUrl("qrc:/qml/sensors/SensorDeliveryEditor.qml"));
+        QVERIFY2(editor.isReady(), qPrintable(editor.errorString()));
+        std::unique_ptr<QObject> view(editor.createWithInitialProperties({
+            {"controller", QVariant::fromValue(&local)}, {"readingId", id}, {"unit", "W"}, {"fast", false}}));
+        QVERIFY2(view, qPrintable(editor.errorString()));
+        auto *toggle = view->findChild<QObject *>("sensorDeliveryToggle");
+        QVERIFY(toggle);
+        QVERIFY(QMetaObject::invokeMethod(toggle, "clicked"));
+        auto *interval = view->findChild<QObject *>("sensorDeliveryInterval");
+        auto *threshold = view->findChild<QObject *>("sensorDeliveryThreshold");
+        auto *wait = view->findChild<QObject *>("sensorDeliveryMaxWait");
+        auto *save = view->findChild<QObject *>("sensorDeliveryApply");
+        QVERIFY(interval && threshold && wait && save);
+        interval->setProperty("text", "0.01");
+        QVERIFY(!save->property("enabled").toBool());
+        interval->setProperty("text", "2.5");
+        threshold->setProperty("text", "0.3");
+        wait->setProperty("text", "30");
+        QVERIFY(save->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(save, "clicked"));
+        QVERIFY(!view->property("editing").toBool());
+        // The loader deletes its previous form on the next event loop turn.
+        // Wait for it to go before looking up a button in the new form.
+        QTRY_VERIFY(!view->findChild<QObject *>("sensorDeliveryApply"));
+        QVERIFY(!local.selected.contains(id));
+        local.setSensorPublishing(id, 1, true, 2);
+        QCOMPARE(local.sensorDelivery(id).value("effectiveIntervalMs").toInt(), 2000);
+        local.setSensorPublishing(id, 1, false, 2);
+        QCOMPARE(local.sensorDelivery(id).value("effectiveIntervalMs").toInt(), 2500);
+        const auto key = "publishing/" + id;
+        auto snapshot = ConfigurationFile::snapshot(local.settings);
+        const auto restored = ConfigurationFile::decode(ConfigurationFile::encode(snapshot));
+        QVERIFY2(restored.error.isEmpty(), qPrintable(restored.error));
+        const auto policy = restored.values.value(key).toObject();
+        QCOMPARE(policy.value("threshold").toDouble(), 0.3);
+        QCOMPARE(policy.value("maxWaitMs").toInt(), 30000);
+        QCOMPARE(policy.value("scope").toInt(), 1);
+        QCOMPARE(restored.values.value("publishingPreset").toString(), QString("efficient"));
+        auto invalid = policy;
+        invalid["intervalMs"] = 0.75;
+        snapshot[key] = invalid;
+        QVERIFY(!ConfigurationFile::decode(ConfigurationFile::encode(snapshot)).error.isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(toggle, "clicked"));
+        auto *reset = view->findChild<QObject *>("sensorDeliveryReset");
+        QVERIFY(reset && reset->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(reset, "clicked"));
+        QVERIFY(!view->property("editing").toBool());
+        QCOMPARE(local.sensorDelivery(id).value("effectiveThreshold").toDouble(), 1.0);
+        QVERIFY(local.selected.contains(id));
+    }
+
+    void deliveryTimingKeepsControlPermissionsAndPendingReadings() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        local.sampleTimer.stop();
+        const QString id = "win_audio_volume";
+        const QJsonObject volume{{"id", id}, {"source", "windows"}, {"kind", "number"}, {"value", 42},
+                                 {"group", "Audio"}, {"unit", "%"}, {"name", "Volume"}, {"available", true}};
+        local.mergeReadings("windows", {volume}, 1);
+        local.setSensorEnabled(id, false);
+        auto hasVolume = [&](bool cloud) {
+            const QJsonObject controls{{"values", QJsonObject{{id, 42}}}};
+            const auto out = PublishingPolicy{}.apply(
+                {{"_publishing", local.publishingPolicies}, {"controls", controls}}, cloud, 0);
+            return out.value("controls").toObject().value("values").toObject().contains(id);
+        };
+        QVERIFY(hasVolume(false));
+        const auto epoch = local.snapshotEpoch;
+        QVERIFY(local.setSensorDelivery(id, 2000, 1, 0));
+        local.setSensorFast(id, true);
+        QVERIFY(!local.selected.contains(id));
+        QVERIFY(hasVolume(false));
+        QVERIFY(!hasVolume(true));
+        QCOMPARE(local.snapshotEpoch, epoch);
+        local.setSensorPublishing(id, 0, false);
+        QVERIFY(local.snapshotEpoch != epoch);
+        QVERIFY(local.setSensorDelivery(id, 0, -1, -1));
+        local.setSensorFast(id, true);
+        QVERIFY(!hasVolume(false));
+        QVERIFY(!hasVolume(true));
+        QVERIFY(!local.selected.contains(id));
+    }
+
+    void deliveryPerCoreTraffic() {
+        // One minute of changing loads, sampled once per second. Compare the
+        // actual outbound rows, excluding each peer's initial sync.
+        for (const auto &preset : QStringList{"realtime", "balanced", "efficient"}) {
+            PublishingPolicy peer;
+            QJsonArray previous;
+            int changes = 0;
+            for (int tick = 0; tick <= 60; ++tick) {
+                QJsonArray samples;
+                for (int core = 0; core < 32; ++core)
+                    samples.append(QJsonObject{{"id", QString::number(core)}, {"kind", "number"},
+                        {"name", QString("Core %1 T0 Usage").arg(core)}, {"unit", "%"}, {"source", "hwinfo"},
+                        {"value", (core + tick) % 100}});
+                const auto frame = peer.apply({{"_delivery_preset", preset}, {"sensors", samples}}, false, tick * 1000);
+                const auto published = frame.value("sensors").toArray();
+                QCOMPARE(published.size(), samples.size());
+                for (int i = 0; i < previous.size(); ++i)
+                    changes += previous.at(i) != published.at(i);
+                previous = published;
+                if (tick == 60)
+                    QCOMPARE(published, samples);
+            }
+            QCOMPARE(changes, 32 * (preset == "realtime" ? 60 : preset == "balanced" ? 4 : 2));
+        }
+    }
+
+    void deliveryExistingProfileKeepsRates() {
+        for (const bool custom : {false, true}) {
+            QTemporaryDir dir;
+            {
+                QSettings profile(dir.filePath("test-settings.yaml"), SettingsStore::format());
+                profile.setValue("port", 0);
+                if (custom) {
+                    profile.setValue("publishingNormalMs", 7400);
+                    profile.setValue("publishingHighMs", 350);
+                }
+            }
+            Controller local(dir.path(), true);
+            const auto info = local.info();
+            QCOMPARE(info.value("publishingPreset").toString(), custom ? QString("custom") : QString("realtime"));
+            QCOMPARE(info.value("publishingNormalMs").toInt(), custom ? 7400 : 1000);
+            QCOMPARE(info.value("publishingHighMs").toInt(), custom ? 350 : 100);
+        }
     }
 
     void publishingScopesRoundingAndRates() {
@@ -8380,7 +11832,9 @@ private slots:
         QTRY_COMPARE(local.browserModel.rowCount(), 2);
         local.setCategoryPublishing(category, 3, true);
         local.setCategoryPublishing(category, 2, false);
+        const auto epochBeforeFast = local.snapshotEpoch;
         local.setCategoryPublishing(category, 4, true);
+        QCOMPARE(local.snapshotEpoch, epochBeforeFast);
         for (const auto &id : {"alpha", "beta"}) {
             QVERIFY(local.selected.contains(id));
             QCOMPARE(local.publishingPolicies[id].toObject()["scope"].toInt(), 1);
@@ -9056,8 +12510,34 @@ private slots:
         }
         window->setMinimumHeight(minimumHeight);
         window->resize(1160, 884);
-        auto *maximise = window->findChild<QObject *>("windowMaximise");
-        QVERIFY(maximise);
+        window->setY(window->screen()->availableGeometry().top());
+        auto *minimise = window->findChild<QQuickItem *>("windowMinimise");
+        auto *maximise = window->findChild<QQuickItem *>("windowMaximise");
+        auto *close = window->findChild<QQuickItem *>("windowClose");
+        auto *hint = window->findChild<QQuickItem *>("windowCaptionHint");
+        QVERIFY(minimise && maximise && close && hint);
+        QCOMPARE(hint->parentItem(), title);
+        QVERIFY(!hint->isEnabled());
+        ToolTipHoverInput hoverInput;
+        for (auto *button : {minimise, maximise, close}) {
+            button->installEventFilter(&hoverInput);
+            hoverInput.send(button, QEvent::HoverLeave);
+        }
+        auto hoverCaption = [&](QQuickItem *button, const QString &label) {
+            hoverInput.send(button, QEvent::HoverEnter);
+            QTRY_COMPARE(hint->property("text").toString(), label);
+            QVERIFY(hint->isVisible());
+            QVERIFY(hint->y() >= title->height());
+            QVERIFY(hint->x() >= 0 && hint->x() + hint->width() <= title->width());
+            QSignalSpy visibility(hint, &QQuickItem::visibleChanged);
+            QTest::qWait(150);
+            QCOMPARE(visibility.count(), 0);
+            QVERIFY(hint->isVisible());
+            hoverInput.send(button, QEvent::HoverLeave);
+            QTRY_VERIFY(!hint->isVisible());
+        };
+        hoverCaption(minimise, QStringLiteral("Minimise"));
+        hoverCaption(maximise, QStringLiteral("Maximise"));
         QVERIFY(QMetaObject::invokeMethod(maximise, "clicked"));
         QTRY_COMPARE(window->visibility(), QWindow::Maximized);
         QVERIFY(window->minimumWidth() <= window->property("availableWindowWidth").toInt());
@@ -9081,18 +12561,16 @@ private slots:
             };
             QTRY_VERIFY_WITH_TIMEOUT(fitsWorkArea(), 5000);
         }
+        hoverCaption(maximise, QStringLiteral("Restore window"));
+        hoverCaption(close, QStringLiteral("Close to system tray"));
         QVERIFY(QMetaObject::invokeMethod(maximise, "clicked"));
         QTRY_COMPARE(window->visibility(), QWindow::Windowed);
-        auto *minimise = window->findChild<QObject *>("windowMinimise");
-        QVERIFY(minimise);
         QVERIFY(QMetaObject::invokeMethod(minimise, "clicked"));
         QTRY_COMPARE(window->visibility(), QWindow::Minimized);
         window->showNormal();
         QTest::qWait(100);
         if (!qEnvironmentVariableIsEmpty("WHAT_FRAME_PREVIEW"))
             window->grabWindow().save(qEnvironmentVariable("WHAT_FRAME_PREVIEW"));
-        auto *close = window->findChild<QObject *>("windowClose");
-        QVERIFY(close);
         QVERIFY(QMetaObject::invokeMethod(close, "clicked"));
         QTRY_VERIFY(!window->isVisible());
     }
@@ -9181,12 +12659,489 @@ private slots:
         QVERIFY(!local.selected.contains("unshared_fixture_b"));
     }
 
+    void fluxExtendedPermissionsAndSavedTargets() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        const auto port = availableFluxPort();
+        QVERIFY(port);
+        local.setFluxPort(port);
+        local.fluxProbeOverride = [] {
+            return QJsonObject{{"supported", true}, {"running", true}, {"status", "Fixture"},
+                               {"outdoor", 6500}, {"indoor", 4200}, {"late", 3450}};
+        };
+        const auto dispatched = std::make_shared<std::atomic_int>(0);
+        local.fluxDispatchOverride = [dispatched](const QString &action, const std::function<bool()> &cancelled) {
+            if (action != "open_settings" || cancelled())
+                return QStringLiteral("Unexpected dispatch");
+            ++*dispatched;
+            return QString{};
+        };
+        QSignalSpy replies(&local, &Controller::fluxControlResult);
+        local.setFluxExtended(true);
+        QVERIFY(!local.fluxExtended());
+        local.setModuleEnabled("flux", true);
+        QVERIFY(local.fluxReceiver.isListening());
+        local.setFluxLocalControl(true);
+        local.setFluxHaControl(true);
+        local.setFluxCloudControl(true);
+        for (const auto *key : {"fluxExtended", "fluxLocalControl", "fluxHaControl", "fluxCloudControl"})
+            QVERIFY(!local.info()[key].toBool());
+        QVERIFY(!local.fluxProbeTimer.isActive());
+        local.requestFluxControl("brighter");
+        QCOMPARE(replies.size(), 1);
+        QVERIFY(!replies.takeFirst().first().toBool());
+
+        local.setFluxExtended(true);
+        QTRY_VERIFY(local.fluxControlsAvailable());
+        QVERIFY(local.fluxProbeTimer.isActive());
+        const QVariantMap targets{{"outdoor", 6500}, {"indoor", 4200}, {"late", 3450}};
+        QCOMPARE(local.fluxSchedule(), targets);
+        QVERIFY(!local.fluxConnected());
+        local.setFluxCloudControl(true);
+        QVERIFY(!local.info()["fluxCloudControl"].toBool());
+        local.setFluxHaControl(true);
+        const auto shared = [&local](bool cloud) {
+            return PublishingPolicy{}.apply(local.snapshot(), cloud, 0)["flux"].toObject();
+        };
+        const auto actions = shared(false)["actions"].toArray();
+        QCOMPARE(actions.size(), 7);
+        for (const auto *operation : {"brighter", "dimmer", "warmer", "cooler", "toggle_disable",
+                                      "toggle_grayscale", "toggle_darkroom"})
+            QVERIFY2(actions.contains(QString::fromLatin1(operation)), operation);
+        QVERIFY(!actions.contains(QStringLiteral("open_settings")));
+        QVERIFY(!shared(true)["control_enabled"].toBool());
+        QVERIFY(shared(true)["actions"].toArray().isEmpty());
+        local.requestFluxControl("open_settings");
+        QCOMPARE(replies.size(), 1);
+        QVERIFY(!replies.takeFirst().first().toBool());
+        local.setFluxCloudControl(true);
+        QCOMPARE(shared(true)["actions"].toArray(), actions);
+        local.setFluxLocalControl(true);
+        local.requestFluxControl("unlisted");
+        QCOMPARE(replies.size(), 1);
+        QVERIFY(!replies.takeFirst().first().toBool());
+        QCOMPARE(dispatched->load(), 0);
+        local.requestFluxControl("open_settings");
+        QTRY_COMPARE(replies.size(), 1);
+        const auto reply = replies.takeFirst();
+        QVERIFY(reply.first().toBool());
+        QVERIFY(reply.at(1).toString().contains("Sent"));
+        QCOMPARE(dispatched->load(), 1);
+        const auto backup = ConfigurationFile::decode(ConfigurationFile::encode(ConfigurationFile::snapshot(local.settings)));
+        QVERIFY2(backup.error.isEmpty(), qPrintable(backup.error));
+        for (const auto *key : {"extended", "local_control", "ha_control", "cloud_control"})
+            QVERIFY2(backup.values.value(QStringLiteral("modules/flux/") + key).toBool(), key);
+        local.setFluxHaControl(false);
+        QVERIFY(!local.info()["fluxCloudControl"].toBool());
+        QVERIFY(local.info()["fluxLocalControl"].toBool());
+
+        local.setSensorEnabled("flux_evening_target", true);
+        const auto evening = [&local] {
+            for (const auto &entry : local.snapshot()["sensors"].toArray()) {
+                const auto row = entry.toObject();
+                if (row["id"] == "flux_evening_target")
+                    return row;
+            }
+            return QJsonObject{};
+        };
+        QVERIFY(fluxExchange(port, fluxPost(port, "ct=3400&bri=1")).startsWith("HTTP/1.1 200"));
+        QVERIFY(local.fluxConnected());
+        local.expireFlux();
+        QVERIFY(!local.fluxConnected());
+        QCOMPARE(local.fluxSchedule(), targets);
+        QVERIFY(evening()["available"].toBool());
+        QCOMPARE(evening()["value"].toInt(), 4200);
+        local.setFluxExtended(false);
+        QVERIFY(local.fluxSchedule().isEmpty());
+        QVERIFY(evening().isEmpty());
+        QVERIFY(!local.fluxProbeTimer.isActive());
+        QVERIFY(!local.info()["fluxLocalControl"].toBool());
+        QVERIFY(fluxExchange(port, fluxPost(port, "ct=4100&bri=1")).startsWith("HTTP/1.1 200"));
+        QCOMPARE(local.catalog.value("flux_colour_temperature")["value"].toInt(), 4100);
+    }
+
+    void fluxSharingCountAndDiagnostics() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.setModuleEnabled("windows", false);
+        const auto port = availableFluxPort();
+        QVERIFY(port);
+        QVERIFY(local.setFluxPort(port).isEmpty());
+        local.setModuleEnabled("flux", true);
+        local.fluxProbeOverride = [] {
+            return QJsonObject{{"running", true}, {"supported", true}, {"status", "Ready"}, {"late", 3450}};
+        };
+        local.setFluxExtended(true);
+        QTRY_VERIFY(local.fluxControlsAvailable());
+        local.selectSensors("none");
+        local.setSensorEnabled("flux_colour_temperature", true);
+        local.setSensorEnabled("flux_bedtime_target", true);
+        const auto verifyCount = [&local](int count) {
+            QCOMPARE(local.snapshot()["sensors"].toArray().size(), count);
+            QCOMPARE(local.info()["selected"].toInt(), count);
+            QTRY_COMPARE(local.uiInfo()["selected"].toInt(), count);
+        };
+        verifyCount(2);
+        local.setFluxExtended(false);
+        verifyCount(1);
+        QVERIFY(!local.snapshot().contains("flux"));
+        QVERIFY(local.selected.contains("flux_bedtime_target"));
+        local.setFluxExtended(true);
+        QTRY_VERIFY(local.fluxControlsAvailable());
+        verifyCount(2);
+
+        // The public lighting feed can remain healthy after a binary update disables the controls.
+        local.fluxProbeOverride = [] {
+            return QJsonObject{{"running", true}, {"supported", false}, {"version", "4.151.0.0"},
+                               {"status", "Unverified f.lux fixture"}};
+        };
+        local.refreshFluxControls();
+        QTRY_VERIFY(!local.fluxControlsAvailable());
+        QVERIFY(fluxExchange(port, fluxPost(port, "ct=4000&bri=1")).startsWith("HTTP/1.1 200"));
+        QVERIFY(local.fluxConnected());
+        QVERIFY(local.moduleIssues()["flux"].toString().contains("Unverified f.lux fixture"));
+        local.prepareDiagnosticReport();
+        QTRY_VERIFY_WITH_TIMEOUT(!local.diagnosticReportBusy(), 5000);
+        const auto report = local.diagnosticReport();
+        QVERIFY(report.contains("Unverified f.lux fixture"));
+        QVERIFY(report.contains("4.151.0.0"));
+        QVERIFY(report.contains("extended controls enabled") && report.contains("controls available"));
+        local.setFluxExtended(false);
+        QVERIFY(!local.moduleIssues().contains("flux"));
+    }
+
+    void fluxExtendedRevocationAndProbeGeneration() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        const auto port = availableFluxPort();
+        QVERIFY(port);
+        local.setFluxPort(port);
+        local.setModuleEnabled("flux", true);
+        const auto entered = std::make_shared<QSemaphore>();
+        const auto resume = std::make_shared<QSemaphore>();
+        const auto finished = std::make_shared<QSemaphore>();
+        const auto release = qScopeGuard([resume] { resume->release(2); });
+        local.fluxProbeOverride = [entered, resume, finished] {
+            entered->release();
+            resume->tryAcquire(1, 10000);
+            finished->release();
+            return QJsonObject{{"supported", true}, {"running", true}, {"outdoor", 3100}};
+        };
+        local.setFluxExtended(true);
+        QTRY_VERIFY(entered->available());
+        local.setFluxExtended(false);
+        local.fluxProbeOverride = [] {
+            return QJsonObject{{"supported", false}, {"running", true}, {"status", "Unsupported fixture"}};
+        };
+        local.setFluxExtended(true);
+        QTRY_COMPARE(local.fluxControlsStatus(), QStringLiteral("Unsupported fixture"));
+        resume->release();
+        QTRY_VERIFY(finished->available());
+        QCoreApplication::processEvents();
+        QVERIFY(!local.fluxControlsAvailable());
+        QVERIFY(local.fluxSchedule().isEmpty());
+        local.setFluxLocalControl(true);
+        QSignalSpy replies(&local, &Controller::fluxControlResult);
+        local.requestFluxControl("warmer");
+        QCOMPARE(replies.size(), 1);
+        QVERIFY(!replies.takeFirst().first().toBool());
+
+        local.fluxProbeOverride = [] {
+            return QJsonObject{{"supported", true}, {"running", true}, {"status", "Fixture"}, {"outdoor", 6500}};
+        };
+        local.refreshFluxControls();
+        QTRY_VERIFY(local.fluxControlsAvailable());
+        QCOMPARE(local.fluxSchedule().value("outdoor").toInt(), 6500);
+        const auto dispatchEntered = std::make_shared<QSemaphore>();
+        const auto sent = std::make_shared<std::atomic_int>(0);
+        local.fluxDispatchOverride = [dispatchEntered, resume, sent](const QString &, const std::function<bool()> &cancelled) {
+            dispatchEntered->release();
+            if (!resume->tryAcquire(1, 10000) || cancelled())
+                return QStringLiteral("Cancelled");
+            ++*sent;
+            return QString{};
+        };
+        local.requestFluxControl("warmer");
+        QTRY_VERIFY(dispatchEntered->available());
+        QVERIFY(local.info()["fluxControlBusy"].toBool());
+        local.requestFluxControl("cooler");
+        QCOMPARE(replies.size(), 1);
+        QVERIFY(!replies.takeFirst().first().toBool());
+        local.setFluxLocalControl(false);
+        resume->release();
+        QTRY_COMPARE(replies.size(), 1);
+        QVERIFY(!replies.takeFirst().first().toBool());
+        QVERIFY(!local.info()["fluxControlBusy"].toBool());
+        QCOMPARE(sent->load(), 0);
+
+        local.setFluxLocalControl(true);
+        local.requestFluxControl("warmer");
+        QTRY_VERIFY(dispatchEntered->available() == 2);
+        bool workerStopped = false;
+        QObject receiver;
+        local.fluxCommandWorker->notifyWhenStopped(&receiver, [&workerStopped] { workerStopped = true; });
+        local.setFluxExtended(false);
+        resume->release();
+        QTRY_COMPARE(replies.size(), 1);
+        QVERIFY(!replies.takeFirst().first().toBool());
+        QTRY_VERIFY(workerStopped);
+        QVERIFY(!local.fluxCommandWorker);
+        QCOMPARE(sent->load(), 0);
+
+        local.setFluxExtended(true);
+        QTRY_VERIFY(local.fluxControlsAvailable());
+        local.setFluxLocalControl(true);
+        local.fluxDispatchOverride = [](const QString &, const std::function<bool()> &) -> QString {
+            throw std::runtime_error("fixture dispatch failure");
+        };
+        local.requestFluxControl("cooler");
+        QTRY_COMPARE(replies.size(), 1);
+        QVERIFY(!replies.takeFirst().first().toBool());
+        QVERIFY(!local.info()["fluxControlBusy"].toBool());
+        local.fluxProbeOverride = []() -> QJsonObject { throw std::runtime_error("fixture probe failure"); };
+        local.refreshFluxControls();
+        QTRY_VERIFY(!local.fluxControlsAvailable());
+        QVERIFY(local.fluxSchedule().isEmpty());
+    }
+
+    void fluxReceiverValidatesLocalPosts() {
+        FluxReceiver receiver;
+        QVERIFY(receiver.start(0).isEmpty());
+        const auto port = quint16(QUrl(receiver.url()).port());
+        QVERIFY(port > 0);
+        QCOMPARE(receiver.url(), QString("http://127.0.0.1:%1/flux").arg(port));
+        QSignalSpy samples(&receiver, &FluxReceiver::sampleReceived);
+        // f.lux 4.150 sends a single NUL, which may arrive after the headers.
+        const QByteArray query = "ct=3450&bri=0.325628&unitfade=0.000000&huect=2633";
+        const auto headers = fluxPost(port, query, "Content-Length: 1\r\n");
+        QTcpSocket sender;
+        sender.setProxy(QNetworkProxy::NoProxy);
+        sender.connectToHost(QHostAddress::LocalHost, port);
+        QVERIFY(sender.waitForConnected(1500));
+        QCOMPARE(sender.write(headers), headers.size());
+        QTest::qWait(30);
+        QVERIFY(samples.isEmpty());
+        QCOMPARE(sender.write("\0", 1), 1);
+        QTRY_COMPARE(samples.size(), 1);
+        const auto live = samples.first().first().value<FluxSample>();
+        QCOMPARE(live.kelvin, 3450);
+        QCOMPARE(live.brightness, 0.325628);
+        QCOMPARE(live.unitFade.value_or(-1), 0.0);
+        QCOMPARE(live.hueKelvin.value_or(0), 2633);
+        QVERIFY(fluxExchange(port, fluxPost(port, "bri=1&ct=6500")).startsWith("HTTP/1.1 200"));
+        QVERIFY(fluxExchange(port, "POST /flux?ct=1000&bri=0 HTTP/1.0\r\n\r\n").startsWith("HTTP/1.1 200"));
+        QCOMPARE(samples.size(), 3);
+        const auto legacy = samples.last().first().value<FluxSample>();
+        QCOMPARE(legacy.brightness, 0.0);
+        QVERIFY(!legacy.unitFade && !legacy.hueKelvin);
+        QVERIFY(fluxExchange(port, fluxPost(port, "huect=4101&future=7&bri=1.000000&unitfade=1&ct=6500"))
+                    .startsWith("HTTP/1.1 200"));
+        QCOMPARE(samples.last().first().value<FluxSample>().unitFade.value_or(-1), 1.0);
+        QVERIFY(fluxExchange(port, fluxPost(port, "ct=800&bri=0&huect=746")).startsWith("HTTP/1.1 200"));
+        const auto minimum = samples.last().first().value<FluxSample>();
+        QCOMPARE(minimum.kelvin, 800);
+        QCOMPARE(minimum.hueKelvin.value_or(0), 746);
+        QVERIFY(fluxExchange(port, fluxPost(port, "ct=100000&bri=1&huect=10000")).startsWith("HTTP/1.1 200"));
+        QCOMPARE(samples.last().first().value<FluxSample>().kelvin, 100000);
+        for (const auto *bad : {"ct=4000", "ct=4000&ct=4000", "ct=4000&bri=.2&bri=1",
+                                "ct=799&bri=0", "ct=100001&bri=1", "ct=6500&bri=1.001",
+                                "ct=NaN&bri=0", "ct=6500&bri=nan", "ct=6000&bri=-1",
+                                "ct=4500&bri=1&huect=0", "ct=4500&bri=1&unitfade=1.1",
+                                "ct=4500&bri=1&unitfade=0&unitfade=1", "ct=4500&bri=0&bri=1"})
+            QVERIFY2(fluxExchange(port, fluxPost(port, bad)).startsWith("HTTP/1.1 400"), bad);
+        const auto post = fluxPost(port, query);
+        QVERIFY(fluxExchange(port, headers + "x").startsWith("HTTP/1.1 400"));
+        QVERIFY(fluxExchange(port, QByteArray(post).replace("POST ", "GET ")).startsWith("HTTP/1.1 405"));
+        QVERIFY(fluxExchange(port, QByteArray(post).replace("/flux?", "/?")).startsWith("HTTP/1.1 404"));
+        QVERIFY(fluxExchange(port, QByteArray(post).replace("127.0.0.1", "evil.test")).startsWith("HTTP/1.1 403"));
+        QVERIFY(fluxExchange(port, fluxPost(port, query, "Origin: null\r\n")).startsWith("HTTP/1.1 403"));
+        QVERIFY(fluxExchange(port, fluxPost(port, query, "Transfer-Encoding: chunked\r\n")).startsWith("HTTP/1.1 400"));
+        QVERIFY(fluxExchange(port, QByteArray(8193, 'x')).startsWith("HTTP/1.1 431"));
+        QCOMPARE(samples.size(), 6);
+        receiver.stop();
+        QVERIFY(!receiver.isListening());
+        QVERIFY(receiver.url().isEmpty());
+    }
+
+    void fluxModuleLifecycle() {
+        QTemporaryDir dir;
+        QTcpServer occupied;
+        occupied.setProxy(QNetworkProxy::NoProxy);
+        QVERIFY(occupied.listen(QHostAddress::LocalHost, 0));
+        const auto port = occupied.serverPort();
+        quint16 nextPort = 0;
+        {
+            Controller local(dir.path(), true);
+            QVERIFY(!local.moduleEnabled("flux"));
+            QVERIFY(!local.fluxReceiver.isListening());
+            QVERIFY(!local.fluxHeartbeat());
+            QVERIFY(!local.setFluxPort(80).isEmpty());
+            QVERIFY(!local.setFluxPort(65536).isEmpty());
+            QVERIFY(local.setFluxPort(local.activePort).contains("WHAT API"));
+            QVERIFY(!local.setFluxPort(port).isEmpty());
+            QCOMPARE(local.fluxPort(), 18768);
+            // A previously valid saved port may be occupied by another app at startup.
+            local.settings.setValue("modules/flux/port", port);
+            local.setModuleEnabled("flux", true);
+            local.retryFlux();
+            QVERIFY(!local.fluxReceiver.isListening());
+            QVERIFY(local.info()["fluxCanRetry"].toBool());
+            local.setFluxHeartbeat(true);
+            QVERIFY(!local.fluxExpiry.isActive());
+            QVERIFY(local.fluxStatus().contains(QString::number(port)));
+            QVERIFY(local.moduleIssues().contains("flux"));
+            QVERIFY(local.info()["fluxUrl"].toString().isEmpty());
+            occupied.close();
+            local.retryFlux();
+            QVERIFY(local.fluxReceiver.isListening());
+            QVERIFY(local.fluxExpiry.remainingTime() > 150000);
+            QVERIFY(!local.info()["fluxCanRetry"].toBool());
+            local.fluxExpiry.start(1);
+            QTRY_VERIFY(local.fluxFeedIssue());
+            QVERIFY(local.moduleIssues()["flux"].toString().contains("No update received"));
+            local.setFluxHeartbeat(false);
+            QVERIFY(!local.fluxFeedIssue());
+            QVERIFY(!local.fluxExpiry.isActive());
+            const int apiPort = local.activePort;
+            local.saveSettings(1, 5, port, "unknown", false);
+            QCOMPARE(local.activePort, apiPort);
+            QVERIFY(!local.moduleIssues().contains("flux"));
+            QVERIFY(!local.fluxConnected());
+            QVERIFY(!local.catalog.value("flux_colour_temperature")["available"].toBool());
+            QVERIFY(local.selected.contains("flux_relative_brightness"));
+            const auto post = fluxPost(port, "ct=3450&bri=0.325628&unitfade=0.000000&huect=2633",
+                                       "Content-Length: 1\r\n") + '\0';
+            QVERIFY(fluxExchange(port, post).startsWith("HTTP/1.1 200"));
+            QVERIFY(local.info()["fluxConnected"].toBool());
+            QVERIFY(!local.fluxExpiry.isActive());
+            QCOMPARE(local.catalog.value("flux_colour_temperature")["value"].toInt(), 3450);
+            QCOMPARE(local.catalog.value("flux_relative_brightness")["value"].toDouble(), 32.5628);
+            QCOMPARE(local.catalog.value("flux_unit_fade")["value"].toDouble(-1), 0.0);
+            QCOMPARE(local.catalog.value("flux_hue_colour_temperature")["value"].toInt(), 2633);
+            QVERIFY(fluxExchange(port, fluxPost(port, "ct=3450&bri=0.325628&unitfade=0.012&huect=2634"))
+                        .startsWith("HTTP/1.1 200"));
+            QCOMPARE(local.catalog.value("flux_unit_fade")["value"].toDouble(), 0.012);
+            QCOMPARE(local.catalog.value("flux_hue_colour_temperature")["value"].toInt(), 2634);
+            QVERIFY(fluxExchange(port, fluxPost(port, "ct=3450&bri=0.325628")).startsWith("HTTP/1.1 200"));
+            QVERIFY(!local.catalog.value("flux_unit_fade")["available"].toBool());
+            QVERIFY(local.catalog.value("flux_hue_colour_temperature")["value"].isNull());
+            QVERIFY(fluxExchange(port, post).startsWith("HTTP/1.1 200"));
+            local.setBrowserFilters("", "flux", false, false);
+            local.collapseCategories(false);
+            int readings = 0;
+            for (const auto &item : local.browser()) {
+                const auto row = item.toMap();
+                if (row["header"].toBool())
+                    continue;
+                QCOMPARE(row["source"].toString(), QString("flux"));
+                QVERIFY(row["available"].toBool());
+                ++readings;
+            }
+            QCOMPARE(readings, 4);
+            local.setSensorEnabled("flux_relative_brightness", false);
+            local.setSensorEnabled("flux_unit_fade", false);
+            local.setSensorEnabled("flux_hue_colour_temperature", false);
+            auto shared = [&] {
+                QJsonArray rows;
+                for (const auto &row : local.snapshot()["sensors"].toArray())
+                    if (row.toObject()["source"] == "flux")
+                        rows.append(row);
+                return rows;
+            };
+            QCOMPARE(shared().size(), 1);
+            QCOMPARE(shared().first().toObject()["unit"].toString(), QString("K"));
+            local.setFluxHeartbeat(true);
+            QVERIFY(local.fluxExpiry.isActive());
+            // Keep a POST in progress on the original URL while applying invalid replacements.
+            QTcpSocket pendingPost;
+            pendingPost.setProxy(QNetworkProxy::NoProxy);
+            pendingPost.connectToHost(QHostAddress::LocalHost, port);
+            QVERIFY(pendingPost.waitForConnected(1500));
+            const auto partial = fluxPost(port, "ct=4200&bri=1", "Content-Length: 1\r\n");
+            QCOMPARE(pendingPost.write(partial), partial.size());
+            pendingPost.flush();
+            const auto accepted = [&] {
+                for (auto *socket : local.fluxReceiver.findChildren<QTcpSocket *>())
+                    if (socket->peerPort() == pendingPost.localPort())
+                        return true;
+                return false;
+            };
+            QTRY_VERIFY(accepted());
+            const auto originalUrl = local.fluxReceiver.url();
+            const auto originalReceived = local.fluxLastReceived;
+            QVERIFY(occupied.listen(QHostAddress::LocalHost, 0));
+            QVERIFY(local.setFluxPort(occupied.serverPort()).contains(QString::number(occupied.serverPort())));
+            QVERIFY(local.setFluxPort(local.activePort).contains("WHAT API"));
+            QCOMPARE(local.fluxPort(), int(port));
+            QCOMPARE(local.fluxReceiver.url(), originalUrl);
+            QCOMPARE(local.fluxLastReceived, originalReceived);
+            QVERIFY(local.fluxConnected());
+            QVERIFY(local.fluxExpiry.isActive());
+            QCOMPARE(shared().first().toObject()["value"].toInt(), 3450);
+            QCOMPARE(pendingPost.write("\0", 1), 1);
+            QTRY_COMPARE(local.catalog.value("flux_colour_temperature")["value"].toInt(), 4200);
+            occupied.close();
+            local.fluxExpiry.start(15000);
+            QVERIFY(fluxExchange(port, post).startsWith("HTTP/1.1 200"));
+            QVERIFY(local.fluxExpiry.remainingTime() > 150000);
+            local.fluxExpiry.start(1);
+            QTRY_VERIFY(!local.fluxConnected());
+            QVERIFY(local.moduleIssues().contains("flux"));
+            QVERIFY(!shared().first().toObject()["available"].toBool());
+            QVERIFY(fluxExchange(port, post).startsWith("HTTP/1.1 200"));
+            QVERIFY(local.fluxConnected());
+            QVERIFY(shared().first().toObject()["available"].toBool());
+            nextPort = availableFluxPort();
+            QVERIFY(nextPort && nextPort != port);
+            QVERIFY(local.setFluxPort(nextPort).isEmpty());
+            QVERIFY(local.fluxReceiver.isListening());
+            QVERIFY(!local.fluxConnected());
+            QVERIFY(local.fluxExpiry.remainingTime() > 150000);
+            QVERIFY(!local.fluxFeedIssue());
+            local.settings.sync();
+            const auto backup = ConfigurationFile::decode(
+                ConfigurationFile::encode(ConfigurationFile::snapshot(local.settings)));
+            QVERIFY2(backup.error.isEmpty(), qPrintable(backup.error));
+            QCOMPARE(backup.values["modules/flux/port"].toInt(), int(nextPort));
+            QVERIFY(backup.values["modules/flux/enabled"].toBool());
+            QVERIFY(backup.values["modules/flux/heartbeat"].toBool());
+        }
+        Controller restored(dir.path(), true);
+        QCOMPARE(restored.fluxPort(), int(nextPort));
+        QVERIFY(restored.fluxHeartbeat());
+        QVERIFY(restored.fluxReceiver.isListening());
+        QVERIFY(!restored.fluxConnected());
+        QVERIFY(restored.fluxExpiry.remainingTime() > 150000);
+        restored.fluxExpiry.start(1);
+        QTRY_VERIFY(restored.fluxFeedIssue());
+        QVERIFY(fluxExchange(nextPort, fluxPost(nextPort, "ct=3450&bri=1")).startsWith("HTTP/1.1 200"));
+        QVERIFY(!restored.fluxFeedIssue());
+        QVERIFY(restored.fluxConnected());
+        QVERIFY(!restored.selected.contains("flux_relative_brightness"));
+        restored.setModuleEnabled("flux", false);
+        QVERIFY(!restored.fluxExpiry.isActive());
+        QVERIFY(!restored.fluxReceiver.isListening());
+        QVERIFY(restored.fluxReceiver.url().isEmpty());
+        restored.setBrowserFilters("", "flux", false, false);
+        QVERIFY(restored.browser().isEmpty());
+        restored.settings.setValue("modules/flux/port", restored.activePort);
+        restored.setModuleEnabled("flux", true);
+        QVERIFY(restored.fluxFeedIssue());
+        QVERIFY(restored.fluxStatus().contains("reserved"));
+        QVERIFY(!restored.info()["fluxCanRetry"].toBool());
+        QVERIFY(!restored.fluxExpiry.isActive());
+    }
+
     void mqttLiveFixture() {
         const auto fixture = qEnvironmentVariable("WHAT_MQTT_FIXTURE");
         if (fixture.isEmpty())
             QSKIP("Opt-in MQTT broker fixture");
         QTemporaryDir dir;
+        QSettings settings(SettingsStore::profilePath(dir.path(), true), SettingsStore::format());
+        settings.setValue("port", 0);
+        settings.sync();
         Controller local(dir.path(), true);
+        QTRY_VERIFY_WITH_TIMEOUT(local.serviceListening() && local.activePort > 0, 15000);
         local.sampleTimer.stop();
         local.hwinfoTimer.stop();
         local.icueTimer.stop();
@@ -9203,6 +13158,53 @@ private slots:
         local.setSensorPublishing("mqtt_local", 1, false);
         local.setSensorPublishing("mqtt_cloud", 2, false);
         local.setSensorPublishing("mqtt_full", 3, true);
+        const auto fluxPort = availableFluxPort();
+        QVERIFY(fluxPort);
+        local.setFluxPort(fluxPort);
+        local.setModuleEnabled("flux", true);
+        const auto request = fluxPost(fluxPort, "ct=4800&bri=0.500000&unitfade=0.375000&huect=3050",
+                                      "Content-Length: 1\r\n") + '\0';
+        QVERIFY(fluxExchange(fluxPort, request).startsWith("HTTP/1.1 200"));
+        local.setSensorPublishing("flux_colour_temperature", 3, false);
+        local.setSensorPublishing("flux_relative_brightness", 3, false);
+        local.setSensorPublishing("flux_unit_fade", 3, false);
+        local.setSensorPublishing("flux_hue_colour_temperature", 3, false);
+        local.fluxProbeOverride = [] {
+            return QJsonObject{{"supported", true}, {"running", true}, {"status", "Fixture"},
+                               {"outdoor", 6500}, {"indoor", 4200}, {"late", 3450}};
+        };
+        local.fluxDispatchOverride = [](const QString &operation, const std::function<bool()> &cancelled) {
+            return !cancelled() && operation == "warmer" ? QString{} : QStringLiteral("Invalid fixture command");
+        };
+        local.setFluxExtended(true);
+        QTRY_VERIFY(local.fluxControlsAvailable());
+        // Only the vendor ABI is simulated. Reads, writes and their callbacks
+        // run on the same worker and controller paths as a real mixer.
+        local.saveVoicemeeter(true, false, false);
+        static QHash<QByteArray, float> mixerValues;
+        mixerValues = {{"Strip[0].Gain", -8.5f}, {"Strip[0].Mute", 0.0f}, {"Strip[0].Solo", 0.0f}};
+        VoicemeeterRemote::Api mixerApi;
+        mixerApi.login = mixerApi.logout = mixerApi.dirty = []() -> long { return 0; };
+        mixerApi.type = [](long *value) -> long { *value = 2; return 0; };
+        mixerApi.version = [](long *value) -> long { *value = 0x02010000; return 0; };
+        mixerApi.getFloat = [](char *key, float *value) -> long {
+            *value = mixerValues.value(key, 0.0f);
+            return 0;
+        };
+        mixerApi.getString = [](char *, unsigned short *label) -> long { label[0] = 0; return 0; };
+        mixerApi.setFloat = [](char *key, float value) -> long {
+            auto it = mixerValues.find(key);
+            if (it == mixerValues.end())
+                return -3;
+            it.value() = value;
+            return 0;
+        };
+        local.voicemeeterJob = std::make_unique<BackgroundWorker>("Fixture Voicemeeter");
+        local.voicemeeterRemote = std::make_shared<VoicemeeterRemote>(mixerApi);
+        local.pollVoicemeeter();
+        QTRY_VERIFY(local.voicemeeterData["connected"].toBool());
+        local.setSensorPublishing("voicemeeter_strip_0_gain", 3, false);
+        local.setSensorPublishing("voicemeeter_strip_0_mute", 3, false);
         local.publishTimer.setInterval(1000);
         local.publishTimer.start();
         local.publish();
@@ -9240,6 +13242,17 @@ private slots:
                     }
                     else if (command == "direct")
                         setRemote(local, false, {});
+                    else if (command == "control-local-mixer") {
+                        local.saveVoicemeeter(true, true, false);
+                        local.setFluxHaControl(true);
+                    } else if (command == "share-mixer") {
+                        local.saveVoicemeeter(true, false, true);
+                        local.setFluxHaControl(false);
+                    } else if (command == "control-cloud-mixer") {
+                        local.saveVoicemeeter(true, true, true);
+                        local.setFluxHaControl(true);
+                        local.setFluxCloudControl(true);
+                    }
                     else if (command == "revoke")
                         local.setSensorPublishing("mqtt_full", 1, true);
                 }
@@ -9247,6 +13260,25 @@ private slots:
             QTest::qWait(50);
         }
         local.stopService();
+    }
+
+    void hiddenMainWindowDefersUiStatus() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.setMainUiPresented(false);
+        QSignalSpy ui(&local, &Controller::uiChanged);
+        QSignalSpy diagnostics(&local, &Controller::diagnosticSettingsChanged);
+        local.stopService();
+        local.setDiagnosticLogging(true);
+        QVERIFY(local.diagnosticLoggingEnabled());
+        QCOMPARE(diagnostics.count(), 1);
+        QVERIFY(!local.trayConnectionInfo()["active"].toBool());
+        QVERIFY(!local.uiRefreshTimer.isActive());
+        QCOMPARE(ui.count(), 0);
+        local.setMainUiPresented(true);
+        QCOMPARE(ui.count(), 1);
+        QCOMPARE(local.uiInfo()["diagnosticLogging"].toBool(), true);
+        QCOMPARE(local.uiInfo()["running"].toBool(), false);
     }
 
     void trayConnectionControlsFollowTransport() {
@@ -9269,6 +13301,134 @@ private slots:
         QCOMPARE(local.installations().first().toMap()["enabled"], before["enabled"]);
         local.stopTrayConnection();
         QVERIFY(!local.server.isListening());
+    }
+
+    void qmlConnectionEditsAreIndependent() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        local.setMainUiPresented(true);
+        local.saveSettings(2.5, 5, 18878, "free", false);
+        local.uiInfoValid = false;
+        UpdateManager updater(dir.path(), true);
+        QQmlApplicationEngine engine;
+        engine.setInitialProperties({{"controller", QVariant::fromValue(&local)},
+                                     {"updater", QVariant::fromValue(&updater)}});
+        engine.load(QUrl("qrc:/qml/pages/SettingsPage.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *page = engine.rootObjects().first();
+        QTRY_VERIFY(page->property("ready").toBool());
+        auto *port = page->findChild<QObject *>("portInput");
+        auto *heartbeat = page->findChild<QObject *>("heartbeatInput");
+        QVERIFY(port && heartbeat);
+        // Keep the QML status deliberately stale during editingFinished.
+        local.uiRefreshTimer.stop();
+        local.uiRefreshTimer.setInterval(60000);
+        heartbeat->setProperty("value", 17);
+        QVERIFY(QMetaObject::invokeMethod(heartbeat, "valueModified"));
+        QTRY_COMPARE(local.publishTimer.interval(), 17000);
+        QCOMPARE(local.uiInfo()["publishSeconds"].toInt(), 5);
+        port->setProperty("text", "18879");
+        QVERIFY(QMetaObject::invokeMethod(port, "textEdited"));
+        QVERIFY(QMetaObject::invokeMethod(port, "editingFinished"));
+        QCOMPARE(local.configuredPort(), 18879);
+        QCOMPARE(local.publishTimer.interval(), 17000);
+        QCOMPARE(local.settings.value("publish_seconds").toInt(), 17);
+        QCOMPARE(heartbeat->property("value").toInt(), 17);
+        heartbeat->setProperty("value", 19);
+        QVERIFY(QMetaObject::invokeMethod(heartbeat, "valueModified"));
+        QTRY_COMPARE(local.publishTimer.interval(), 19000);
+        QCOMPARE(local.configuredPort(), 18879);
+        QCOMPARE(local.sampleTimer.interval(), 2500);
+        QCOMPARE(local.settings.value("license").toString(), QString("free"));
+    }
+
+    void qmlScopedSharingAndCloudPermissions() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        local.sampleTimer.stop();
+        local.hwinfoTimer.stop();
+        local.settings.setValue("modules/beacn/enabled", true);
+        local.settings.setValue("modules/wallpaper/enabled", true);
+        local.setBrowserFilters("ScopeFixture", "windows", false, false, false);
+        local.uiInfoValid = false;
+        QQmlApplicationEngine engine;
+        engine.setInitialProperties({{"controller", QVariant::fromValue(&local)}});
+        engine.loadData(R"(
+            import QtQuick
+            import "qrc:/qml/pages"
+            import "qrc:/qml/modules"
+            Window {
+                id: root
+                required property var controller
+                width: 1100; height: 720
+                SensorsPage { anchors.fill: parent; controller: root.controller; bulkOpen: true }
+                WallpaperSettings { width: 900; controller: root.controller }
+                BeacnSettings { width: 900; controller: root.controller }
+            }
+        )");
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto find = [&](const QString &name) { return visualItem(window->contentItem(), name); };
+        auto *open = find("openWallpaperControls");
+        auto *share = find("shareFiltered");
+        auto *remove = find("unshareFiltered");
+        auto *page = find("sensorsPage");
+        QVERIFY(open && share && remove && page);
+        QTRY_VERIFY(page->property("ready").toBool() && share->isEnabled());
+        const auto filters = local.browserFilters();
+        QVERIFY(QMetaObject::invokeMethod(open, "clicked"));
+        QCOMPARE(local.browserFilters(), filters);
+        auto matching = row("win_scope_fixture", 4);
+        matching["name"] = "ScopeFixture";
+        local.mergeReadings("windows", {matching, row("win_other_fixture", 5)});
+        local.selectSensors("none");
+        local.collapseCategories(true);
+        QVERIFY(QMetaObject::invokeMethod(share, "clicked"));
+        QCOMPARE(local.selected, QSet<QString>{"win_scope_fixture"});
+        local.selected.insert("win_other_fixture");
+        QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
+        QCOMPARE(local.selected, QSet<QString>{"win_other_fixture"});
+        // A later controller-side filter must never be widened by stale checkboxes.
+        local.setBrowserFilters("", "wallpaper", false, false, false);
+        QVERIFY(QMetaObject::invokeMethod(share, "clicked"));
+        QVERIFY(!local.selected.contains("win_scope_fixture"));
+        QVERIFY(QMetaObject::invokeMethod(remove, "clicked"));
+        QVERIFY(local.selected.contains("win_other_fixture"));
+
+        auto *beacn = find("beacnCloudBadge");
+        auto *wallpaper = find("wallpaperCloudBadge");
+        auto *disclosure = find("wallpaperCloudWarning");
+        QVERIFY(beacn && wallpaper && disclosure);
+        for (const bool cloud : {false, true})
+            for (const bool control : {false, true})
+                for (const bool path : {false, true}) {
+                    for (const auto *module : {"beacn", "wallpaper"}) {
+                        const auto prefix = QString("modules/%1/").arg(module);
+                        local.settings.setValue(prefix + "cloud", cloud);
+                        local.settings.setValue(prefix + "control", control);
+                    }
+                    local.settings.setValue("modules/wallpaper/share_path", path);
+                    local.wallpaperData["current_wallpaper"] = "fixture.jpg";
+                    emit local.uiChanged();
+                    const QString label = !cloud ? "Not Allowed" : control ? "Read and control" : "Read only";
+                    QCOMPARE(beacn->property("text").toString(), label);
+                    QCOMPARE(wallpaper->property("text").toString(), label);
+                    QCOMPARE(disclosure->property("text").toString().contains("can read"), cloud && path);
+                    auto reading = row("beacn_fixture", 1);
+                    reading["source"] = "beacn";
+                    PublishingPolicy policy;
+                    const auto frame = policy.apply({{"beacn", local.beacnShared()},
+                                                     {"wallpaper", local.wallpaperShared()},
+                                                     {"sensors", QJsonArray{reading}}, {"_default_scope", 3}},
+                                                    true, 0);
+                    QCOMPARE(!frame["sensors"].toArray().isEmpty(), cloud);
+                    QCOMPARE(frame["wallpaper"].toObject().contains("current_wallpaper"), cloud && path);
+                }
+        window->hide();
     }
 
     void sensorBrowserCollapsesSearchResults() {
@@ -9435,6 +13595,12 @@ private slots:
                 row["source"] = "wallpaper";
                 row["control"] = "wallpaper";
                 row["controlOnly"] = true;
+            } else if (n == 3) {
+                row["id"] = "flux_unit_fade";
+                row["name"] = "Unit fade";
+                row["source"] = "flux";
+                row["value"] = 0.012;
+                row["unit"] = "";
             }
             rows.append(row);
         }
@@ -9471,6 +13637,16 @@ private slots:
                 QCOMPARE(formatted.toMap()["value"].toString(), QLocale().toString(value, 'f', 1));
                 QCOMPARE(formatted.toMap()["unit"].toString(), unit);
             }
+        }
+        for (const double value : {0.004, 0.375, 0.000001, 0.0, 1.0}) {
+            QVariant formatted;
+            const QVariantMap reading{{"source", "flux"}, {"id", "flux_unit_fade"}, {"unit", ""},
+                                      {"value", value}, {"kind", "number"}, {"available", true}};
+            QVERIFY(QMetaObject::invokeMethod(page, "showValue", Q_RETURN_ARG(QVariant, formatted),
+                                              Q_ARG(QVariant, reading)));
+            bool ok = false;
+            QCOMPARE(QLocale().toDouble(formatted.toMap()["value"].toString(), &ok), value);
+            QVERIFY(ok);
         }
         auto *content = list->property("contentItem").value<QQuickItem *>();
         QVERIFY(content);
@@ -9522,6 +13698,10 @@ private slots:
                 ++delegates;
             }
             QVERIFY(delegates < 55); // The other 3,000 readings must not create controls.
+            QVERIFY(rowAt(3));
+            auto *fade = visualItem(rowAt(3), "readingDisplayValue");
+            QVERIFY(fade);
+            QCOMPARE(fade->property("text").toString(), QLocale().toString(0.012, 'f', 3));
             for (int index : {0, 1, 13, 14}) {
                 QVERIFY(rowAt(index));
                 auto *badge = visualItem(rowAt(index), "sensorWritability");
@@ -9540,7 +13720,8 @@ private slots:
         QVERIFY(!visualItem(volumeRow, "beacnControl_volume_2"));
         auto *toggle = visualItem(volumeRow, "expand_dense_14");
         QVERIFY(toggle);
-        QSignalSpy cacheChanges(list, SIGNAL(cacheBufferChanged()));
+        QCOMPARE(list->property("cacheBuffer").toInt(), 0);
+        QSignalSpy cacheChanges(list, SIGNAL(displayMarginEndChanged()));
         QVERIFY(cacheChanges.isValid());
         QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                           toggle->mapToScene(QPointF(80, 15)).toPoint());
@@ -9548,7 +13729,7 @@ private slots:
         QTRY_VERIFY(visualItem(volumeRow, "beacnControl_volume_2"));
         QTRY_COMPARE(volumeRow->property("expansion").toReal(), 1.0);
         qInfo() << "Sensor expansion cache changes:" << cacheChanges.count();
-        // Reserve the editor's full size once; changing the cache on every
+        // Reserve the editor's full size once. Changing the margin on every
         // reveal frame makes ListView repeatedly adjust its delegate pool.
         QVERIFY(cacheChanges.count() <= 4);
         cacheChanges.clear();
@@ -9841,6 +14022,22 @@ private slots:
         QQuickItem *toggle = nullptr;
         QTRY_VERIFY((toggle = visualItem(window->contentItem(), "expand_live_0")));
         auto *reading = toggle->parentItem();
+        // Exercise both clicks while the view still has the original scope.
+        auto *lan = visualItem(reading, "sharing_1");
+        auto *cloud = visualItem(reading, "sharing_2");
+        QVERIFY(lan && cloud);
+        auto clickSharing = [window](QQuickItem *item) {
+            QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                              item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint(), 0);
+        };
+        QVERIFY(lan->property("checked").toBool() && cloud->property("checked").toBool());
+        clickSharing(cloud);
+        clickSharing(lan);
+        QVERIFY(!local.selected.contains("live_0"));
+        QCOMPARE(local.publishingPolicies["live_0"].toObject()["scope"].toInt(), 0);
+        local.setSensorSharing("live_0", 1, true);
+        local.setSensorSharing("live_0", 2, true);
+        QCOMPARE(local.publishingPolicies["live_0"].toObject()["scope"].toInt(), 3);
         auto toggleReading = [&] {
             QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
                               toggle->mapToScene(QPointF(80, 15)).toPoint());
@@ -10262,27 +14459,7 @@ private slots:
 
     void sharedToolTips() {
         QFETCH(QString, windowName);
-        // This checks the controls' hover bindings and native popup layering.
-        // Keep desktop cursor events from changing the target while a delayed
-        // tooltip is opening; send ordinary Qt hover events to each control.
-        class HoverInput final : public QObject {
-        public:
-            void send(QQuickItem *control, QEvent::Type type) {
-                const QPointF position(control->width() / 2, control->height() / 2);
-                QHoverEvent event(type, position, control->mapToGlobal(position), position);
-                sending = true;
-                QCoreApplication::sendEvent(control, &event);
-                sending = false;
-            }
-
-            bool eventFilter(QObject *, QEvent *event) override {
-                return !sending && (event->type() == QEvent::HoverEnter
-                    || event->type() == QEvent::HoverMove || event->type() == QEvent::HoverLeave);
-            }
-
-        private:
-            bool sending = false;
-        } hoverInput;
+        ToolTipHoverInput hoverInput;
         QQmlApplicationEngine engine;
         QSignalSpy warnings(&engine, &QQmlEngine::warnings);
         engine.loadData(R"(
@@ -11063,11 +15240,7 @@ private slots:
         QTRY_COMPARE(list->property("count").toInt(), 300);
         auto *content = list->property("contentItem").value<QQuickItem *>();
         QVERIFY(content);
-        QSet<QQuickItem *> original;
-        for (auto *item : content->childItems())
-            if (item->property("modelData").isValid())
-                original.insert(item);
-        QVERIFY(!original.isEmpty());
+        QVERIFY(list->property("reuseItems").toBool());
         std::function<QQuickItem *(QQuickItem *, const QString &)> find =
             [&](QQuickItem *item, const QString &name) -> QQuickItem * {
             if (item->objectName() == name)
@@ -11077,10 +15250,15 @@ private slots:
                     return found;
             return nullptr;
         };
-        // Several moves allow off-screen delegates to enter and leave the reuse pool.
-        for (int row : {50, 100, 150}) {
+        // Scroll by less than a viewport. Large jumps can alternate two pools,
+        // so the final viewport need not contain the very first batch of rows.
+        // Mark each live delegate with the index it actually displayed.
+        for (int row = 10; row <= 150; row += 10) {
+            for (auto *item : content->childItems())
+                if (item->property("modelData").isValid() && !item->property("pooled").toBool())
+                    item->setProperty("testPreviousIndex", item->property("index"));
             QVERIFY(QMetaObject::invokeMethod(list, "positionViewAtIndex", Q_ARG(int, row), Q_ARG(int, 0)));
-            QTest::qWait(100);
+            QCoreApplication::processEvents();
         }
         int recycled = 0;
         for (auto *item : content->childItems()) {
@@ -11089,7 +15267,8 @@ private slots:
             const int n = item->property("index").toInt();
             if (n < 140)
                 continue;
-            recycled += original.contains(item);
+            const auto previous = item->property("testPreviousIndex");
+            recycled += previous.isValid() && previous.toInt() != n;
             QCOMPARE(item->property("readingValue").toInt(), n);
             QCOMPARE(item->property("readingAvailable").toBool(), n % 2 == 0);
             auto *localSharing = find(item, "sharing_1");
@@ -11826,6 +16005,13 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(connectionToggle, "clicked"));
         auto *defaultHome = find(window->contentItem(), "defaultHomeChoice");
         QVERIFY(defaultHome);
+        auto *installationClock = defaultHome->parentItem()->parentItem()->findChild<QObject *>("installationRelativeTimeClock");
+        QVERIFY(installationClock);
+        QTRY_VERIFY(installationClock->property("running").toBool());
+        window->hide();
+        QTRY_VERIFY(!installationClock->property("running").toBool());
+        window->show();
+        QTRY_VERIFY(installationClock->property("running").toBool());
         const auto secondHome = local.installations().last().toMap()["id"].toString();
         QVERIFY(QMetaObject::invokeMethod(defaultHome, "activated", Q_ARG(int, 1)));
         QTRY_COMPARE(defaultHome->property("currentValue").toString(), secondHome);
@@ -11941,6 +16127,15 @@ private slots:
             QVERIFY(!startup->property("enabled").toBool());
             QVERIFY(!startup->property("checked").toBool());
         }
+        local.startupActive = true;
+        emit local.changed();
+        QTRY_VERIFY(startup->property("checked").toBool());
+        // A refused change preserves the last confirmed Windows state.
+        QVERIFY(QMetaObject::invokeMethod(startup, "clicked"));
+        QVERIFY(startup->property("checked").toBool());
+        local.startupActive = false;
+        emit local.changed();
+        QTRY_VERIFY(!startup->property("checked").toBool());
         local.setStartMinimised(true);
         local.setStartupNotice(true);
         QTRY_VERIFY(notice->property("enabled").toBool());
@@ -12393,18 +16588,70 @@ private slots:
                       {"rotation", 1},
                       {"refresh", 60.0},
                       {"mode", "extended"}};
-        app.displayInfo = {{"available", true}, {"monitors", QJsonArray{m}}};
-        app.displayClock.restart();
-        app.mergeReadings("windows", Displays::readings(app.displayInfo), 6);
+        const QJsonObject scan{{"available", true}, {"monitors", QJsonArray{m}}};
+        app.acceptDisplaySample(scan, Controller::sampleStart());
+        const QString layoutId = "12345678-1234-1234-1234-123456789abc";
+        app.displayLayouts = {QJsonObject{{"id", layoutId}, {"name", "Desk"},
+                                          {"layout", Displays::layout(scan)}}};
+        const auto displayControl = [&]() -> QVariantMap {
+            for (const auto &entry : app.browserInput())
+                if (entry.toMap().value("id").toString() == "display_control_" + id)
+                    return entry.toMap();
+            return {};
+        };
+        const QSet<QString> width{"win_display_" + id + "_width"};
+        QVERIFY(app.displayExpiry.isActive());
+        QVERIFY(displayControl().value("available").toBool());
+        QCOMPARE(app.displays().value("active_layout").toString(), layoutId);
+        QCOMPARE(app.snapshot()["displays"].toObject()["active_layout"].toString(), layoutId);
+        // Keep the scan identical to exercise both caches across the expiry boundary.
+        app.displayClock.invalidate();
+        QVERIFY(!app.displays().value("available").toBool());
+        const auto expired = app.snapshot()["displays"].toObject();
+        QVERIFY(!expired["available"].toBool());
+        QVERIFY(expired["monitors"].toArray().isEmpty());
+        QVERIFY(expired["active_layout"].toString().isEmpty());
+        QVERIFY(!expired["layouts"].toArray().first().toObject()["available"].toBool());
+        QVERIFY(displayControl().contains("available"));
+        QVERIFY(!displayControl().value("available").toBool());
+        QVERIFY(app.allReadings(&width).first().toObject()["value"].isNull());
+        app.acceptDisplaySample(scan, Controller::sampleStart());
+        QCOMPARE(app.snapshot()["displays"].toObject()["active_layout"].toString(), layoutId);
+        QVERIFY(displayControl().value("available").toBool());
+        QCOMPARE(app.allReadings(&width).first().toObject()["value"].toInt(), 1920);
         app.setBrowserFilters("Test monitor", "all", false, false);
         QVERIFY(!app.browser().isEmpty());
         app.mergeReadings("windows", {}, 1);
         QVERIFY(app.catalog["win_display_" + id + "_width"]["available"].toBool());
-        app.displayRollback = Displays::layout(app.displayInfo);
+        // The cached layout was available, but the fresh scan now sees a different monitor.
+        auto replacement = m;
+        replacement["id"] = QString(24, 'b');
+        replacement["group"] = QString(24, 'b');
+        auto attempts = std::make_shared<std::atomic_int>(0);
+        app.testDisplayQuery = [replacement] {
+            return QJsonObject{{"available", true}, {"monitors", QJsonArray{replacement}}};
+        };
+        app.testDisplayApply = [attempts](const QJsonArray &) {
+            ++*attempts;
+            return QStringLiteral("Simulated driver failure");
+        };
+        const QVariantMap restore{{"operation", "restore"}, {"layout_id", layoutId}};
+        app.localDisplayCommand(restore);
+        QTRY_VERIFY(app.displayMessage.contains("no longer connected"));
+        QCOMPARE(attempts->load(), 0);
+        QVERIFY(!app.settings.contains("displays/recovery"));
+        QVERIFY(app.displayRollback.isEmpty());
+        app.testDisplayQuery = [scan] { return scan; };
+        app.localDisplayCommand(restore);
+        QTRY_COMPARE(attempts->load(), 1);
+        QTRY_VERIFY(app.displayMessage.contains("Simulated driver failure"));
+        QVERIFY(!app.displayRollback.isEmpty());
+        QVERIFY(app.settings.contains("displays/recovery"));
         app.localDisplayCommand({{"operation", "keep"}});
         QVERIFY(app.displayRollback.isEmpty());
         QVERIFY(!app.displays()["pending"].toBool());
         app.setDisplaysEnabled(false);
+        QVERIFY(!app.displayExpiry.isActive());
         QVERIFY(app.browser().isEmpty());
         QVERIFY(!app.displaysState()["control_enabled"].toBool());
         QVERIFY(app.settings.value("controls/displays").toBool());
@@ -12564,6 +16811,55 @@ private slots:
         QVERIFY(!api.poll(false)["enabled"].toBool());
     }
 
+    void icueAutomationToggleDropsCachedOptions_data() {
+        QTest::addColumn<bool>("wholeModule");
+        QTest::newRow("automation") << false;
+        QTest::newRow("module") << true;
+    }
+
+    void icueAutomationToggleDropsCachedOptions() {
+        if (Architecture::arm64)
+            QSKIP("iCUE is unavailable in native ARM64 WHAT.");
+        QFETCH(bool, wholeModule);
+        AutomationFixture fixture;
+        QVERIFY(fixture.listening);
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.icueTimer.stop();
+        local.settings.setValue("modules/icue/enabled", true);
+        local.settings.setValue("modules/icue/direct", false);
+        local.settings.setValue("modules/icue/automation", true);
+        local.icueAutomation = std::make_shared<IcueAutomation>(fixture.endpoint);
+        const auto poll = [&] {
+            local.icueAutomationJob.submit([api = local.icueAutomation] { return api->poll(true); },
+                                           [&local](QJsonObject state) { local.acceptIcueAutomation(state); });
+        };
+        const auto options = [&] {
+            return local.icueAutomationState()["controls"].toArray().at(0).toObject()["options"].toArray();
+        };
+        poll();
+        QTRY_VERIFY(!local.icueAutomationJob.isRunning());
+        QCOMPARE(options().size(), 2);
+        fixture.removeB = true;
+        // A normal poll must still use the cached inventory.
+        poll();
+        QTRY_VERIFY(!local.icueAutomationJob.isRunning());
+        QCOMPARE(options().size(), 2);
+        if (wholeModule) {
+            local.setModuleEnabled("icue", false);
+            local.setModuleEnabled("icue", true);
+        } else {
+            local.setIcueOption("automation", false);
+            local.setIcueOption("automation", true);
+        }
+        QVERIFY(local.icueAutomationState()["controls"].toArray().isEmpty());
+        poll();
+        QTRY_VERIFY(!local.icueAutomationJob.isRunning());
+        QCOMPARE(options().size(), 1);
+        QCOMPARE(options().at(0).toObject()["id"].toString(), QString("a"));
+        QCOMPARE(fixture.commands.load(), 0);
+    }
+
     void icueSubmodulesAndAutomationBrowser() {
         if (Architecture::arm64)
             QSKIP("This test exercises enabled vendor modules unavailable in native ARM64 WHAT.");
@@ -12647,6 +16943,10 @@ private slots:
         local.displayLayouts = {QJsonObject{{"id", "12345678-1234-1234-1234-123456789abc"},
                                             {"name", "Desk"},
                                             {"layout", Displays::layout(local.displayInfo)}}};
+        const auto missing = monitor(QString(24, 'c'), "Unplugged", 0);
+        local.displayLayouts.prepend(QJsonObject{{"id", "22345678-1234-1234-1234-123456789abc"},
+                                                 {"name", "Away"},
+                                                 {"layout", Displays::layout({{"monitors", QJsonArray{missing}}})}});
         local.setBrowserFilters("Displays", "windows", false, false);
         QQmlApplicationEngine engine;
         engine.setInitialProperties(
@@ -12667,6 +16967,11 @@ private slots:
             return nullptr;
         };
         QTRY_VERIFY(openBrowserControl(window, local, "display", "monitor", a));
+        auto *layouts = window->findChild<QObject *>("availableDisplayLayouts");
+        QVERIFY(layouts);
+        QTRY_COMPARE(layouts->property("count").toInt(), 1);
+        QCOMPARE(layouts->property("currentIndex").toInt(), 0);
+        QCOMPARE(layouts->property("currentText").toString(), QString("Desk"));
         QQuickItem *choice = nullptr;
         QTRY_VERIFY((window->grabWindow(), choice = find(window->contentItem())) != nullptr);
         QCOMPARE(choice->property("count").toInt(), 3);
@@ -13327,6 +17632,169 @@ private slots:
             {"timeout", 10}, {"leave_running", "yes"}}).isEmpty());
     }
 
+    void audioEventsOnlyReachInterestedPeers() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        local.selected.clear();
+        const QString volume = "win_audio_volume", muted = "win_audio_muted";
+        QCOMPARE(local.eventSharingScope({volume, muted}), 0);
+        local.settings.setValue("sources/media", true);
+        local.settings.setValue("controls/media", true);
+        QCOMPARE(local.eventSharingScope({volume}), 1);
+        QCOMPARE(local.eventSharingScope({volume}, false), 0);
+        NetworkWorker readingsOnly;
+        readingsOnly.initialize();
+        readingsOnly.installationId = "readings";
+        readingsOnly.activeInstallationTransport = "mqtt";
+        readingsOnly.installationOptions = {{"controls", false}};
+        auto *reader = new WirePeer(false, &readingsOnly);
+        readingsOnly.authenticated.insert(reader);
+        const QJsonObject panel{{"values", QJsonObject{{volume, 33}}}};
+        readingsOnly.eventSnapshot({{"controls", panel}, {"_event_scopes", 1}, {"_reading_event_scopes", 0}});
+        QVERIFY(readingsOnly.pendingEvents.value(reader).isEmpty());
+        QVERIFY(readingsOnly.latest["controls"].toObject()["values"].toObject().isEmpty());
+        readingsOnly.eventSnapshot({{"sensors", QJsonArray{row(muted, true, "binary")}},
+                                    {"_event_scopes", 1}, {"_reading_event_scopes", 1}});
+        QCOMPARE(readingsOnly.pendingEvents.value(reader).size(), 1);
+        readingsOnly.authenticated.clear();
+        local.publishingPolicies[volume] = QJsonObject{{"scope", 0}};
+        QCOMPARE(local.eventSharingScope({volume}), 0);
+        local.settings.setValue("controls/media", false);
+        local.selected.insert(muted);
+        local.publishingPolicies[muted] = QJsonObject{{"scope", 1}};
+        QCOMPARE(local.eventSharingScope({muted}), 1);
+        QCOMPARE(local.eventSharingScope({volume}), 0);
+        NetworkWorker worker;
+        worker.initialize();
+        worker.stopped = false;
+        auto *interested = new WirePeer(false, &worker);
+        auto *slow = new WirePeer(true, &worker);
+        QList<bool> values;
+        bool privateField = false;
+        interested->send = [&](QString text) {
+            const auto frame = QJsonDocument::fromJson(text.toUtf8()).object();
+            privateField |= frame.contains("_event_scopes");
+            values << frame["sensors"].toArray().first().toObject()["value"].toBool();
+            return qint64(text.size());
+        };
+        slow->pendingWrites = [] { return 1; };
+        worker.authenticated.insert(interested);
+        worker.authenticated.insert(slow);
+        for (int i = 0; i < 50; ++i) {
+            worker.eventSnapshot({{"sensors", QJsonArray{row(muted, bool(i % 2), "binary")}},
+                                  {"_event_ids", QJsonArray{muted}}, {"_event_scopes", local.eventSharingScope({muted})},
+                                  {"_publishing", local.publishingPolicies}});
+        }
+        QCOMPARE(values.size(), 50);
+        for (int i = 0; i < values.size(); ++i)
+            QCOMPARE(values.at(i), bool(i % 2));
+        QVERIFY(!privateField);
+        QVERIFY(worker.authenticated.contains(slow));
+        QVERIFY(worker.pendingEvents.value(slow).isEmpty());
+        QVERIFY(!worker.blockedSince.contains(slow));
+        worker.attachPeer(interested);
+        worker.blockedSince[interested].start();
+        emit interested->bytesWritten(1);
+        QTRY_VERIFY(!worker.blockedSince.contains(interested));
+        QVERIFY(!worker.blockedSince.contains(slow));
+        const auto beforeCloud = values.size();
+        local.publishingPolicies[muted] = QJsonObject{{"scope", 2}};
+        QCOMPARE(local.eventSharingScope({muted}), 2);
+        worker.eventSnapshot({{"_event_scopes", 2}});
+        QCOMPARE(worker.pendingEvents.value(slow).size(), 1);
+        QCOMPARE(values.size(), beforeCloud);
+        worker.authenticated.clear();
+    }
+
+    void windowsCommandRefreshTargetsOnlyChangedSubsystems() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.sampleTimer.setInterval(60000);
+        QTRY_VERIFY_WITH_TIMEOUT(!local.inventoryJob.isRunning() && !local.slowJob.isRunning() &&
+                                     !local.powerJob.isRunning() && !local.mediaJob.isRunning(), 15000);
+        local.windowsJobsTimer.stop();
+        local.inventorySchedule.start();
+        local.mediaSchedule.start();
+        local.slowSchedule.start();
+        local.powerClock.start();
+        for (int n = 0; n < 100; ++n)
+            for (const auto action : {"volume", "mute", "keyboard", "open_url", "lock"})
+                local.refreshAfterWindowsCommand(action);
+        QVERIFY(!local.windowsJobsTimer.isActive());
+        QVERIFY(local.powerClock.isValid());
+        QVERIFY(local.mediaSchedule.isValid());
+        local.refreshAfterWindowsCommand("play");
+        QVERIFY(local.windowsJobsTimer.isActive());
+        const auto first = local.windowsJobsTimer.id();
+        QVERIFY(!local.mediaSchedule.isValid());
+        QVERIFY(local.powerClock.isValid());
+        local.mediaSchedule.start();
+        local.refreshAfterWindowsCommand("power_mode_ac");
+        QVERIFY(!local.powerClock.isValid());
+        QCOMPARE(local.windowsJobsTimer.id(), first);
+        QVERIFY(local.mediaSchedule.isValid());
+        QVERIFY(local.inventorySchedule.isValid());
+        QVERIFY(local.slowSchedule.isValid());
+        auto resume = std::make_shared<QSemaphore>();
+        auto unblock = qScopeGuard([resume] { resume->release(); });
+        local.settings.setValue("controls/power_plan", true);
+        local.powerJob.submit([resume] { resume->tryAcquire(1, 4000); return QJsonObject{}; }, [](QJsonObject) {});
+        QVERIFY(local.powerJob.isRunning());
+        local.sampleTimer.start(60000);
+        local.sampleWindowsJobs();
+        QVERIFY(local.windowsJobsTimer.isActive());
+        QCOMPARE(local.windowsJobsTimer.interval(), 1000);
+        QVERIFY(!local.powerClock.isValid());
+        QVERIFY(!local.inventoryJob.isRunning());
+        QVERIFY(!local.slowJob.isRunning());
+    }
+
+    void powerPlansExpireAndRejectSupersededScans() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.sampleTimer.stop();
+        local.windowsJobsTimer.stop();
+        const auto power = [&] { return local.controlState()["power"].toObject(); };
+        const QJsonObject before{{"active", "before"}}, after{{"active", "after"}};
+        local.testPowerState = [before] { return before; };
+        local.setControlPermission("power_plan", true);
+        QTRY_COMPARE(power(), before);
+        local.refreshAfterWindowsCommand("volume");
+        QCOMPARE(power(), before);
+
+        // Model a periodic scan blocked while the previous sample expires.
+        auto resume = std::make_shared<QSemaphore>();
+        auto unblock = qScopeGuard([resume] { resume->release(2); });
+        local.testPowerState = [resume, before] {
+            resume->tryAcquire(1, 5000);
+            return before;
+        };
+        local.powerClock.invalidate();
+        local.sampleWindowsJobs();
+        QVERIFY(local.powerJob.isRunning());
+        QCOMPARE(power(), before);
+        local.powerFreshUntil = QDeadlineTimer{};
+        QVERIFY(power().isEmpty());
+        local.sampleWindowsJobs();
+        QVERIFY(local.powerInfo.isEmpty());
+        local.setControlPermission("power_plan", false);
+        local.setControlPermission("power_plan", true);
+        resume->release();
+        QTRY_VERIFY(!local.powerJob.isRunning());
+        QVERIFY(power().isEmpty());
+        local.testPowerState = [after] { return after; };
+        local.sampleWindowsJobs();
+        QTRY_COMPARE(power(), after);
+        local.refreshAfterWindowsCommand("power_plan");
+        QVERIFY(power().isEmpty());
+        local.windowsJobsTimer.stop();
+        local.sampleWindowsJobs();
+        QTRY_COMPARE(power(), after);
+        local.setModuleEnabled("windows", false);
+        QVERIFY(local.powerInfo.isEmpty());
+    }
+
     void relativeCommandDeadlines() {
         NetworkWorker worker;
         worker.initialize();
@@ -13626,10 +18094,8 @@ private slots:
         QTemporaryDir dir;
         Controller local(dir.path(), true);
         local.sampleTimer.stop();
-        QTcpServer probe;
-        QVERIFY(probe.listen(QHostAddress::LocalHost, 0));
-        const int port = probe.serverPort();
-        probe.close();
+        QVERIFY(local.serviceListening());
+        const int port = local.activePort;
         local.saveSettings(1, 1, port, "pro", false);
         QWebSocket socket;
         auto ssl = QSslConfiguration::defaultConfiguration();
@@ -13744,7 +18210,7 @@ private slots:
         QTRY_VERIFY(!result("app-rate-fraction").isEmpty());
         QVERIFY(!result("app-rate-fraction")["ok"].toBool());
         bool launched = false;
-        local.restartLauncher = [&] { launched = true; return QString(); };
+        local.restartLauncher = [&](const AppRestart::Handoff &) { launched = true; return QString(); };
         local.restartBlocked = [] { return true; };
         send("app-restart-busy", "app_restart", {});
         QTRY_VERIFY(!result("app-restart-busy").isEmpty());
@@ -13762,23 +18228,29 @@ private slots:
 
         // Exercise the real restart dispatch with a fake launcher; never quit the test runner.
         local.testMode = false;
-        local.restartLauncher = [] { return QString("Launch failure fixture"); };
+        local.restartLauncher = [](const AppRestart::Handoff &) { return QString("Launch failure fixture"); };
         send("app-restart-failed", "app_restart", {});
         QTRY_VERIFY(!result("app-restart-failed").isEmpty());
         QVERIFY(!result("app-restart-failed")["ok"].toBool());
         QVERIFY(!local.appRestartPending);
-        std::atomic_bool launchStarted{false};
-        QSemaphore finishLaunch;
-        local.restartLauncher = [&] {
-            launchStarted = true;
-            finishLaunch.tryAcquire(1, 2000);
+        auto launchStarted = std::make_shared<std::atomic_bool>(false);
+        auto finishLaunch = std::make_shared<QSemaphore>();
+        auto child = std::make_shared<QFuture<bool>>();
+        local.restartLauncher = [launchStarted, finishLaunch, child](const AppRestart::Handoff &handoff) {
+            *child = QtConcurrent::run([token = handoff.token()] { return AppRestart::waitForApproval(token, 10000); });
+            if (!handoff.waitForChild(3000))
+                return QString("Fake child did not start");
+            launchStarted->store(true);
+            finishLaunch->tryAcquire(1, 3000);
             return QString();
         };
         send("app-restart-cancelled", "app_restart", {});
-        QTRY_VERIFY(launchStarted.load());
+        QTRY_VERIFY(launchStarted->load());
         local.setAppControlEnabled(false);
-        finishLaunch.release();
+        finishLaunch->release();
         QTRY_VERIFY(!local.appRestartPending);
+        QTRY_VERIFY_WITH_TIMEOUT(child->isFinished(), 2000);
+        QVERIFY(!child->result());
         local.testMode = true;
         local.restartLauncher = {};
         local.setAppControlEnabled(false);
@@ -14128,7 +18600,7 @@ private slots:
 
     void initTestCase() {
         QSettings settings(directory.path() + "/test-settings.yaml", SettingsStore::format());
-        settings.setValue("port", 18767);
+        settings.setValue("port", 0);
         settings.setValue("sources/hwinfo", false);
         settings.setValue("license", "pro");
         settings.sync();
@@ -14218,8 +18690,56 @@ private slots:
         window->hide();
     }
 
+    void windowsNetworkRatesUseEachAdaptersLastSuccessfulSample() {
+        WindowsCollector collector;
+        QVERIFY(!collector.networkRates("lan", {100, 20, 1000, true}));
+        QVERIFY(!collector.networkRates("vpn", {0, 0, 2000, true}));
+        // LAN was missing on the second poll. Only its own successful samples count.
+        const auto rates = collector.networkRates("lan", {300, 60, 3000, true});
+        QVERIFY(rates.has_value());
+        QCOMPARE(rates->first, 100.0);
+        QCOMPARE(rates->second, 20.0);
+        QVERIFY(!collector.networkRates("lan", {1, 0, 4000, true}));
+        QVERIFY(!collector.networkRates("lan", {1, 0, 5000, false}));
+        QVERIFY(!collector.networkRates("lan", {50, 10, 6000, true}));
+    }
+
+    void windowsNetworkFiltersIgnoreDriverLayersAndKeepAdapterIdentity() {
+        MIB_IF_ROW2 row{};
+        row.InterfaceGuid = {0x12345678, 0x1234, 0xabcd, {0x80, 1, 2, 3, 4, 5, 6, 7}};
+        row.InterfaceIndex = 3;
+        row.Type = IF_TYPE_ETHERNET_CSMACD;
+        row.OperStatus = IfOperStatusUp;
+        row.InterfaceAndOperStatusFlags.HardwareInterface = true;
+        const QString expected = "net_5d76453272a1ee3f6d9bfca6";
+        QCOMPARE(WindowsCollector::networkAdapterId(row), expected);
+        // Index, alias and link status can change for the very same adapter.
+        row.InterfaceIndex = 42;
+        wcscpy_s(row.Alias, L"vEthernet (Default Switch)");
+        row.InterfaceAndOperStatusFlags.HardwareInterface = false;
+        row.OperStatus = IfOperStatusDown;
+        QCOMPARE(WindowsCollector::networkAdapterId(row), expected);
+        row.Type = IF_TYPE_TUNNEL;
+        QCOMPARE(WindowsCollector::networkAdapterId(row), expected);
+        row.InterfaceAndOperStatusFlags.FilterInterface = true;
+        QVERIFY(WindowsCollector::networkAdapterId(row).isEmpty());
+        row.InterfaceAndOperStatusFlags.FilterInterface = false;
+        row.InterfaceAndOperStatusFlags.EndPointInterface = true;
+        QVERIFY(WindowsCollector::networkAdapterId(row).isEmpty());
+        row.InterfaceAndOperStatusFlags.EndPointInterface = false;
+        row.OperStatus = IfOperStatusNotPresent;
+        QVERIFY(WindowsCollector::networkAdapterId(row).isEmpty());
+        row.OperStatus = IfOperStatusUp;
+        row.Type = IF_TYPE_SOFTWARE_LOOPBACK;
+        QVERIFY(WindowsCollector::networkAdapterId(row).isEmpty());
+        row.Type = IF_TYPE_ETHERNET_CSMACD;
+        row.InterfaceGuid = {};
+        QVERIFY(WindowsCollector::networkAdapterId(row).isEmpty());
+    }
+
     void windowsNetworkAddressesUseOneScanPerPoll() {
         auto collector = std::make_shared<WindowsCollector>();
+        collector->networkRates("removed-adapter", {100, 20, 1000, true});
         struct AddressFixture {
             QList<QNetworkInterface> interfaces;
             int scans = 0;
@@ -14246,6 +18766,8 @@ private slots:
 
         auto collected = collectWindowsForTest(collector, options);
         QVERIFY2(collected.has_value(), "Windows collection failed or exceeded 15 seconds");
+        QVERIFY(collector->networkSnapshotComplete());
+        QVERIFY(!collector->networkSamples.contains("removed-adapter"));
         const auto first = ipRows(*collected);
         QCOMPARE(addresses->scans, 1);
         if (first.isEmpty())
@@ -14677,6 +19199,20 @@ private slots:
         c->stopService();
     }
 
+    void isolatedControllersListenOnDistinctPorts() {
+        QTemporaryDir firstProfile, secondProfile;
+        QVERIFY(firstProfile.isValid() && secondProfile.isValid());
+        Controller first(firstProfile.path(), true), second(secondProfile.path(), true);
+        QVERIFY(first.serviceListening() && second.serviceListening());
+        const int firstPort = first.activePort;
+        QVERIFY(firstPort > 0 && second.activePort > 0 && firstPort != second.activePort);
+        QCOMPARE(first.settings.value("port").toInt(), firstPort);
+        QCOMPARE(second.settings.value("port").toInt(), second.activePort);
+        QVERIFY(first.restartService());
+        QCOMPARE(first.activePort, firstPort);
+        QVERIFY(second.serviceListening());
+    }
+
     void certificateWarningsAndRecovery() {
         QTemporaryDir dir;
         Controller local(dir.path(), true);
@@ -14885,9 +19421,69 @@ private slots:
         QVERIFY(c->catalog["win_fast_fixture"]["available"].toBool());
     }
 
+    void fluxControlMetadataDeltas_data() {
+        QTest::addColumn<bool>("negotiate");
+        QTest::newRow("legacy metadata client") << false;
+        QTest::newRow("f.lux delta client") << true;
+    }
+
+    void fluxControlMetadataDeltas() {
+        QFETCH(bool, negotiate);
+        NetworkService service;
+        const QString token(64, 'a');
+        service.configure("flux-fixture", token, c->tlsConfiguration);
+        QVERIFY(service.listen(QHostAddress::LocalHost, 0));
+        quint16 port = 0;
+        QMetaObject::invokeMethod(service.worker, [&] { port = service.worker->server->serverPort(); },
+                                  Qt::BlockingQueuedConnection);
+        QJsonObject controls{{"extended_enabled", true}, {"available", true}, {"control_enabled", true},
+                             {"actions", QJsonArray{"warmer"}}};
+        QJsonObject frame{{"type", "snapshot"}, {"protocol", 2}, {"device_id", "flux-fixture"},
+                          {"sensors", QJsonArray{}}, {"status", "initial"}, {"flux", controls}};
+        service.setSnapshot(frame);
+        QList<QJsonObject> received;
+        QWebSocket socket;
+        auto ssl = c->tlsConfiguration;
+        ssl.setPeerVerifyMode(QSslSocket::VerifyNone);
+        socket.setSslConfiguration(ssl);
+        connect(&socket, &QWebSocket::textMessageReceived, &socket, [&](const QString &message) {
+            received.append(QJsonDocument::fromJson(message.toUtf8()).object());
+        });
+        socket.open(QUrl(QString("wss://127.0.0.1:%1").arg(port)));
+        QTRY_COMPARE_WITH_TIMEOUT(socket.state(), QAbstractSocket::ConnectedState, 5000);
+        QJsonObject auth{{"type", "auth"}, {"protocol", 2}, {"token", token},
+                         {"delta_v1", true}, {"metadata_delta_v1", true}};
+        if (negotiate)
+            auth["flux_delta_v1"] = true;
+        socket.sendTextMessage(QString::fromUtf8(QJsonDocument(auth).toJson(QJsonDocument::Compact)));
+        QTRY_VERIFY_WITH_TIMEOUT(received.size() >= 2, 5000);
+        QCOMPARE(received.first()["flux_delta_v1"].toBool(), negotiate);
+        QCOMPARE(received.at(1)["flux"].toObject(), controls);
+
+        frame["status"] = "unchanged controls";
+        service.setSnapshot(frame);
+        QTRY_COMPARE(received.last()["status"].toString(), QString("unchanged controls"));
+        QCOMPARE(received.last()["type"].toString(), QString("delta"));
+        QCOMPARE(received.last().contains("flux"), !negotiate);
+        controls["control_enabled"] = false;
+        controls["actions"] = QJsonArray{};
+        frame["flux"] = controls;
+        service.setSnapshot(frame);
+        QTRY_COMPARE(received.last()["flux"].toObject(), controls);
+
+        frame.remove("flux");
+        frame["status"] = "controls disabled";
+        service.setSnapshot(frame);
+        QTRY_COMPARE(received.last()["status"].toString(), QString("controls disabled"));
+        QVERIFY(!received.last().contains("flux"));
+        QCOMPARE(received.last()["type"].toString(), negotiate ? QString("snapshot") : QString("delta"));
+    }
+
     void deltasArriveBeforeHeartbeatAndRemoveUnselectedReadings() {
+        // initTestCase leaves the listener running when this test runs alone.
+        // Drop its pre-fixture snapshot before the peer can authenticate.
+        c->stopService();
         c->sampleTimer.stop();
-        c->publishTimer.stop();
         QTRY_VERIFY_WITH_TIMEOUT(
             !c->windowsJob.isRunning() && !c->inventoryJob.isRunning() && !c->slowJob.isRunning(), 15000);
         c->settings.setValue("sources/hwinfo", false);
@@ -14896,8 +19492,8 @@ private slots:
         c->selected = {"win_stream"};
         c->settings.setValue("publishing/win_stream", QVariantMap{{"scope", 1}, {"high", true}});
         c->refreshPublishingPolicies();
-        QVERIFY(c->startService());
         c->publishTimer.setInterval(15000);
+        QVERIFY(c->startService());
         c->publish();
         QWebSocket socket;
         auto ssl = QSslConfiguration::defaultConfiguration();
@@ -14906,16 +19502,20 @@ private slots:
         QSignalSpy messages(&socket, &QWebSocket::textMessageReceived);
         socket.open(QUrl(QString("wss://127.0.0.1:%1").arg(c->activePort)));
         QTRY_COMPARE_WITH_TIMEOUT(socket.state(), QAbstractSocket::ConnectedState, 5000);
-        socket.sendTextMessage(
-            QJsonDocument(
-                QJsonObject{{"type", "auth"}, {"protocol", 2}, {"token", c->token}, {"delta_v1", true}})
-                .toJson(QJsonDocument::Compact));
+        socket.sendTextMessage(QJsonDocument(QJsonObject{{"type", "auth"}, {"protocol", 2}, {"token", c->token},
+            {"delta_v1", true}, {"metadata_delta_v1", true}}).toJson(QJsonDocument::Compact));
         QTRY_VERIFY_WITH_TIMEOUT(messages.size() >= 2, 5000);
         const auto hello = QJsonDocument::fromJson(messages[0][0].toString().toUtf8()).object();
         QVERIFY(hello["delta_v1"].toBool());
+        QVERIFY(hello["metadata_delta_v1"].toBool());
         const auto initial = QJsonDocument::fromJson(messages[1][0].toString().toUtf8()).object();
+        QVERIFY(initial["selected_sensor_ids"].toArray().contains("win_stream"));
         QCOMPARE(initial["type"].toString(), "snapshot");
         QCOMPARE(initial["sequence"].toInt(), 1);
+        QCOMPARE(initial["sensors"].toArray().size(), 1);
+        const auto firstReading = initial["sensors"].toArray().first().toObject();
+        QCOMPARE(firstReading["id"].toString(), QString("win_stream"));
+        QCOMPARE(firstReading["value"].toInt(), 1);
         messages.clear();
         c->catalog["win_stream"]["value"] = 2;
         QElapsedTimer elapsed;
@@ -14934,6 +19534,8 @@ private slots:
         QJsonObject delta;
         QTRY_VERIFY_WITH_TIMEOUT(!(delta = receivedValue(2)).isEmpty(), 1000);
         QCOMPARE(delta["type"].toString(), "delta");
+        QVERIFY(!delta.contains("selected_sensor_ids"));
+        QVERIFY(!delta.contains("voicemeeter"));
         QCOMPARE(delta["sensors"].toArray().size(), 1);
         QCOMPARE(delta["sensors"].toArray()[0].toObject()["value"].toInt(), 2);
         qInfo("Loopback sample-to-frame latency: %lld ms", elapsed.elapsed());
@@ -14958,6 +19560,8 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!(removed = receivedRemoval()).isEmpty(), 1000);
         QCOMPARE(removed["type"].toString(), "delta");
         QCOMPARE(removed["removed"].toArray(), QJsonArray{"win_stream"});
+        QVERIFY(removed["selected_sensor_ids"].isArray());
+        QVERIFY(!removed["selected_sensor_ids"].toArray().contains("win_stream"));
         QVERIFY(removed["sequence"].toInt() > delta["sequence"].toInt());
         messages.clear();
         c->selected = {"win_stream"};
@@ -15021,6 +19625,11 @@ private slots:
         QVERIFY(!saved.value("modules/windows/enabled", true).toBool());
         QVERIFY(!saved.value("sources/hwinfo", true).toBool());
         local.setModuleEnabled("hwinfo", true);
+        // Use the production timer policy without sampling any live hardware.
+        local.testMode = false;
+        local.updateHwinfoTimer();
+        QVERIFY(local.hwinfoTimer.isActive());
+        local.testMode = true;
         QCOMPARE(local.browser().size(), 2);
         QCOMPARE(local.browser().last().toMap()["id"].toString(), "hw_module_fixture");
         local.setModuleEnabled("windows", true);
@@ -15031,8 +19640,20 @@ private slots:
         QCOMPARE(local.hwinfoTimer.interval(), 300);
         QCOMPARE(local.settings.value("sample_seconds").toDouble(), 0.75);
         QCOMPARE(local.settings.value("hwinfo_check_ms").toInt(), 300);
+        for (int i = 0; i < 12; ++i)
+            local.adjustHwinfoPolling(true);
+        QCOMPARE(local.hwinfoTimer.interval(), 30000);
+        QCOMPARE(local.hwinfoIntervalMs, 300);
+        local.adjustHwinfoPolling(false);
+        QCOMPARE(local.hwinfoTimer.interval(), 300);
         local.setPollingInterval("hwinfo", 1);
         QCOMPARE(local.hwinfoTimer.interval(), 100);
+        local.setModuleEnabled("hwinfo", false);
+        QVERIFY(!local.hwinfoTimer.isActive());
+        local.testMode = false;
+        local.updateHwinfoTimer();
+        QVERIFY(!local.hwinfoTimer.isActive());
+        local.testMode = true;
         local.setModuleEnabled("unknown", false);
         QVERIFY(local.moduleEnabled("windows"));
     }
@@ -15487,7 +20108,9 @@ private slots:
         {
             Controller local(dir.path(), true);
             const auto defaults = local.moduleOrder();
-            QCOMPARE(defaults.size(), 10);
+            QCOMPARE(defaults.size(), 12);
+            QVERIFY(defaults.contains("flux"));
+            QVERIFY(defaults.contains("voicemeeter"));
             expected = defaults;
             expected.removeAll("haweb");
             expected.prepend("haweb");
@@ -15666,6 +20289,13 @@ private slots:
             const bool ready = QTest::qWaitFor(
                 [&] {
                     window->grabWindow();
+                    // Opening a card sets expanded immediately. Its reveal can still clip the
+                    // target and its automatic scroll can move it between press and release.
+                    for (auto *ancestor = target; ancestor; ancestor = ancestor->parentItem()) {
+                        const auto *follow = ancestor->property("expansionScroll").value<QObject *>();
+                        if (follow && (follow->property("following").toBool() || follow->property("pendingFollow").toBool()))
+                            return false;
+                    }
                     auto *scroll = item("modulesScroll");
                     auto *flick = scroll ? scroll->property("contentItem").value<QQuickItem *>() : nullptr;
                     const QPointF center(target->width() / 2, target->height() / 2);
@@ -15684,6 +20314,9 @@ private slots:
                             return false;
                     }
                     point = target->mapToScene(center).toPoint();
+                    for (auto *ancestor = target->parentItem(); ancestor; ancestor = ancestor->parentItem())
+                        if (ancestor->clip() && !ancestor->contains(ancestor->mapFromScene(point)))
+                            return false;
                     return target->width() > 0 && target->height() > 0 && target->isVisible() &&
                            target->isEnabled() && window->contentItem()->contains(point);
                 },
@@ -15708,6 +20341,84 @@ private slots:
         qInfo("UI stage: loaded");
         QVERIFY(item("beacnModuleCard"));
         QVERIFY(item("beacnModuleToggle"));
+        const auto fluxPort = availableFluxPort();
+        QVERIFY(fluxPort);
+        local.setFluxPort(fluxPort);
+        QVERIFY(click("fluxModuleToggle"));
+        QTRY_VERIFY(local.fluxReceiver.isListening());
+        QVERIFY(click("fluxHeader"));
+        QTRY_VERIFY(item("fluxModuleCard")->property("expanded").toBool());
+        QTRY_COMPARE(item("fluxUrl")->property("text").toString(), local.fluxReceiver.url());
+        QVERIFY(item("fluxCopyUrl")->isEnabled());
+        auto *portInput = item("fluxPort");
+        auto *portHint = item("fluxPortHint");
+        auto *advanced = item("fluxPortSection");
+        QVERIFY(portInput && portHint && advanced);
+        QVERIFY(!advanced->property("contentExpanded").toBool());
+        QVERIFY(!portInput->isEnabled());
+        auto *changePort = findVisual(advanced, "submoduleExpandButton");
+        QVERIFY(changePort);
+        QVERIFY(QMetaObject::invokeMethod(changePort, "click"));
+        QTRY_VERIFY(portInput->isEnabled());
+        portInput->setProperty("text", QString::number(local.activePort));
+        QVERIFY(QMetaObject::invokeMethod(item("fluxApplyPort"), "click"));
+        QTRY_VERIFY(portHint->property("text").toString().contains(QString::number(local.activePort)));
+        QCOMPARE(local.fluxPort(), fluxPort);
+        QVERIFY(item("fluxCopyUrl")->isEnabled());
+        // Changing the draft clears the error and preserves the working URL.
+        portInput->setProperty("text", QString::number(fluxPort));
+        QVERIFY(!portHint->property("text").toString().contains(QString::number(local.activePort)));
+        QVERIFY(QMetaObject::invokeMethod(changePort, "click"));
+        QTRY_VERIFY(!portInput->isEnabled());
+        QVERIFY(click("fluxHeartbeat"));
+        QTRY_VERIFY(local.fluxHeartbeat());
+        {
+            local.fluxProbeOverride = [] {
+                return QJsonObject{{"supported", true}, {"running", true}, {"status", "Supported fixture"},
+                                   {"outdoor", 6500}, {"indoor", 4200}, {"late", 3450}};
+            };
+            local.fluxDispatchOverride = [](const QString &action, const std::function<bool()> &cancelled) {
+                return action == "open_settings" && !cancelled() ? QString{} : QStringLiteral("Unexpected dispatch");
+            };
+            auto *section = item("fluxExtendedSection");
+            QVERIFY(section);
+            auto *enable = findVisual(section, "submoduleToggle");
+            auto *expand = findVisual(section, "submoduleExpandButton");
+            QVERIFY(enable && expand);
+            QVERIFY(QMetaObject::invokeMethod(enable, "click"));
+            QVERIFY(QMetaObject::invokeMethod(expand, "click"));
+            QTRY_VERIFY(section->property("contentExpanded").toBool());
+            QTRY_VERIFY(local.fluxControlsAvailable());
+            QVERIFY(item("fluxControlsStatus"));
+            QTRY_COMPARE(item("fluxControlsStatus")->property("text").toString(), QStringLiteral("Supported fixture"));
+            QVERIFY(item("fluxSavedTargets"));
+            QVERIFY(item("fluxSavedTargets")->property("text").toString().contains("4200"));
+            QVERIFY(item("fluxCloudControl"));
+            QVERIFY(!item("fluxCloudControl")->isVisible());
+            QVERIFY(click("fluxLocalControlLabel"));
+            QTRY_VERIFY(local.fluxPermitted("local_control"));
+            QVERIFY(item("fluxControl_open_settings"));
+            QSignalSpy replies(&local, &Controller::fluxControlResult);
+            QVERIFY(click("fluxControl_open_settings"));
+            QTRY_COMPARE(replies.size(), 1);
+            QVERIFY(replies.first().first().toBool());
+            QVERIFY(item("fluxControlFeedback"));
+            QTRY_COMPARE(item("fluxControlFeedback")->property("text"), replies.first().at(1));
+            QVERIFY(click("fluxHaControlLabel"));
+            QTRY_VERIFY(item("fluxCloudControl")->isVisible());
+            QVERIFY(!local.fluxPermitted("cloud_control"));
+            QVERIFY(fluxExchange(fluxPort, fluxPost(fluxPort, "ct=4100&bri=1")).startsWith("HTTP/1.1 200"));
+            local.fluxProbeOverride = [] {
+                return QJsonObject{{"supported", false}, {"running", true}, {"status", "Unsupported fixture"}};
+            };
+            local.refreshFluxControls();
+            QTRY_VERIFY(item("fluxModuleCard")->property("issue").toString().contains("Unsupported fixture"));
+            QVERIFY(item("fluxStatus")->isVisible());
+            QVERIFY(item("fluxStatus")->property("text").toString().contains("Last update"));
+            local.setFluxExtended(false);
+        }
+        QVERIFY(click("fluxModuleToggle"));
+        QTRY_VERIFY(!local.fluxReceiver.isListening());
         {
             ReleaseUrlCapture links;
             QDesktopServices::setUrlHandler("https", &links, "open");
@@ -15720,6 +20431,7 @@ private slots:
         }
         window->setProperty("previewPage", 1);
         QVERIFY(item("coretempFilter"));
+        QVERIFY(item("fluxFilter"));
         item("coretempFilter")->setProperty("checked", false);
         QVERIFY(QMetaObject::invokeMethod(window, "applyFilters"));
         QVERIFY(local.info()["browserSource"].toString() != "all");
@@ -15749,6 +20461,18 @@ private slots:
         window->setProperty("previewPage", 5);
         auto *search = item("moduleSearch");
         QVERIFY(search);
+        search->setProperty("text", "flux local port");
+        QTRY_VERIFY(item("fluxModuleCard")->isVisible());
+        QVERIFY(item("fluxPortSection")->property("detail").toString().contains("local port"));
+        for (const auto *label : {"Allow Home Assistant Control", "Open f.lux Settings", "warmer"}) {
+            search->setProperty("text", label);
+            QTRY_VERIFY(item("fluxModuleCard")->isVisible());
+            // Check the section's search match even while its parent disclosure is collapsed.
+            auto *section = item("fluxExtendedSection");
+            QVERIFY(section);
+            QVERIFY(item("fluxModuleCard")->property("keywords").toString().contains(label, Qt::CaseInsensitive));
+            QVERIFY(section->property("keywords").toString().contains(label, Qt::CaseInsensitive));
+        }
         search->setProperty("text", "notification");
         QTRY_VERIFY(!item("hwinfoModuleCard")->isVisible());
         QVERIFY(item("windowsModuleCard")->isVisible());
@@ -15855,6 +20579,14 @@ private slots:
         QTRY_COMPARE(local.activePort, nextPort);
         QVERIFY(local.server.isListening());
         QCOMPARE(local.settings.value("port").toInt(), nextPort);
+        QTRY_COMPARE(port->property("text").toString(), QString::number(nextPort));
+        QTcpServer occupied;
+        QVERIFY(occupied.listen(QHostAddress::LocalHost, 0));
+        port->setProperty("text", QString::number(occupied.serverPort()));
+        QVERIFY(QMetaObject::invokeMethod(port, "textEdited"));
+        QVERIFY(QMetaObject::invokeMethod(port, "editingFinished"));
+        QCOMPARE(port->property("text").toString(), QString::number(nextPort));
+        QCOMPARE(local.configuredPort(), nextPort);
         window->setProperty("previewPage", 5);
         auto *moduleQuery = item("moduleSearch");
         QVERIFY(moduleQuery);
@@ -15979,10 +20711,11 @@ void ControllerTests::webReadinessAndShellWarningColours() {
             BeacnSettings {
                 y: 80; width: 680
                 controller: QtObject {
-                    signal changed()
+                    signal uiChanged()
                     property var info: ({moduleIssues: {}})
                     property var beacn: ({enabled: true, ready: false, status: 'Unsupported app',
                         installation: {appVersion: '1.4.2.25', driverVersion: '6.16.0.0'}})
+                    onBeacnChanged: uiChanged()
                 }
                 collapsed: false
             }
@@ -16094,6 +20827,16 @@ void ControllerTests::moduleWarningsFollowHealth() {
     local.settings.setValue("modules/icue/automation", true);
     local.automationData = {{"connected", false}, {"status", "Connection refused"}};
     local.automationClock.start();
+    local.automationData["connected"] = true;
+    QVERIFY(local.info()["icueConnected"].toBool());
+    QVERIFY(local.info()["icueAutomationConnected"].toBool());
+    local.icueClock.invalidate();
+    local.automationClock.invalidate();
+    QVERIFY(!local.info()["icueConnected"].toBool());
+    QVERIFY(!local.info()["icueAutomationConnected"].toBool());
+    local.icueClock.start();
+    local.automationClock.start();
+    local.automationData["connected"] = false;
     local.beacnData = {{"ready", false}, {"status", "No BEACN device"}};
     local.wallpaperData = {{"running", true}, {"error", "Query timed out"}, {"status", "Query timed out"}};
     local.workerErrors["Windows sensors"] = "Worker timed out";
@@ -16406,6 +21149,12 @@ void ControllerTests::connectionHeartbeatsKeepIndependentSweeps() {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && QByteArray(argv[1]) == "--simulate-media-session") {
+        DWORD n = 0;
+        char ack = 0;
+        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), "R", 1, &n, nullptr);
+        return ReadFile(GetStdHandle(STD_INPUT_HANDLE), &ack, 1, &n, nullptr) && n == 1 && ack == 'Y' ? 0 : 2;
+    }
     // A pipe-only helper fixture exercises graceful EOF and a stuck child without hardware.
     if (argc == 2 && QByteArray(argv[1]).startsWith("--helper-")) {
         DWORD count = 0;

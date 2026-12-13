@@ -42,6 +42,7 @@ QJsonObject SoftwareVersions::installed(const QMap<QString, QString> &knownPaths
     const QMap<QString, QString> processes{{"beacn.exe", "BEACN app"},
                                            {"core temp.exe", "Core Temp app"},
                                            {"coretemp.exe", "Core Temp app"},
+                                           {"flux.exe", "f.lux app"},
                                            {"hwinfo64.exe", "HWiNFO app"},
                                            {"hwinfo32.exe", "HWiNFO app"},
                                            {"icue.exe", "iCUE app"},
@@ -75,6 +76,7 @@ QJsonObject SoftwareVersions::installed(const QMap<QString, QString> &knownPaths
     // Closed applications may still publish their installed version in the uninstall registry.
     const QMap<QString, QString> products{{"BEACN", "BEACN app"},
                                           {"Core Temp", "Core Temp app"},
+                                          {"f.lux", "f.lux app"},
                                           {"HWiNFO", "HWiNFO app"},
                                           {"CORSAIR iCUE", "iCUE app"},
                                           {"Wallpaper Engine", "Wallpaper Engine app"}};

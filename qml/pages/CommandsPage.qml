@@ -20,10 +20,12 @@ ColumnLayout {
 
     // One clock for the visible list, rather than a timer in every delegate.
     Timer {
+        objectName: "commandsRelativeTimeClock"
         interval: 1000
         repeat: true
         triggeredOnStart: true
-        running: page.visible && page.manager.commands.length > 0
+        running: page.visible && page.Window.window !== null && page.Window.window.visible
+                 && page.Window.window.visibility !== Window.Minimized && page.manager.commands.length > 0
         onTriggered: page.now = Date.now()
     }
     signal editRequested(var definition, bool saving)

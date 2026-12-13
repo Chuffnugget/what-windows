@@ -4,6 +4,15 @@ Enable **Modules > WHAT Desktop** to open its canvas immediately. The same actio
 are available from WHAT's system tray menu. The module starts disabled. **Open
 Desktop with WHAT** is a separate opt-in setting.
 
+The **×** at the bottom of the Desktop sidebar saves and closes the canvas.
+WHAT keeps running. Select **Desktop** in WHAT's main navigation to reopen it.
+
+In **Modules > WHAT Desktop > Desktop monitor**, choose where the canvas opens.
+Changing the selection moves the open canvas immediately. **Follow primary
+monitor** tracks the Windows primary display. If a selected monitor disconnects,
+the canvas moves to the primary display and returns when the monitor reconnects.
+This preference is saved on the PC and applies to pinned and windowed canvases.
+
 This is the ChuffHUD canvas integrated into WHAT. It uses WHAT's existing program,
 icon, startup registration and tray menu. Closing the canvas leaves WHAT running.
 Disabling the module closes the canvas and retains its saved profiles.
@@ -37,8 +46,9 @@ Disabling the module closes the canvas and retains its saved profiles.
   inspector. The canvas background defaults to 60% opacity. Choose **Set to default**
   under **Background** to apply it to an existing profile. The settings inspector
   controls accent, sidebar transparency, menu animations and navigation speed.
-- The Performance widget measures the canvas's frame rate. It deliberately asks
-  for continuous frames while visible; pause it when not measuring performance.
+- The Performance widget counts frames that the canvas presents. An idle canvas
+  can show zero FPS. Choose **Start benchmark** to request continuous frames
+  and measure frame time. Hiding or collapsing the widget stops the benchmark.
 
 | Shortcut | Action |
 | --- | --- |
@@ -130,8 +140,9 @@ names are fixed values.
 home, then the Desktop default. Choose a specific installation to override it.
 For a saved action argument, select **Template** beside the argument or put the
 expression in `settings.action.data`. The action's home evaluates the argument
-when you click and validates the result before running the service. Previewing
-only reads shared state.
+when you click and validates the result before running the service. Each action
+can use up to 16 templated arguments. Literal values do not count towards this
+limit. Previewing only reads shared state.
 
 Use literal entity IDs with `states()`, `state_attr()`, `is_state()`,
 `is_state_attr()` and `has_value()`. The renderer supports conditions, numeric
@@ -149,6 +160,14 @@ current Desktop profile with its installation already selected. New cards take
 their starting height from the entity. The title follows Home Assistant renames
 until you enter a custom title. Set `settings.followEntityName` to `true` in
 the widget YAML to follow the entity name again.
+
+If you choose a WHAT sensor from this PC, Desktop reads its current value directly
+from Windows once the selected home confirms the sensor's identity. For example,
+a renamed HWiNFO CPU temperature still uses the local reading and its unit. The
+widget shows **WHAT Windows · This PC** and can keep updating while that home is
+offline. If the local reading stops, Desktop uses the home's value when available.
+Sensors from another PC, Home Assistant attributes and recorded history continue
+to use the selected home. Actions always use that home's permissions.
 
 Each home can supply live updates for up to 128 distinct entities at once.
 At that limit, the Sensor Browser labels additional readings **Snapshot** and
@@ -178,7 +197,9 @@ after you press a button, check the target state before trying again.
 
 Readings include values, indicators, gauges, recorded history, weather forecasts,
 calendar events, to-do lists, images and camera snapshots. Legacy group widgets list members that the selected home lets that PC view. A history graph needs Home Assistant's recorder
-to have history for that entity. Device controls depend on the features the entity exposes.
+to have history for that entity. Hover over the graph to see the nearest recorded
+reading, its unit when available, and its timestamp in your PC's time zone. This also works
+in the Sensor Browser's live widget preview. Device controls depend on the features the entity exposes.
 
 For a device or area action, an integration-specific action or an administrative operation,
 save the exact action in the integration's options and enable it for that PC. To use a

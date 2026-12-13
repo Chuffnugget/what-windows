@@ -111,14 +111,17 @@ void Controller::handleWallpaperCommand(const QString &session, const QJsonObjec
     const bool testing = testMode;
     wallpaperJob.submit(
         [local, lease, epoch, generation, testing, path, args, startBy] {
-            if (startBy.hasExpired() || (!local && (!lease || !lease->load())) || epoch->load() != generation)
+            const auto cancelled = [=] {
+                return startBy.hasExpired() || (!local && (!lease || !lease->load())) || epoch->load() != generation;
+            };
+            if (cancelled())
                 return QJsonObject{{"error", "Command cancelled"}};
             if (testing)
                 return QJsonObject{{"error", "Wallpaper commands are disabled in test mode"}};
             const auto exe = WallpaperEngine::discover(path);
-            if (startBy.hasExpired() || (!local && !lease->load()) || epoch->load() != generation)
+            if (cancelled())
                 return QJsonObject{{"error", "Command cancelled"}};
-            return WallpaperEngine::execute(exe, args);
+            return WallpaperEngine::execute(exe, args, cancelled);
         },
         reply);
     emit changed();

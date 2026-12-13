@@ -28,6 +28,7 @@ public:
         ChangeWindowMessageFilterEx(hwnd(), taskbarCreated, MSGFLT_ALLOW, nullptr);
         QCoreApplication::instance()->installNativeEventFilter(this);
         retry.setInterval(2000);
+        retry.setSingleShot(true);
         connect(&retry, &QTimer::timeout, this, [this] {
             if (wanted)
                 update();
@@ -61,7 +62,7 @@ public:
     }
 
     bool isVisible() const {
-        return wanted && registered;
+        return wanted && registration == Registration::Current;
     }
 
     bool registeredWithShell() const {
@@ -106,11 +107,11 @@ public:
     void hide() {
         wanted = false;
         retry.stop();
-        if (registered) {
+        if (registration != Registration::None) {
             auto data = notification();
-            Shell_NotifyIconW(NIM_DELETE, &data);
+            notifyShell(NIM_DELETE, &data);
+            registration = Registration::None;
         }
-        registered = false;
     }
 
     bool nativeEventFilter(const QByteArray &, void *raw, qintptr *result) override {
@@ -118,9 +119,9 @@ public:
         if (message->hwnd != hwnd())
             return false;
         if (message->message == taskbarCreated) {
-            registered = false;
+            retry.stop();
             if (wanted)
-                update();
+                update(/*taskbarRecreated=*/true);
         } else if (message->message == callbackMessage) {
             const auto event = LOWORD(message->lParam);
             if (activated) {
@@ -139,6 +140,9 @@ public:
     }
 
 private:
+    friend class ControllerTests;
+    std::function<BOOL(DWORD, PNOTIFYICONDATAW)> notifyShell = Shell_NotifyIconW;
+
     HWND hwnd() const {
         return reinterpret_cast<HWND>(window.winId());
     }
@@ -168,26 +172,30 @@ private:
             });
     }
 
-    void update() {
-        if (!handle)
+    void update(bool taskbarRecreated = false) {
+        if (!handle || retry.isActive())
             return;
         auto data = notification();
-        bool ok = registered && Shell_NotifyIconW(NIM_MODIFY, &data);
+        // Explorer can keep our GUID after a failed modify and refuse a
+        // duplicate add. Keep trying modify only if we previously owned it.
+        // On TaskbarCreated prefer a fresh add, but a delayed broadcast
+        // may arrive after we already restored this icon.
+        bool ok = !taskbarRecreated && registration != Registration::None && notifyShell(NIM_MODIFY, &data);
         if (!ok) {
-            registered = false;
-            ok = Shell_NotifyIconW(NIM_ADD, &data);
+            if (registration == Registration::Current)
+                registration = Registration::Uncertain;
+            ok = notifyShell(NIM_ADD, &data);
             if (ok) {
                 data.uVersion = NOTIFYICON_VERSION_4;
-                Shell_NotifyIconW(NIM_SETVERSION, &data);
+                notifyShell(NIM_SETVERSION, &data);
             }
         }
-        registered = ok;
         if (ok) {
+            registration = Registration::Current;
             retry.stop();
             setError({});
         } else {
-            if (!retry.isActive())
-                retry.start();
+            retry.start(2000);
             setError("Windows could not add this tray icon. Retrying automatically.");
         }
     }
@@ -200,5 +208,7 @@ private:
     HICON handle = nullptr;
     QIcon image;
     QString tip, failure;
-    bool wanted = false, registered = false;
+    enum class Registration { None, Current, Uncertain };
+    Registration registration = Registration::None;
+    bool wanted = false;
 };

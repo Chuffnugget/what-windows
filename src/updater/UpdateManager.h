@@ -17,6 +17,7 @@ class UpdateManager : public QObject {
     Q_PROPERTY(QVariantMap info READ info NOTIFY changed)
 public:
     explicit UpdateManager(const QString &profile, bool testMode, QObject *parent = nullptr);
+    std::function<bool()> prepareForExit;
     QVariantMap info() const;
     // Published release metadata only; never credentials or the user's dropdown selection.
     QJsonObject sharedStatus() const;

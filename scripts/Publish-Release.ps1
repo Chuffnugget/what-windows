@@ -6,7 +6,10 @@ param(
     [Parameter(Mandatory)][string]$Repository
 )
 $ErrorActionPreference = 'Stop'
-if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-beta\.[0-9]+)?$') { throw 'Invalid release tag.' }
+if ($Tag -cnotmatch '^v(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})\.(0|[1-9][0-9]{0,4})(?:-beta\.([1-9][0-9]{0,4}))?\z') { throw 'Invalid release tag.' }
+$version = $Tag.Substring(1)
+$packageVersion = & { . "$PSScriptRoot/Release.Common.ps1"; Get-PackageVersion $version }
+if (@($packageVersion.Split('.') | Where-Object { [int]$_ -gt 65535 }).Count) { throw 'Release version exceeds Windows package limits.' }
 if ($Repository -notmatch '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$') { throw 'Invalid repository.' }
 function Get-ReleaseTarget {
     # Listing releases includes drafts and distinguishes an unused tag from a
@@ -31,12 +34,25 @@ if (!$manifests.Count) { throw 'No supported update manifest found.' }
 foreach ($manifest in $manifests) {
     $update = Get-Content -LiteralPath $manifest.FullName -Raw | ConvertFrom-Json
     $architecture = if ($manifest.Name -eq 'update.json') { 'x64' } else { 'arm64' }
-    if ($update.architecture -ne $architecture -or ('v' + $update.version) -ne $Tag) {
+    if ($update.architecture -cne $architecture -or $update.version -cne $version) {
         throw "Update manifest version or architecture differs: $($manifest.Name)"
     }
     foreach ($ending in @('Setup.exe', 'UpdatePayload.msix', 'Portable.zip')) {
         $name = "WHAT-$($update.version)-Windows-$architecture-$ending"
         if (@($files | Where-Object Name -ceq $name).Count -ne 1) { throw "Missing release asset: $name" }
+    }
+    $schema = $update.schema
+    $minimum = $update.minimumUpdaterVersion
+    if (($schema -isnot [long] -and $schema -isnot [int]) -or
+        ($minimum -isnot [long] -and $minimum -isnot [int]) -or $minimum -ne $schema -or
+        !(($schema -eq 1 -and $version -notlike '*-beta.*') -or
+          ($schema -eq 2 -and $update.packageVersion -ceq $packageVersion))) {
+        throw "Incompatible updater schema or package version: $($manifest.Name)"
+    }
+    $payload = "WHAT-$version-Windows-$architecture-UpdatePayload.msix"
+    if ($update.installer -cne $payload -or $update.sha256 -isnot [string] -or
+        $update.sha256 -ne (Get-FileHash -LiteralPath (Join-Path $ArtifactDirectory $payload) -Algorithm SHA256).Hash) {
+        throw "Update manifest filename or SHA-256 differs from its payload: $($manifest.Name)"
     }
 }
 foreach ($pattern in @('*Setup.exe', '*UpdatePayload.msix', '*Portable.zip')) {
@@ -45,6 +61,19 @@ foreach ($pattern in @('*Setup.exe', '*UpdatePayload.msix', '*Portable.zip')) {
     }
 }
 if (@($files | Where-Object Name -like '*Source.zip').Count -ne 1) { throw 'Expected one WHAT source archive.' }
+if ('Qt-source-SHA256SUMS.json' -cnotin $files.Name) { throw 'Missing Qt source checksum inventory.' }
+$qtSources = Get-Content -LiteralPath (Join-Path $ArtifactDirectory 'Qt-source-SHA256SUMS.json') -Raw | ConvertFrom-Json
+$qtArchives = @($files | Where-Object Name -like '*-everywhere-src-*.tar.xz')
+if (!$qtArchives.Count -or $qtArchives.Count -ne @($qtSources.PSObject.Properties).Count) {
+    throw 'Qt source archives do not match the checksum inventory.'
+}
+foreach ($archive in $qtArchives) {
+    $checksum = $qtSources.PSObject.Properties[$archive.Name]
+    if (!$checksum -or $checksum.Value -notmatch '^[a-fA-F0-9]{64}$' -or
+        (Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash -ne $checksum.Value) {
+        throw "Qt source checksum mismatch: $($archive.Name)"
+    }
+}
 if ($files | Where-Object { $_.Length -eq 0 -or $_.Extension -in @('.pfx', '.key', '.pem') }) { throw 'Empty or private release asset.' }
 function Invoke-ReleaseGh([string[]]$Arguments) {
     $output = & gh @Arguments

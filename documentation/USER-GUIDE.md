@@ -5,7 +5,7 @@
 1. Use the Setup EXE from the Windows repository's Releases page. This is the recommended edition for Windows notification access and in-app update installation. Portable and Qt Creator copies can check releases but cannot install an MSIX update themselves.
 2. Install the current companion WHAT Home Assistant integration. With the HA API service running, look for WHAT under Home Assistant's discovered integrations, or add it manually using the address and port under **Overview > Pair this PC**. Pair using the token and certificate fingerprint shown there.
 3. Enable the modules you need under **Modules**, then select readings in the sensor browser. Collection, Local/Cloud sharing and remote-control permissions are separate choices.
-4. Settings includes startup, connection and update preferences. A new profile starts minimised by default; click the tray icon to open it. Closing the window keeps WHAT running; **Quit WHAT** stops it. Enter confirms the quit prompt and Escape cancels.
+4. WHAT opens its window on first launch. You can change startup, connection and update preferences in **Settings**. If WHAT starts minimised, click the tray icon to open it. Closing the window keeps WHAT running. **Quit WHAT** stops it. Enter confirms the quit prompt and Escape cancels.
 5. Keep the existing Windows profile and Home Assistant entry when updating. Choose releases through the installed WHAT app; the release picker supports explicit upgrades and downgrades. Back up your profile before downgrading.
 
 ## Home Assistant Installations
@@ -275,6 +275,52 @@ name or entity ID (for example, `light.led_helper`), then select a result to
 see its live state. The preview controls operate the real entity with this PC’s
 permissions for that home. **Add to WHAT Desktop** saves the widget to the
 active Desktop profile when the module is enabled.
+
+## Sensor updates
+
+Choose **Settings → Home Assistant Installations → Sensor Updates** to control how often changed numbers reach
+Home Assistant over the WHAT API or MQTT. The preset applies to all installations
+on this PC. It leaves local collection, Desktop widgets, tray icons, sharing
+permissions and the connection heartbeat alone.
+
+| Preset | Normal | Fast | Per core or thread | Memory | Storage capacity | Max wait for small changes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Balanced | 5 s | 1 s | 15 s | 10 s | 60 s | 60 s |
+| Efficient | 15 s | 2 s | 30 s | 30 s | 60 s | 120 s |
+| Real-time | 1 s | 0.1 s | Normal | Normal | Normal | 60 s if a minimum is set |
+| Custom | 100–60,000 ms | 50 ms up to Normal | Normal | Normal | Normal | 60 s if a minimum is set |
+
+New profiles start on **Balanced**. Existing profiles keep their old intervals
+as **Real-time** or **Custom**. To reduce traffic on an existing PC, select
+**Balanced** and click **Apply**. Check **Diagnostics → Sensor Publishing** after
+a minute to see which sensors still change the most.
+
+Balanced and Efficient filter small hardware changes. The automatic minimum
+is 0.5 °C (0.9 °F), 1 percentage point for CPU or GPU readings, 50 RPM, 1 W or
+50 MHz depending on the reading. The last value sent to each connection is
+the reference. A rise from 50.0 °C to 50.3 °C and then 50.5 °C counts as a
+0.5 °C change. WHAT sends the latest value when due. A return to 50.0 °C
+before then cancels the pending update. Unchanged readings need no refresh.
+
+In **Sensors**, expand a numeric reading and click **Sensor updates**.
+
+- **Interval** sets the minimum seconds between ordinary updates.
+- **Min. change** uses the sensor's unit. Enter 0 to keep small changes.
+- **Max wait** lets a smaller change through after this many seconds since
+  the last update. It cannot shorten the interval. Enter 0 to wait for the
+  minimum change indefinitely.
+- Leave a field blank to follow the preset. **Use preset** clears the overrides.
+  Overrides otherwise survive preset changes. **Fast** replaces the interval
+  and skips automatic minimums. An explicit minimum still applies.
+
+Availability and discrete events bypass the delay. Balanced and Efficient
+also pass volume controls and BEACN and Voicemeeter readings through immediately
+unless you set a specific rule. A short spike between updates can be missed.
+For a time-sensitive automation, choose a short interval and a zero minimum
+on the relevant sensor, then check the underlying collection rate.
+
+To keep selected readings live without recording their history, see
+[Recorder exclusions](DIAGNOSTICS.md#recorder-exclusions).
 
 ## Windows categories
 
@@ -800,7 +846,7 @@ Click a lighting row to edit its colour inline. When iCUE provides valid channel
 The parent PC device, such as **WHAT · DESKTOP-PC**, includes:
 
 - **Diagnostic Logging**: changes WHAT's activity logging. Memory dumps remain a separate local setting.
-- **Publishing Interval**: the normal sensor publishing interval in milliseconds, from 100 to 60000. It cannot be shorter than the high-priority interval. This does not change collection rates or the connection heartbeat.
+- **Publishing Interval** sets the normal interval in milliseconds, from 100 to 60000. Changing it from HA selects **Custom** and keeps the Fast interval and individual sensor overrides. Normal cannot be shorter than Fast.
 - **WHAT Update**: installed version, latest checked release, update channel, last check time and a GitHub release link. It follows the app's update checks. Install updates from WHAT on the PC.
 - **App Uptime** and **Last Seen**: WHAT's running time and the time HA last received data. Last Seen remains visible after disconnection.
 - **WHAT CPU Usage** and **WHAT Memory Usage**: sampled every five seconds for WHAT.exe. CPU uses a 0-100% scale across all logical processors; memory is the working set in MiB. Helper processes are excluded.

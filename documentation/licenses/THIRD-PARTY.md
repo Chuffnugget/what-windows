@@ -12,7 +12,7 @@ engineering for debugging modified library versions.
 
 Copyright The Qt Company and other Qt contributors. Uses Qt Base (Core, GUI,
 Widgets, Network, OpenGL, Concurrent), Qt Declarative (QML, Quick, Controls, Layouts, Shapes),
-Qt WebSockets and Qt SVG, under their LGPLv3 option. No Qt MQTT, HTTP Server,
+Qt WebSockets, Qt Image Formats and Qt SVG, under their LGPLv3 option. No Qt MQTT, HTTP Server,
 Virtual Keyboard or Lottie module is required or shipped.
 
 Exact, unmodified corresponding source is freely available from Qt:

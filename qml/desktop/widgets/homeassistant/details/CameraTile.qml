@@ -8,6 +8,8 @@ DetailView {
     kind: tile?.displayRow?.domain === "image" ? "image" : "camera"
     intervalMs: 60000
     showStatus: false
+    property string receivedAt: ""
+    onDetailDataChanged: receivedAt = detailData.image ? Qt.formatTime(new Date(), "hh:mm:ss") : ""
     Rectangle {
         Layout.fillWidth: true
         Layout.fillHeight: true
@@ -46,6 +48,22 @@ DetailView {
                 text: qsTr("Retry")
                 onClicked: camera.reload()
             }
+        }
+    }
+    RowLayout {
+        objectName: "cameraStaleNotice"
+        Layout.fillWidth: true
+        visible: frame.status === Image.Ready && !!camera.message
+        PanelLabel {
+            Layout.fillWidth: true
+            wrapMode: Text.Wrap
+            color: Theme.warning
+            text: qsTr("Last snapshot %1 · %2").arg(camera.receivedAt).arg(camera.message)
+        }
+        QuietButton {
+            enabled: !camera.pending
+            text: qsTr("Retry")
+            onClicked: camera.reload()
         }
     }
 }

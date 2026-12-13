@@ -36,7 +36,7 @@ Popup {
         }
 
         ActionButton {
-            ToolTip.text: "Accept this monitor arrangement and stop the automatic rollback timer."
+            ToolTip.text: "Keep the current arrangement and discard the previous layout. To undo the change manually, use Restore Previous instead."
             text: "Keep Layout"
             enabled: !displayRecovery.controller.displays.busy
             onClicked: displayRecovery.controller.localDisplayCommand({

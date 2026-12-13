@@ -14,3 +14,5 @@ Simple Icons assets are distributed under CC0: https://github.com/simple-icons/s
 Wallpaper Engine: wallpaper.png is the application logo from the installed Wallpaper Engine UI (ui/dist/images/wp_logo.png), used to identify the optional integration. Wallpaper Engine is a separate product; its name and logo belong to their respective owners. https://www.wallpaperengine.io/
 
 `coretemp.svg` is an original generic thermometer symbol for the module, not an ALCPU company logo.
+
+`flux.svg` is an original sunset symbol for the f.lux module.

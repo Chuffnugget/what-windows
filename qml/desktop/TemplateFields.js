@@ -39,22 +39,3 @@ function convert(key, raw) {
     if (key === "icon" && !/^(mdi:)?[a-z0-9]+(?:-[a-z0-9]+)*$/.test(text)) return undefined;
     return String(raw);
 }
-
-function validActionResult(spec, raw) {
-    if (raw === undefined) return false;
-    const value = String(raw).trim();
-    switch (spec.type) {
-    case "number": {
-        const n = Number(value);
-        return value !== "" && Number.isFinite(n) && n >= (spec.min ?? -1e15) && n <= (spec.max ?? 1e15);
-    }
-    case "boolean": return /^(true|false)$/i.test(value);
-    case "select": return (spec.options || []).includes(String(raw));
-    case "color":
-        try {
-            const rgb = JSON.parse(value);
-            return Array.isArray(rgb) && rgb.length === 3 && rgb.every(n => Number.isInteger(n) && n >= 0 && n <= 255);
-        } catch (err) { return false; }
-    default: return String(raw).length >= (spec.min_length || 0) && String(raw).length <= (spec.max_length ?? 1024);
-    }
-}

@@ -12,6 +12,7 @@
 #include <QTimer>
 #include <cstring>
 #include <QScopeGuard>
+#include <qt_windows.h>
 
 class FixtureReply : public QNetworkReply {
     QByteArray payload;
@@ -79,6 +80,44 @@ public:
 class UpdateTests : public QObject {
     Q_OBJECT
 private slots:
+    void removesOldFinishedPayloadsAndPreservesActiveDownloads() {
+        QTemporaryDir dir;
+        QDir updates(dir.filePath("updates"));
+        const auto attempt = [&](const QString &name, bool finished) {
+            const auto path = updates.filePath(name);
+            if (!QDir().mkpath(path) || !QFile(path + "/update.msix").open(QIODevice::WriteOnly))
+                return QString();
+            if (finished && !QFile(path + "/error.txt").open(QIODevice::WriteOnly))
+                return QString();
+            return path;
+        };
+        const auto failed = attempt("16469869-2781-4e22-8f80-5a59bf3ac6c8", true);
+        const auto active = attempt("6cb8319d-46ff-434b-aab1-acb7883a80f3", false);
+        const auto abandoned = attempt("861fb914-92d2-42c7-89e4-61cac1fb341e", false);
+        const auto installing = attempt("eb0815c1-c541-44a4-a6c8-67489c5c48fd", false);
+        const auto other = attempt("unrelated", true);
+        QVERIFY(!failed.isEmpty() && !active.isEmpty() && !abandoned.isEmpty() && !installing.isEmpty() && !other.isEmpty());
+        for (const auto &path : {abandoned, installing, other}) {
+            QFile payload(path + "/update.msix");
+            QVERIFY(payload.open(QIODevice::ReadWrite));
+            QVERIFY(payload.setFileTime(QDateTime::currentDateTimeUtc().addDays(-8), QFileDevice::FileModificationTime));
+        }
+        const auto path = QDir::toNativeSeparators(installing + "/installing.lock").toStdWString();
+        HANDLE lease = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(lease != INVALID_HANDLE_VALUE);
+        const auto closeLease = qScopeGuard([lease] { CloseHandle(lease); });
+        UpdateManager updater(dir.path(), true);
+        updater.family = "WHAT.Desktop_fixture";
+        updater.checkCompletedUpdate();
+        QTRY_VERIFY(!updater.isBusy());
+        QVERIFY(!QFile::exists(failed + "/update.msix"));
+        QVERIFY(QFile::exists(failed + "/error.txt"));
+        QVERIFY(QFile::exists(active + "/update.msix"));
+        QVERIFY(!QFile::exists(abandoned + "/update.msix"));
+        QVERIFY(QFile::exists(installing + "/update.msix"));
+        QVERIFY(QFile::exists(other + "/update.msix"));
+    }
+
     void signingExpiryWarnings() {
         QTemporaryDir dir;
         UpdateManager updater(dir.path(), true);
@@ -531,17 +570,24 @@ private slots:
         QVERIFY(!updater.info()["canInstall"].toBool());
     }
 
+    void automaticChecksStartQueuedAndRepeatWithoutOverlap_data() {
+        QTest::addColumn<QString>("family");
+        QTest::newRow("portable") << QString();
+        QTest::newRow("installed") << QStringLiteral("WHAT.Desktop_fixture");
+    }
+
     void automaticChecksStartQueuedAndRepeatWithoutOverlap() {
+        QFETCH(QString, family);
         QTemporaryDir dir;
         FixtureNetwork network;
         network.statusCode = 404;
         UpdateManager updater(dir.path(), false);
+        updater.family = family;
         updater.transport = &network;
         QVERIFY(network.requests.isEmpty()); // Construction never waits for GitHub.
         QVERIFY(updater.automaticCheckTimer.isActive());
         QCOMPARE(updater.automaticCheckTimer.interval(), 4 * 60 * 60 * 1000);
-        QCoreApplication::processEvents();
-        QCOMPARE(network.requests.size(), 1);
+        QTRY_COMPARE(network.requests.size(), 1);
         QTRY_VERIFY(!updater.isBusy());
 
         // Drive the real timer handler without waiting four hours. The fake reply

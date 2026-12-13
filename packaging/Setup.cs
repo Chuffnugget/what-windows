@@ -469,6 +469,10 @@ internal sealed class SetupWindow : Form
     }
 
     static string QuotePowerShell(string value) { return "'" + value.Replace("'", "''") + "'"; }
+    internal static string DisplayVersion(string packageVersion) {
+        Version version = Version.Parse(packageVersion);
+        return version.ToString(3) + (version.Revision > 0 ? "-beta." + version.Revision : "");
+    }
     async void BeginInstallation() {
         if (installing) return;
         installing = true; install.Enabled = close.Enabled = false; copy.Visible = false;
@@ -487,7 +491,7 @@ internal sealed class SetupWindow : Form
             allowDowngrade = false;
             if (mode != "install") {
                 string action = mode == "downgrade" ? "Downgrade" : mode == "update" ? "Update" : "Reinstall";
-                string message = "WHAT " + previous + " is already installed.\r\n\r\n" + action + " using version " + target + "? Your settings and sensor selections will be kept. No uninstall or profile reset will be performed.";
+                string message = "WHAT " + DisplayVersion(previous) + " is already installed.\r\n\r\n" + action + " using version " + DisplayVersion(target) + "? Your settings and sensor selections will be kept. No uninstall or profile reset will be performed.";
                 if (installedLocation.Length > 0) message += "\r\n\r\nCurrent installation: " + installedLocation;
                 if (mode == "downgrade") message += "\r\n\r\nOlder versions may not understand settings saved by newer versions. Back up your profile before continuing.";
                 if (SetupMessage.Show(this, message, action + " WHAT?", true) != DialogResult.Yes) {

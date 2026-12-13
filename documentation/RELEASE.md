@@ -78,8 +78,11 @@ Preflight, Build and Package stages. To run only the fast checks in PowerShell 7
 
 Pass `-Tag v<source-version>` to check an intended tag as well. Fixture logs are
 saved under `build/logs/validation/`; deliberately generated errors in passing
-fixtures do not inflate the compiler warning count. GUI runtime tests use D3D11
-software rendering in both environments. This tests rendering correctness, not
+fixtures do not inflate the compiler warning count. Build-All runs the installer
+layout checks, native Qt windows and packaged app on a private Windows desktop,
+so they can open and focus windows while you use another app or game. Clipboard
+checks use Qt's offscreen clipboard. The GUI runtime tests use software rendering
+in both environments. This tests rendering correctness, not
 hardware-GPU performance. Local success cannot verify GitHub environment secrets,
 token permissions, service availability or differences in the hosted Windows SDK
 and compiler. Nothing is published by local validation.

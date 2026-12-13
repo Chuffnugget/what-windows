@@ -3,8 +3,39 @@
 #include <QJsonDocument>
 #include <QUuid>
 
+namespace {
+constexpr int displayFreshnessMs = 30000;
+
+bool hasLayoutMonitors(const QJsonArray &layout, const QJsonArray &monitors) {
+    QSet<QString> connected;
+    for (const auto &monitor : monitors)
+        connected.insert(monitor.toObject()["id"].toString());
+    for (const auto &row : layout)
+        if (!connected.contains(row.toObject()["id"].toString()))
+            return false;
+    return true;
+}
+}
+
 bool Controller::displaysEnabled() const {
     return moduleEnabled("windows") && settings.value("modules/windows/displays", false).toBool();
+}
+
+bool Controller::displaysReady() const {
+    return displaysEnabled() && displayInfo["available"].toBool() && displayClock.isValid() &&
+           displayClock.elapsed() < displayFreshnessMs;
+}
+
+void Controller::acceptDisplaySample(const QJsonObject &state, QElapsedTimer started) {
+    displayInfo = state;
+    displayClock = started;
+    displayExpiry.stop();
+    if (displaysEnabled() && state["available"].toBool()) {
+        const auto remaining = displayFreshnessMs - started.elapsed();
+        if (remaining > 0)
+            displayExpiry.start(int(remaining));
+    }
+    mergeReadings("windows", Displays::readings(state), 6);
 }
 
 QJsonObject Controller::displaysState(bool forSharing) const {
@@ -15,8 +46,10 @@ QJsonObject Controller::displaysState(bool forSharing) const {
                 {"pending", false},          {"status", "Disabled"},
                 {"monitors", QJsonArray{}},  {"layouts", QJsonArray{}},
                 {"active_layout", QString()}};
+    const bool ready = displaysReady();
     const QVariantList flags{forSharing,
                              displaysEnabled(),
+                             ready,
                              settings.value("controls/displays", false),
                              displayJob.isRunning() && !displayQuerying,
                              displayCommandQueued,
@@ -29,22 +62,17 @@ QJsonObject Controller::displaysState(bool forSharing) const {
     auto state = displayInfo;
     state["enabled"] = displaysEnabled();
     state["control_enabled"] = displaysEnabled() && settings.value("controls/displays", false).toBool();
-    state["available"] = displaysEnabled() && displayInfo["available"].toBool();
+    state["available"] = ready;
     state["busy"] = (displayJob.isRunning() && !displayQuerying) || displayCommandQueued;
     state["pending"] = !displayRollback.isEmpty();
     state["status"] = displayMessage.isEmpty() ? displayInfo["status"].toString() : displayMessage;
-    state["monitors"] = displaysEnabled() ? displayInfo["monitors"].toArray() : QJsonArray{};
+    if (!ready && displaysEnabled() && displayInfo["available"].toBool() && displayRollback.isEmpty())
+        state["status"] = "Waiting for an updated display arrangement.";
+    state["monitors"] = ready ? displayInfo["monitors"].toArray() : QJsonArray{};
     QJsonArray layouts;
     for (auto v : displayLayouts) {
         auto l = v.toObject();
-        bool available = true;
-        for (auto r : l["layout"].toArray()) {
-            bool found = false;
-            for (auto m : displayInfo["monitors"].toArray())
-                if (m.toObject()["id"] == r.toObject()["id"])
-                    found = true;
-            available &= found;
-        }
+        const bool available = ready && hasLayoutMonitors(l["layout"].toArray(), state["monitors"].toArray());
         layouts.append(QJsonObject{{"id", l["id"]}, {"name", l["name"]}, {"available", available}});
     }
     state["layout_editor"] = true;
@@ -64,6 +92,13 @@ QJsonObject Controller::displaysState(bool forSharing) const {
 }
 
 void Controller::setupDisplays() {
+    // A stalled scan cannot notify the browser or Home Assistant when the last scan expires.
+    displayExpiry.setSingleShot(true);
+    displayExpiry.setTimerType(Qt::PreciseTimer);
+    connect(&displayExpiry, &QTimer::timeout, this, [this] {
+        publish();
+        emit sensorsChanged();
+    });
     QSet<QString> names, ids;
     const auto stored = QJsonDocument::fromJson(settings.value("displays/layouts").toByteArray()).array();
     for (auto v : stored) {
@@ -84,11 +119,16 @@ void Controller::setupDisplays() {
         displayRollback = {};
     displayJob.onStatus = [this](QString error) {
         workerStatus("Displays", error);
+        // Run after the result callback so a queued command takes priority.
+        QTimer::singleShot(0, this, [this] {
+            drainDisplayCommand();
+            if (!displaySchedule.isValid())
+                pollDisplays();
+        });
         if (!error.isEmpty()) {
             displayQuerying = false;
             displayMessage = error;
             emit changed();
-            drainDisplayCommand();
         }
     };
     if (!displayRollback.isEmpty()) {
@@ -103,6 +143,8 @@ void Controller::setDisplaysEnabled(bool enabled) {
     settings.setValue("modules/windows/displays", enabled);
     scheduleSettingsFlush();
     displayClock.invalidate();
+    displaySchedule.invalidate();
+    displayExpiry.stop();
     if (!enabled)
         displayInfo["available"] = false;
     pollDisplays();
@@ -122,10 +164,10 @@ void Controller::setDisplayControl(bool enabled) {
 }
 
 void Controller::pollDisplays() {
-    if (!displaysEnabled() || displayJob.isRunning() ||
-        (displayClock.isValid() && displayClock.elapsed() < 10000))
+    if (!displaysEnabled() || displayJob.isRunning() || displayCommandQueued ||
+        (displaySchedule.isValid() && displaySchedule.elapsed() < 10000))
         return;
-    displayClock.restart();
+    displaySchedule.restart();
     displayQuerying = true;
     const auto generation = collectionGeneration;
     const bool testing = testMode;
@@ -137,18 +179,33 @@ void Controller::pollDisplays() {
         },
         [this, generation](QJsonObject state) {
             displayQuerying = false;
-            // Dispatch only after the query's result has been incorporated.
-            QTimer::singleShot(0, this, &Controller::drainDisplayCommand);
-            if (generation != collectionGeneration || !displaysEnabled())
+            if (generation != collectionGeneration || !displaysEnabled()) {
+                displaySchedule.invalidate();
                 return;
+            }
+            if (!displaySchedule.isValid())
+                return; // Another display event arrived while the query was running.
             if (displayInfo["status"] != state["status"])
                 log("Displays: " + state["status"].toString());
-            displayInfo = state;
-            mergeReadings("windows", Displays::readings(state), 6);
+            acceptDisplaySample(state, displaySchedule);
             publish();
             emit changed();
             emit sensorsChanged();
         });
+}
+
+QString Controller::verifyDisplayChange(const QJsonArray &wanted, const QJsonObject &result) {
+    const auto error = result["error"].toString();
+    if (!error.isEmpty())
+        return error;
+    if (!result["available"].toBool())
+        return "Windows could not verify the new display layout";
+    if (!Displays::matches(wanted, Displays::layout(result)))
+        return "Windows reported a different display arrangement. Check Display settings";
+    displayRollback = {};
+    settings.remove("displays/recovery");
+    settings.sync();
+    return {};
 }
 
 void Controller::localDisplayCommand(const QVariantMap &arguments) {
@@ -166,8 +223,10 @@ void Controller::drainDisplayCommand() {
     const auto session = queuedDisplaySession, id = queuedDisplayId;
     const auto args = queuedDisplayArgs;
     queuedDisplayArgs = {};
-    if (commandEpoch->load() != queuedDisplayEpoch ||
-        (!session.isEmpty() && (!server.commandLease(session) || !server.commandLease(session)->load()))) {
+    const auto lease = session.isEmpty() ? nullptr : server.commandLease(session);
+    const bool localRecovery = session.isEmpty() && args["operation"] == "revert";
+    if ((!localRecovery && commandEpoch->load() != queuedDisplayEpoch) ||
+        (!session.isEmpty() && (!lease || !lease->load()))) {
         if (!session.isEmpty())
             server.replyCommand(session, id, false,
                                 "Display command cancelled: permissions or connection changed");
@@ -284,7 +343,7 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
             const bool testing = testMode;
             displayJob.submit(
                 [testing] { return testing ? QJsonObject{} : Displays::query(); },
-                [this, name, reply](QJsonObject state) {
+                [this, name, reply, started = sampleStart()](QJsonObject state) {
                     const auto layout = Displays::layout(state);
                     const auto error = Displays::validateLayout(layout);
                     if (!state["available"].toBool() || !error.isEmpty()) {
@@ -292,7 +351,7 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
                               "Could not capture current layout: " + state["status"].toString() + error);
                         return;
                     }
-                    displayInfo = state;
+                    acceptDisplaySample(state, started);
                     displayLayouts.append(
                         QJsonObject{{"id", QUuid::createUuid().toString(QUuid::WithoutBraces)},
                                     {"name", name},
@@ -301,6 +360,7 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
                                       QJsonDocument(displayLayouts).toJson(QJsonDocument::Compact));
                     scheduleSettingsFlush();
                     reply(true, "Saved display layout: " + name);
+                    emit sensorsChanged();
                 });
             emit changed();
             return;
@@ -341,16 +401,25 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
     displayMessage = "Reading and validating display arrangement…";
     emit changed();
     // Read/plan first; persist recovery on the GUI thread before any OS mutation.
+    const auto cancelled = [startBy, local, lease, epoch, generation, localRecovery = local && operation == "revert"] {
+        return startBy.hasExpired() || (!local && (!lease || !lease->load())) ||
+               (!localRecovery && epoch->load() != generation);
+    };
+    const auto query = testDisplayQuery;
+    const auto apply = testDisplayApply;
     displayJob.submit(
-        [local, lease, operation, epoch, generation, testing, saved, args, startBy] {
-            if (startBy.hasExpired() || (!local && (!lease || !lease->load())) ||
-                (operation != "revert" && epoch->load() != generation))
+        [cancelled, testing, query, apply, saved, args] {
+            if (cancelled())
                 return QJsonObject{{"error", "Display command cancelled"}};
-            if (testing)
+            if (testing && (!query || !apply))
                 return QJsonObject{{"error", "Display changes are disabled in test mode"}};
-            auto before = Displays::query();
+            auto before = testing ? query() : Displays::query();
             if (!before["available"].toBool())
                 return QJsonObject{{"error", before["status"]}};
+            // A monitor can disappear after the chooser opens. Do not start a recovery
+            // transaction for a layout that the current topology cannot restore.
+            if (args["operation"] == "restore" && !hasLayoutMonitors(saved, before["monitors"].toArray()))
+                return QJsonObject{{"error", "A monitor required by this layout is no longer connected"}};
             auto plan = saved.isEmpty() ? Displays::edit(before, args) : QJsonObject{{"layout", saved}};
             plan["before"] = Displays::layout(before);
             return plan;
@@ -360,8 +429,8 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
                 reply(false, plan["error"].toString());
                 return;
             }
-            if (startBy.hasExpired()) {
-                reply(false, "Display command deadline expired before dispatch");
+            if (cancelled()) {
+                reply(false, "Display command cancelled before applying the layout");
                 return;
             }
             const auto before = plan["before"].toArray(), wanted = plan["layout"].toArray();
@@ -376,27 +445,19 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
                 }
             }
             displayJob.submit(
-                [local, lease, operation, epoch, generation, wanted, startBy] {
-                    if (startBy.hasExpired() || (!local && (!lease || !lease->load())) ||
-                        (operation != "revert" && epoch->load() != generation))
+                [cancelled, testing, query, apply, wanted] {
+                    if (cancelled())
                         return QJsonObject{{"error", "Display command cancelled"}};
-                    const auto error = Displays::apply(wanted);
-                    auto result = Displays::query();
+                    const auto error = testing ? apply(wanted) : Displays::apply(wanted, cancelled);
+                    auto result = testing ? query() : Displays::query();
                     result["error"] = error;
                     return result;
                 },
-                [=](QJsonObject result) {
-                    if (result.contains("monitors"))
-                        displayInfo = result;
-                    auto error = result["error"].toString();
+                [=, started = sampleStart()](QJsonObject result) {
+                    if (result.contains("available"))
+                        acceptDisplaySample(result, started);
+                    const auto error = verifyDisplayChange(wanted, result);
                     if (operation == "revert") {
-                        if (error.isEmpty() && !Displays::matches(wanted, Displays::layout(result)))
-                            error = "Windows restored a different arrangement; check Display settings";
-                        if (error.isEmpty()) {
-                            displayRollback = {};
-                            settings.remove("displays/recovery");
-                            settings.sync();
-                        }
                         reply(
                             error.isEmpty(),
                             error.isEmpty()
@@ -404,23 +465,14 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
                                 : error +
                                       ". Recovery data retained; reconnect missing displays and try Restore previous layout again.");
                     } else {
-                        const bool exact = Displays::matches(wanted, Displays::layout(result));
-                        if (error.isEmpty()) {
-                            displayRollback = {};
-                            settings.remove("displays/recovery");
-                            settings.sync();
-                            reply(
-                                true,
-                                exact
-                                    ? "Display layout applied"
-                                    : "Display layout applied; Windows adjusted the requested modes. Check Windows Display settings.");
-                        } else
+                        if (error.isEmpty())
+                            reply(true, "Display layout applied");
+                        else
                             reply(
                                 false,
                                 error +
                                     ". Previous layout recovery is available; no automatic rollback will occur.");
                     }
-                    mergeReadings("windows", Displays::readings(displayInfo), 6);
                     emit sensorsChanged();
                     emit changed();
                     publish();

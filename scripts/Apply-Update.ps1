@@ -6,16 +6,23 @@ param(
     [Parameter(Mandatory)][string]$Family,
     [Parameter(Mandatory)][int]$ParentId,
     [switch]$AllowDowngrade,
-    [switch]$ValidateOnly
+    [switch]$ValidateOnly,
+    [switch]$DiscardPayload
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $folder = Split-Path -Parent $PackagePath
 $parentProcess = $null
+$attemptLease = $null
 $restart = $false
 $acknowledged = $false
 $failureCode = ''
 try {
+    if ($DiscardPayload -and !$ValidateOnly) {
+        $attemptLease = [IO.FileStream]::new((Join-Path $folder 'installing.lock'),
+            [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None,
+            4096, [IO.FileOptions]::DeleteOnClose)
+    }
     if ($Family -notmatch '^WHAT\.Desktop_[a-z0-9]+$') { throw 'Unexpected package family.' }
     $installed = @(Get-AppxPackage -Name 'WHAT.Desktop' | Where-Object PackageFamilyName -eq $Family)
     if ($installed.Count -ne 1) { throw 'The installed WHAT package could not be identified.' }
@@ -87,6 +94,10 @@ try {
     }
     exit 1
 } finally {
+    if ($attemptLease) {
+        Remove-Item -LiteralPath $PackagePath -ErrorAction SilentlyContinue
+        $attemptLease.Dispose()
+    }
     if ($parentProcess) { $parentProcess.Dispose() }
     if ($restart) { Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList "shell:AppsFolder\$Family!App" -WindowStyle Hidden }
 }

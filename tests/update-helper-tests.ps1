@@ -83,10 +83,13 @@ Write-Output 'Passed updater signature, recovery and version checks (Windows tru
 
 $argsForHelper.ExpectedVersion=$targetVersion
 $global:whatTestCertificate=$savedCert
-$argsForHelper.ExpectedHash=$hash; $argsForHelper.ValidateOnly=$false
+$argsForHelper.ExpectedHash=$hash; $argsForHelper.ValidateOnly=$false; $argsForHelper.DiscardPayload=$true
 & $helper @argsForHelper
 if ($LASTEXITCODE -ne 1 -or (Test-Path "$testRoot/ready") -or (Get-Content "$testRoot/error.txt" -Raw) -notmatch 'did not acknowledge') { throw 'Unacknowledged handoff was not cancelled cleanly' }
 Write-Output 'Passed handoff check; no package installed.'
+if (Test-Path -LiteralPath $argsForHelper.PackagePath) { throw 'Failed handoff kept its downloaded MSIX.' }
+if (Test-Path -LiteralPath "$testRoot/installing.lock") { throw 'Failed handoff kept its installer lease.' }
+Copy-Item -LiteralPath $PackagePath -Destination $argsForHelper.PackagePath
 
 # Exercise a stuck parent without hanging a real WHAT process or opening a dialog.
 Add-Type -TypeDefinition @'
@@ -106,6 +109,12 @@ function Add-Type {
 $global:whatTestParentDisposed = $false
 $global:whatTestParentWait = 0
 function Get-TestParentProcess {
+    if (!(Test-Path -LiteralPath "$testRoot/installing.lock")) { throw 'The updater did not acquire its installer lease.' }
+    try {
+        $secondLease = [IO.File]::Open("$testRoot/installing.lock", 'Open', 'ReadWrite', 'None')
+        $secondLease.Dispose()
+        throw 'The installer lease allowed concurrent cleanup.'
+    } catch [IO.IOException] { }
     $process = [pscustomobject]@{ Handle = 1 }
     $process | Add-Member ScriptMethod WaitForExit { param($milliseconds) $global:whatTestParentWait = $milliseconds; return $false }
     $process | Add-Member ScriptMethod Dispose { $global:whatTestParentDisposed = $true }

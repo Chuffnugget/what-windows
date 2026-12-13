@@ -6,6 +6,7 @@
 #include "app/Controller.h"
 #include "app/DiagnosticReport.h"
 #include "app/ConfigurationFile.h"
+#include "comms/SensorDelivery.h"
 #include <QSysInfo>
 #include <QDesktopServices>
 #include "app/PackageIdentity.h"
@@ -27,6 +28,7 @@
 #include <QHostInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocale>
 #include <QNetworkInterface>
 #include <QRandomGenerator>
 #include <QSaveFile>
@@ -64,7 +66,9 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
     uiRefreshTimer.setSingleShot(true);
     uiRefreshTimer.setInterval(100);
     connect(this, &Controller::changed, this, [this] {
-        if (!uiRefreshTimer.isActive())
+        if (!mainUiPresented)
+            uiInfoValid = false;
+        else if (!uiRefreshTimer.isActive())
             uiRefreshTimer.start();
     });
     connect(&uiRefreshTimer, &QTimer::timeout, this, [this] {
@@ -82,8 +86,10 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
     snapshotJob.onStatus = [this](const QString &error) {
         if (!error.isEmpty()) {
             log("Snapshot preparation failed: " + error);
-            snapshotPending = true;
-            snapshotTimer.start();
+            if (server.isListening()) {
+                snapshotPending = true;
+                snapshotTimer.start();
+            }
         }
     };
     optionalWindows = new OptionalWindowsSources(this);
@@ -94,7 +100,21 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
                 emit sensorsChanged();
             });
     connect(optionalWindows, &OptionalWindowsSources::issuesChanged, this, &Controller::changed);
+    // Normalise the legacy QML string values before restoring any portable settings.
+    if (!settings.value("browser/boolean_encoding_v2", false).toBool()) {
+        for (const auto *key : {"browser/selected", "browser/favourites"}) {
+            if (settings.contains(key))
+                settings.setValue(key, settings.value(key).toBool());
+        }
+        settings.setValue("browser/boolean_encoding_v2", true);
+        settings.sync();
+    }
     const auto importMessage = ConfigurationFile::applyPending(settings);
+    if (!DeliveryRates::validPreset(settings.value("publishingPreset").toString())) {
+        const bool custom = settings.contains("publishingNormalMs") || settings.contains("publishingHighMs");
+        settings.setValue("publishingPreset", custom ? QStringLiteral("custom") : QStringLiteral("realtime"));
+    }
+    connect(&server, &NetworkService::publishingStatsReady, this, &Controller::publishingStatsReady);
     if (!testMode) {
         QSettings run("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                       QSettings::NativeFormat);
@@ -154,8 +174,21 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
     connect(sensorTray, &SensorTrayManager::configurationChanged, this, &Controller::scheduleSettingsFlush);
     connect(sensorTray->taskbarIcons(), &TaskbarIconManager::configurationChanged, this,
             &Controller::scheduleSettingsFlush);
+    const auto sensorBindingsChanged = [this] { networkPrunePending = !missingNetworkReadings.isEmpty(); };
+    connect(sensorTray, &SensorTrayManager::configurationChanged, this, sensorBindingsChanged);
+    connect(sensorTray->taskbarIcons(), &TaskbarIconManager::configurationChanged, this, sensorBindingsChanged);
+    connect(desktop->homeAssistant(), &DesktopHomeAssistant::localOriginsChanged, this, sensorBindingsChanged);
+    connect(desktop->homeAssistant(), &DesktopHomeAssistant::installationsChanged, this, sensorBindingsChanged);
+    connect(desktop->homeAssistant(), &DesktopHomeAssistant::watchCapacityAvailable, this, sensorBindingsChanged);
     connect(&sensorTrayTimer, &QTimer::timeout, this, [this] {
-        QSet<QString> trayIds;
+        if (trayMetadataRevision != catalogMetadataRevision || trayCollectionGeneration != collectionGeneration ||
+            trayPolicyRevision != snapshotEpoch) {
+            sensorTray->invalidatePickerCatalogue();
+            trayMetadataRevision = catalogMetadataRevision;
+            trayCollectionGeneration = collectionGeneration;
+            trayPolicyRevision = snapshotEpoch;
+        }
+        QSet<QString> trayIds = sensorTray->pickerPreviewIds();
         for (auto item : sensorTray->entries()) {
             const auto row = item.toMap();
             if (row["target"] == "desktop" && !desktop->enabled()) continue;
@@ -169,34 +202,47 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
             if (!sensor.isEmpty())
                 trayIds.insert(sensor);
         }
-        if (trayIds.isEmpty() && !sensorTray->browsing)
+        const auto desktopIds = desktop->homeAssistant()->localReadingIds();
+        const bool picking = sensorTray->isPickerActive();
+        const bool catalogue = sensorTray->needsPickerCatalogue();
+        if (trayIds.isEmpty() && !catalogue && desktopIds.isEmpty())
             return;
         if (trayJob.isRunning())
             return;
-        const bool browsing = sensorTray->browsing;
-        const auto build = browsing ? captureBrowserInput(true) : std::function<BrowserInput()>{};
+        const auto build = catalogue ? captureBrowserInput(true) : std::function<BrowserInput()>{};
+        const bool needsTray = catalogue || !trayIds.isEmpty();
+        trayIds.unite(desktopIds);
         const auto selectedBuild = captureReadings(&trayIds);
         const auto entries = sensorTray->entries();
         const auto icons = sensorTray->taskbarIcons()->entries();
         trayJob.submit(
-            [build, selectedBuild, browsing] {
-                if (browsing)
-                    return build().rows;
+            [build, selectedBuild, catalogue, desktopIds] {
                 QVariantList rows;
-                for (const auto &value : selectedBuild())
-                    rows.append(value.toObject().toVariantMap());
-                return rows;
+                if (!catalogue || !desktopIds.isEmpty()) {
+                    for (const auto &value : selectedBuild())
+                        rows.append(value.toObject().toVariantMap());
+                }
+                return qMakePair(SensorTrayManager::indexReadings(catalogue ? build().rows : rows), rows);
             },
-            [this, entries, icons, browsing](QVariantList rows) {
-                if (entries == sensorTray->entries() && icons == sensorTray->taskbarIcons()->entries() &&
-                    browsing == sensorTray->browsing)
-                    sensorTray->setReadings(rows, browsing);
+            [this, entries, icons, catalogue, picking, needsTray, desktopIds, metadata = trayMetadataRevision,
+             collection = trayCollectionGeneration, policy = trayPolicyRevision](const auto &rows) {
+                if (collection != collectionGeneration || policy != snapshotEpoch)
+                    return;
+                if (needsTray && entries == sensorTray->entries() && icons == sensorTray->taskbarIcons()->entries() &&
+                    picking == sensorTray->isPickerActive() && metadata == catalogMetadataRevision)
+                    sensorTray->setReadingIndex(rows.first, catalogue);
+                if (!desktopIds.isEmpty())
+                    desktop->homeAssistant()->updateLocalReadings(desktopIds, rows.second);
             });
     });
     sensorTrayTimer.start(250);
     connect(&wallpaperTimer, &QTimer::timeout, this, &Controller::refreshWallpaper);
     wallpaperTimer.start(15000);
     initBeacn();
+    connect(&voicemeeterTimer, &QTimer::timeout, this, &Controller::pollVoicemeeter);
+    voicemeeterMeterTimer.setInterval(80);
+    connect(&voicemeeterMeterTimer, &QTimer::timeout, this, &Controller::sampleVoicemeeterMeters);
+    configureVoicemeeter();
     QTimer::singleShot(0, this, &Controller::refreshWallpaper);
     if (!testMode)
         QTimer::singleShot(0, this, &Controller::ensureSpecs);
@@ -220,6 +266,7 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
             [this](QStringList addresses) {
                 if (cachedAddresses != addresses) {
                     cachedAddresses = addresses;
+                    server.setDirectHost(cachedAddresses.value(0));
                     emit changed();
                 }
             });
@@ -277,6 +324,14 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
         }
     };
     windowsJob.onStatus = [this](QString error) {
+        // The worker clears busy before this callback, including on exceptions.
+        // Replace a superseded scan once with the latest options.
+        if (windowsRefreshPending) {
+            sampleFastWindows(sourceOptions());
+            return;
+        }
+        if (windowsJobGeneration != collectionGeneration)
+            return;
         workerStatus("Windows sensors", error);
         if (!error.isEmpty()) {
             windowsClock.invalidate();
@@ -297,8 +352,7 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
         if (!error.isEmpty()) {
             latest.valid = false;
             latest.status = error;
-            publish();
-            emit sensorsChanged();
+            updateHwinfoStatus(true);
         }
     };
     certificateJob.onStatus = [this](QString error) {
@@ -310,14 +364,6 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
             emit changed();
         }
     };
-    // One-off fix for beta profiles: early betas stored these filters as the
-    // string "false", which QML treated as true. Reset them once.
-    if (!settings.value("browser/boolean_encoding_v2", false).toBool()) {
-        settings.setValue("browser/selected", false);
-        settings.setValue("browser/favourites", false);
-        settings.setValue("browser/boolean_encoding_v2", true);
-        settings.sync();
-    }
     connect(this, &Controller::sensorsChanged, this, [this] {
         browserPending = true;
         ++browserGeneration;
@@ -331,15 +377,7 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
     settings.remove("icue/led_groups");
     // Searches don't persist between runs (early betas saved them).
     settings.remove("browser/query");
-    const auto savedCatalog = QJsonDocument::fromJson(settings.value("catalog").toByteArray()).array();
-    windows->restoreVolumes(savedCatalog);
-    inventory->restoreVolumes(savedCatalog);
-    for (const auto &value : savedCatalog) {
-        auto row = value.toObject();
-        row["value"] = QJsonValue::Null;
-        row["available"] = false;
-        catalog.insert(row["id"].toString(), row);
-    }
+    restoreCatalog();
     deviceId = settings.value("device_id").toString();
     if (deviceId.isEmpty()) {
         deviceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -363,6 +401,7 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
         generateToken();
     initialiseInstallations();
     auto *desktopBridge = desktop->homeAssistant();
+    desktopBridge->setLocalSource(deviceId, &settings);
     desktopBridge->setInstallations(installations(), defaultInstallationId());
     connect(this, &Controller::installationConfigurationChanged, desktopBridge, [this, desktopBridge] {
         desktopBridge->setInstallations(installations(), defaultInstallationId());
@@ -424,13 +463,19 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
                 serverStatus = QString("WebSocket server listening · TLS on port %1").arg(port);
                 discovery.start(deviceId, port);
                 publishTimer.start();
+                publishPolicy();
                 log(serverStatus);
                 emit changed();
             });
     connect(&server, &NetworkService::reconnectionsChanged, this, [this](quint64 total) {
         repeatConnections = total;
     });
+    connect(&server, &NetworkService::commandSessionEnded, this, [this](const QString &session) {
+        if (session == entityCleanupSession)
+            expireDisconnectedCleanup();
+    });
     connect(&server, &NetworkService::clientCount, this, [this](int count) {
+        expireDisconnectedCleanup();
         if (clientCount > 0 && count == 0)
             connectionWaitingSince = QDateTime::currentMSecsSinceEpoch();
         clientCount = count;
@@ -502,10 +547,28 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
     });
     connect(&sampleTimer, &QTimer::timeout, this,
             testMode ? &Controller::sample : &Controller::sampleWindows);
+    windowsJobsTimer.setTimerType(Qt::PreciseTimer);
+    windowsJobsTimer.setSingleShot(true);
+    connect(&windowsJobsTimer, &QTimer::timeout, this, &Controller::sampleWindowsJobs);
     connect(&publishTimer, &QTimer::timeout, this, &Controller::publish);
-    activePort = qBound(1024, settings.value("port", testMode ? 18765 : 48765).toInt(), 65535);
+    // Independent test profiles bind their own loopback port. A configured
+    // port keeps its normal meaning, including on service restart.
+    const int savedPort = settings.value("port", testMode ? 0 : 48765).toInt();
+    activePort = testMode && savedPort == 0 ? 0 : qBound(1024, savedPort, 65535);
     sampleTimer.setInterval(int(qBound(0.5, settings.value("sample_seconds", 1).toDouble(), 60.0) * 1000));
     publishTimer.setInterval(qBound(1, settings.value("publish_seconds", 5).toInt(), 300) * 1000);
+    // Include saved f.lux selections in the first snapshot, before the first POST.
+    fluxExpiry.setSingleShot(true);
+    fluxExpiry.setTimerType(Qt::PreciseTimer);
+    connect(&fluxExpiry, &QTimer::timeout, this, &Controller::expireFlux);
+    connect(&fluxReceiver, &FluxReceiver::sampleReceived, this, &Controller::acceptFlux);
+    fluxProbeTimer.setInterval(60000);
+    fluxProbeTimer.setTimerType(Qt::VeryCoarseTimer);
+    connect(&fluxProbeTimer, &QTimer::timeout, this, &Controller::refreshFluxControls);
+    if (moduleEnabled("flux"))
+        configureFlux();
+    if (fluxExtended())
+        configureFluxExtended();
     if (settings.value("service_enabled", true).toBool())
         startService();
     else {
@@ -513,11 +576,13 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
         discoveryStatus = "Discovery stopped";
     }
     sampleTimer.start();
+    hwinfoExpiry.setSingleShot(true);
+    hwinfoExpiry.setTimerType(Qt::PreciseTimer);
+    connect(&hwinfoExpiry, &QTimer::timeout, this, [this] { updateHwinfoStatus(); });
     sample();
     connect(&hwinfoTimer, &QTimer::timeout, this, &Controller::sampleHwinfo);
-    hwinfoTimer.setInterval(qBound(100, settings.value("hwinfo_check_ms", 100).toInt(), 10000));
-    if (!testMode)
-        hwinfoTimer.start();
+    hwinfoIntervalMs = qBound(100, settings.value("hwinfo_check_ms", 100).toInt(), 10000);
+    updateHwinfoTimer();
     log(QString("Streaming: native lock/display/audio events; HWiNFO check interval %1 ms; changes batched "
                 "within 50 ms; slow sources scheduled separately")
             .arg(hwinfoTimer.interval()));
@@ -557,6 +622,13 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
 }
 
 Controller::~Controller() {
+    // Revoke queued remote work before settings or provider shutdown can stall.
+    ++*localIcueEpoch;
+    ++*commandEpoch;
+    ++*fluxEpoch;
+    fluxProbeTimer.stop();
+    fluxReceiver.stop();
+    nvidiaJob.post([session = std::move(nvidiaSession)] { session->reset(); });
     delete optionalWindows;
     optionalWindows = nullptr;
     delete desktop;
@@ -582,9 +654,8 @@ Controller::~Controller() {
         delete lighting;
         lighting = nullptr;
     }
-    // Revoke queued commands before their workers outlive the GUI during shutdown.
-    ++*localIcueEpoch;
-    ++*commandEpoch;
+    if (voicemeeterRemote)
+        voicemeeterJob->post([remote = std::move(voicemeeterRemote)] { remote->disconnect(); });
     qApp->removeNativeEventFilter(this);
     if (powerNotification)
         UnregisterPowerSettingNotification(powerNotification);
@@ -679,9 +750,35 @@ qint64 Controller::age() const {
     return pollClock.isValid() ? initialAge + pollClock.elapsed() / 1000 : -1;
 }
 
+qint64 Controller::hwinfoRemainingMs() const {
+    if (!latest.valid || !pollClock.isValid())
+        return 0;
+    return qMax<qint64>(15000, qint64(latest.pollPeriod) * 3) - initialAge * 1000 - pollClock.elapsed();
+}
+
 bool Controller::healthy() const {
-    return settings.value("sources/hwinfo", true).toBool() && latest.valid && age() >= 0 &&
-           age() <= qMax(qint64(15), qint64(latest.pollPeriod / 1000) * 3 + sampleTimer.interval() / 1000);
+    return settings.value("sources/hwinfo", true).toBool() && hwinfoRemainingMs() > 0;
+}
+
+void Controller::updateHwinfoStatus(bool readingsChanged) {
+    const auto remaining = hwinfoRemainingMs();
+    if (remaining > 0 && settings.value("sources/hwinfo", true).toBool()) {
+        if (!hwinfoExpiry.isActive())
+            hwinfoExpiry.start(int(remaining));
+    } else {
+        hwinfoExpiry.stop();
+    }
+    // Both a stalled worker and an unchanged mapping can cross the deadline.
+    // Compare with what clients last saw, not two evaluations after expiry.
+    const auto current = sourceStatus();
+    if (current == reportedHwinfoStatus && !readingsChanged)
+        return;
+    if (current != reportedHwinfoStatus) {
+        reportedHwinfoStatus = current;
+        log(current);
+    }
+    publish();
+    emit sensorsChanged();
 }
 
 QString Controller::sourceStatus() const {
@@ -692,6 +789,43 @@ QString Controller::sourceStatus() const {
     return healthy()
                ? QString("HWiNFO connected - %1 readings").arg(latest.readings.size())
                : "HWiNFO readings are stale: no new sensor sample is arriving. Check whether Sensors is paused, reopen Sensors or restart HWiNFO.";
+}
+
+void Controller::setMainUiPresented(bool presented) {
+    if (mainUiPresented == presented)
+        return;
+    mainUiPresented = presented;
+    uiRefreshTimer.stop();
+    uiInfoValid = false;
+    if (presented)
+        emit uiChanged();
+}
+
+Controller::SelectionCounts Controller::countSelection(const QSet<QString> &ids, const SensorCatalog &rows) {
+    SelectionCounts counts;
+    for (const auto &id : ids) {
+        if (id.startsWith("app_")) {
+            ++counts.byModule["windows"];
+            continue;
+        }
+        const auto row = rows.constFind(id);
+        if (row == rows.cend())
+            continue;
+        const auto source = row.value().value("source").toString();
+        if (source == "flux" && id.endsWith("_target"))
+            ++counts.fluxTargets;
+        else
+            ++counts.byModule[source];
+    }
+    return counts;
+}
+
+int Controller::sharedSelectionCount(const SelectionCounts &counts) const {
+    int total = fluxExtended() ? counts.fluxTargets : 0;
+    for (auto it = counts.byModule.cbegin(); it != counts.byModule.cend(); ++it)
+        if (moduleEnabled(it.key()))
+            total += it.value();
+    return total;
 }
 
 QVariantMap Controller::uiInfo() {
@@ -705,37 +839,23 @@ QVariantMap Controller::uiInfo() {
         const auto rows = catalog;
         const auto revision = catalogMetadataRevision;
         selectionCountJob.submit(
-            [chosen, rows] {
-                QHash<QString, int> counts;
-                for (const auto &id : chosen) {
-                    if (id.startsWith("app_")) {
-                        ++counts["windows"];
-                        continue;
-                    }
-                    const auto it = rows.constFind(id);
-                    if (it != rows.cend())
-                        ++counts[it.value().value("source").toString()];
-                }
-                return counts;
-            },
-            [this, chosen, revision](QHash<QString, int> counts) {
+            [chosen, rows] { return countSelection(chosen, rows); },
+            [this, chosen, revision](SelectionCounts counts) {
                 if (chosen != selected || revision != catalogMetadataRevision) {
-                    uiRefreshTimer.start();
+                    if (mainUiPresented)
+                        uiRefreshTimer.start();
                     return;
                 }
                 countedSelection = chosen;
                 countedMetadataRevision = revision;
-                selectedSourceCounts = counts;
+                cachedSelectionCounts = std::move(counts);
                 selectedCountsValid = true;
                 uiInfoValid = false;
-                emit uiChanged();
+                if (mainUiPresented)
+                    emit uiChanged();
             });
     }
-    int count = 0;
-    for (auto it = selectedSourceCounts.cbegin(); it != selectedSourceCounts.cend(); ++it)
-        if (moduleEnabled(it.key()))
-            count += it.value();
-    cachedUiInfo = buildInfo(count);
+    cachedUiInfo = buildInfo(sharedSelectionCount(cachedSelectionCounts));
     uiInfoValid = true;
     return cachedUiInfo;
 }
@@ -745,19 +865,7 @@ QString Controller::executablePath() const {
 }
 
 QVariantMap Controller::info() const {
-    QSet<QString> enabledSources;
-    for (auto source : {"windows", "hwinfo", "icue", "coretemp", "nvidia", "beacn", "wallpaper", "custom"})
-        if (moduleEnabled(source))
-            enabledSources.insert(source);
-    int activeSelected = 0;
-    for (const auto &id : selected) {
-        const auto it = catalog.constFind(id);
-        const QString source = id.startsWith("app_")  ? QStringLiteral("windows")
-                               : it == catalog.cend() ? QString{}
-                                                      : it.value().value("source").toString();
-        activeSelected += enabledSources.contains(source);
-    }
-    return buildInfo(activeSelected);
+    return buildInfo(sharedSelectionCount(countSelection(selected, catalog)));
 }
 
 QVariantMap Controller::buildInfo(int activeSelected) const {
@@ -814,6 +922,11 @@ QVariantMap Controller::buildInfo(int activeSelected) const {
         {"status", sourceStatus()},
         {"age", age()},
         {"selected", activeSelected},
+        {"sharingLimitNotice", selected.size() > PublishingPolicy::maximumWireReadings
+            ? tr("%1 readings are selected across all modules. Each Home Assistant connection receives the first "
+                 "%2 matching readings in catalogue order. Entity cleanup is paused until the full selection fits.")
+                  .arg(QLocale().toString(selected.size()), QLocale().toString(PublishingPolicy::maximumWireReadings))
+            : QString{}},
         {"total", catalog.size() + 8},
         {"windowsHealthy", moduleEnabled("windows") && windowsClock.isValid() &&
                                windowsClock.elapsed() < qMax(30000, sampleTimer.interval() * 3)},
@@ -840,12 +953,30 @@ QVariantMap Controller::buildInfo(int activeSelected) const {
         {"coretempStatus",
          moduleEnabled("coretemp") ? coretempData["status"].toString("Connecting…") : "Disabled"},
         {"coretempPollMs", coretempTimer.interval()},
+        {"fluxEnabled", moduleEnabled("flux")},
+        {"fluxListening", fluxReceiver.isListening()},
+        {"fluxCanRetry", fluxCanRetry()},
+        {"fluxFeedIssue", fluxFeedIssue()},
+        {"fluxConnected", fluxConnected()},
+        {"fluxStatus", fluxStatus()},
+        {"fluxUrl", fluxReceiver.url()},
+        {"fluxPort", fluxPort()},
+        {"fluxHeartbeat", fluxHeartbeat()},
+        {"fluxExtended", fluxExtended()},
+        {"fluxLocalControl", fluxPermitted("local_control")},
+        {"fluxHaControl", fluxPermitted("ha_control")},
+        {"fluxCloudControl", fluxPermitted("ha_control") && fluxPermitted("cloud_control")},
+        {"fluxControlsAvailable", fluxControlsAvailable()},
+        {"fluxControlsStatus", fluxControlsStatus()},
+        {"fluxControlBusy", fluxControlBusy},
+        {"fluxSchedule", fluxSchedule()},
         {"nvidiaEnabled", moduleEnabled("nvidia")},
         {"nvidiaConnected", nvidiaHealthy()},
         {"nvidiaStatus", moduleEnabled("nvidia") ? nvidiaData["status"].toString("Connecting…") : "Disabled"},
         {"nvidiaPollMs", nvidiaTimer.interval()},
-        {"icueConnected", icueData["connected"].toBool()},
-        {"icueAutomationConnected", automationData["connected"].toBool()},
+        {"icueConnected", icueDirectEnabled() && icueData["connected"].toBool() && icueClock.isValid() &&
+                              icueClock.elapsed() < 15000},
+        {"icueAutomationConnected", icueAutomationState()["connected"].toBool()},
         {"animationsEnabled", settings.value("ui/animations", true).toBool()},
         {"transitionStyle", motion.id},
         {"transitionMode", motion.mode},
@@ -859,9 +990,10 @@ QVariantMap Controller::buildInfo(int activeSelected) const {
         {"icueStatus", icueData["status"].toString()},
         {"windowsEnabled", moduleEnabled("windows")},
         {"controlPermissions", controlPermissions().toVariantMap()},
-        {"hwinfoCheckMs", hwinfoTimer.interval()},
+        {"hwinfoCheckMs", hwinfoIntervalMs},
         {"sampleSeconds", sampleTimer.interval() / 1000.0},
         {"publishSeconds", publishTimer.interval() / 1000},
+        {"publishingPreset", settings.value("publishingPreset")},
         {"publishingNormalMs", settings.value("publishingNormalMs", 1000)},
         {"publishingHighMs", settings.value("publishingHighMs", 100)},
         {"testMode", testMode},
@@ -886,6 +1018,24 @@ QVariantList Controller::sensors() const {
 void Controller::sample() {
     sampleHwinfo();
     sampleWindows();
+}
+
+void Controller::updateHwinfoTimer() {
+    hwinfoTimer.setInterval(hwinfoIntervalMs);
+    if (!testMode && settings.value("sources/hwinfo", true).toBool()) {
+        if (!hwinfoTimer.isActive())
+            hwinfoTimer.start();
+    } else {
+        hwinfoTimer.stop();
+    }
+}
+
+void Controller::adjustHwinfoPolling(bool mappingUnavailable) {
+    // A missing mapping can stay absent all day. Resume the configured polling
+    // speed as soon as it opens, including on a manually requested refresh.
+    const int interval = mappingUnavailable ? qBound(1000, hwinfoTimer.interval() * 2, 30000) : hwinfoIntervalMs;
+    if (hwinfoTimer.interval() != interval)
+        hwinfoTimer.setInterval(interval);
 }
 
 void Controller::sampleHwinfo() {
@@ -919,9 +1069,10 @@ void Controller::sampleHwinfo() {
                         hwinfoJob.post([result = std::move(result)] {});
                         return;
                     }
-                    const auto previous = sourceStatus();
                     const bool readingsChanged = result.changed;
                     std::swap(latest, result.snapshot);
+                    if (!testMode)
+                        adjustHwinfoPolling(latest.mappingUnavailable);
                     if (latest.valid) {
                         lastHwinfoSuccess = QDateTime::currentDateTimeUtc();
                         if (result.update)
@@ -930,14 +1081,10 @@ void Controller::sampleHwinfo() {
                             lastPoll = latest.pollTime;
                             initialAge = qMax(qint64(0), QDateTime::currentSecsSinceEpoch() - lastPoll);
                             pollClock.restart();
+                            hwinfoExpiry.stop();
                         }
                     }
-                    if (previous != sourceStatus())
-                        log(sourceStatus());
-                    if (readingsChanged || previous != sourceStatus()) {
-                        publish();
-                        emit sensorsChanged();
-                    }
+                    updateHwinfoStatus(readingsChanged);
                     // The old snapshot and catalogue pages can contain thousands of rows.
                     hwinfoJob.post([result = std::move(result)] {});
                 });
@@ -945,7 +1092,20 @@ void Controller::sampleHwinfo() {
     } else {
         latest.valid = false;
         latest.status = "Disabled";
+        updateHwinfoStatus();
     }
+}
+
+void Controller::unshareReading(const QString &id) {
+    selected.remove(id);
+    // The discovery cache is not part of a backup. Record an explicit opt-out
+    // for drive readings that would otherwise be treated as newly attached.
+    if (!id.startsWith("win_disk_") || !(id.endsWith("_connected") || id.endsWith("_percent")))
+        return;
+    auto policy = sensorPolicyForEdit(id);
+    policy["scope"] = 0;
+    settings.setValue("publishing/" + id, policy.toVariantMap());
+    publishingPolicies[id] = policy;
 }
 
 void Controller::restoreSharingScope(const QString &id) {
@@ -957,17 +1117,40 @@ void Controller::restoreSharingScope(const QString &id) {
     }
 }
 
-void Controller::persistSelection() {
-    settings.setValue("selected", QStringList(selected.begin(), selected.end()));
-    settings.setValue("selection_initialized", true);
-    settings.setValue("windows_selection_initialized", true);
+QJsonObject Controller::sensorPolicyForEdit(const QString &id) const {
+    auto policy = publishingPolicies.value(id).toObject();
+    // Selection gates the reading. Media controls independently use the
+    // default local scope even when the sensor itself hasn't been selected.
+    if (!policy.contains("scope"))
+        policy["scope"] = 1;
+    if (!policy.contains("high"))
+        policy["high"] = false;
+    if (!policy.contains("decimals"))
+        policy["decimals"] = -1;
+    return policy;
+}
+
+void Controller::persistSelection(bool sharingChanged) {
+    networkPrunePending = !missingNetworkReadings.isEmpty();
+    if (sharingChanged) {
+        settings.setValue("selected", QStringList(selected.begin(), selected.end()));
+        settings.setValue("selection_initialized", true);
+        settings.setValue("windows_selection_initialized", true);
+        log(QString("Sensor sharing selection saved: %1 readings selected").arg(selected.size()));
+    }
     scheduleSettingsFlush();
-    log(QString("Sensor sharing selection saved: %1 readings selected").arg(selected.size()));
+    emit deliveryChanged();
     emit sensorsChanged();
-    emit changed();
-    publishPolicy();
+    if (sharingChanged)
+        publishPolicy();
+    else
+        publish(); // Timing edits preserve pending readings on unrelated sensors.
     if (browserVisible && !browserInteracting)
         refreshBrowserAsync();
+}
+
+void Controller::setSensorFast(const QString &id, bool enabled) {
+    setSensorSharing(id, 4, enabled);
 }
 
 void Controller::setSensorPublishing(const QString &id, int scope, bool high, int decimals) {
@@ -976,36 +1159,105 @@ void Controller::setSensorPublishing(const QString &id, int scope, bool high, in
     const QSet<QString> requested{id};
     if (!catalog.contains(id) && allReadings(&requested).isEmpty())
         return;
-    const QJsonObject policy{{"scope", scope}, {"high", high}, {"decimals", decimals}};
+    auto policy = sensorPolicyForEdit(id);
+    const bool sharingChanged = policy.value("scope").toInt() != scope || selected.contains(id) != (scope != 0);
+    policy["scope"] = scope;
+    policy["high"] = high;
+    policy["decimals"] = decimals;
     settings.setValue("publishing/" + id, policy.toVariantMap());
     publishingPolicies[id] = policy;
     if (scope)
         selected.insert(id);
     else
         selected.remove(id);
-    persistSelection();
+    persistSelection(sharingChanged);
 }
 
 void Controller::setPublishingIntervals(int normalMs, int highMs) {
-    if (normalMs < 100 || normalMs > 60000 || highMs < 50 || highMs > normalMs)
-        return;
-    settings.setValue("publishingNormalMs", normalMs);
-    settings.setValue("publishingHighMs", highMs);
+    setPublishingPreset("custom", normalMs, highMs);
+}
+
+QVariantMap Controller::publishingPresetInfo(const QString &preset) const {
+    if (!DeliveryRates::validPreset(preset))
+        return {};
+    const auto rates = DeliveryRates::forPreset(preset, settings.value("publishingNormalMs", 1000).toInt(),
+                                               settings.value("publishingHighMs", 100).toInt());
+    return {{"normalMs", rates.normalMs}, {"highMs", rates.highMs}, {"coreMs", rates.coreMs},
+            {"memoryMs", rates.memoryMs}, {"storageMs", rates.storageMs}, {"maxWaitMs", rates.maxWaitMs}};
+}
+
+bool Controller::setPublishingPreset(const QString &preset, int normalMs, int highMs) {
+    if (!DeliveryRates::validPreset(preset) || (preset == "custom" &&
+        (normalMs < 100 || normalMs > 60000 || highMs < 50 || highMs > normalMs)))
+        return false;
+    const auto rates = DeliveryRates::forPreset(preset, normalMs, highMs);
+    settings.setValue("publishingPreset", preset);
+    settings.setValue("publishingNormalMs", rates.normalMs);
+    settings.setValue("publishingHighMs", rates.highMs);
     scheduleSettingsFlush();
-    publishPolicy();
+    emit deliveryChanged();
+    publish();
+    return true;
+}
+
+QVariantMap Controller::sensorDelivery(const QString &id) const {
+    auto row = catalog.value(id);
+    if (row.isEmpty() && id.startsWith("app_")) {
+        const QSet<QString> wanted{id};
+        const auto rows = allReadings(&wanted);
+        if (!rows.isEmpty())
+            row = rows.first().toObject();
+    }
+    if (row.value("kind") != "number")
+        return {};
+    const auto preset = settings.value("publishingPreset").toString();
+    const auto rates = DeliveryRates::forPreset(preset, settings.value("publishingNormalMs", 1000).toInt(),
+                                               settings.value("publishingHighMs", 100).toInt());
+    const auto policy = publishingPolicies.value(id).toObject();
+    const auto rule = SensorDelivery::resolve(row, policy, rates, DeliveryRates::automatic(preset));
+    return {{"intervalMs", policy.value("intervalMs").toInt(0)},
+            {"threshold", policy.value("threshold").toDouble(-1)},
+            {"maxWaitMs", policy.value("maxWaitMs").toInt(-1)},
+            {"effectiveIntervalMs", rule.intervalMs}, {"effectiveThreshold", rule.threshold},
+            {"effectiveMaxWaitMs", rule.maxWaitMs}};
+}
+
+bool Controller::setSensorDelivery(const QString &id, int intervalMs, double threshold, int maxWaitMs) {
+    if (!SensorDelivery::validOverrides(intervalMs, threshold, maxWaitMs) || sensorDelivery(id).isEmpty())
+        return false;
+    // Edits must never select an unshared sensor or change its local/cloud scope.
+    auto policy = sensorPolicyForEdit(id);
+    auto setOverride = [&](const QString &key, double value, double inherited) {
+        if (value == inherited)
+            policy.remove(key);
+        else
+            policy.insert(key, value);
+    };
+    setOverride("intervalMs", intervalMs, 0);
+    setOverride("threshold", threshold, -1);
+    setOverride("maxWaitMs", maxWaitMs, -1);
+    settings.setValue("publishing/" + id, policy.toVariantMap());
+    publishingPolicies.insert(id, policy);
+    networkPrunePending = !missingNetworkReadings.isEmpty();
+    scheduleSettingsFlush();
+    emit deliveryChanged();
+    publish();
+    return true;
 }
 
 void Controller::setSensorEnabled(const QString &id, bool enabled) {
-    if (enabled)
+    if (id.isEmpty() || id.size() > 512)
+        return;
+    if (enabled) {
         restoreSharingScope(id);
-    if (enabled)
         selected.insert(id);
-    else
-        selected.remove(id);
+    } else
+        unshareReading(id);
     persistSelection();
 }
 
 void Controller::selectSensors(const QString &mode) {
+    const auto previous = selected;
     selected.clear();
     for (const auto &value : allReadings()) {
         const auto r = value.toObject();
@@ -1015,6 +1267,9 @@ void Controller::selectSensors(const QString &mode) {
             restoreSharingScope(id);
         }
     }
+    for (const auto &id : previous)
+        if (!selected.contains(id))
+            unshareReading(id);
     persistSelection();
 }
 
@@ -1022,11 +1277,33 @@ void Controller::saveSettings(double sampling, int publishing, int port, const Q
                               bool startupEnabled) {
     settings.setValue("sample_seconds", qBound(0.5, sampling, 60.0));
     settings.setValue("publish_seconds", qBound(1, publishing, 300));
+    settings.setValue("license",
+                      QStringList{"unknown", "free", "pro"}.contains(license) ? license : "unknown");
+    if (!testMode && !startupBusy && startupEnabled != startupActive)
+        refreshStartup(startupEnabled);
+    sampleTimer.setInterval(qBound(0.5, sampling, 60.0) * 1000);
+    publishTimer.setInterval(qBound(1, publishing, 300) * 1000);
+    saveApiPort(port);
+}
+
+void Controller::saveHeartbeat(int seconds) {
+    seconds = qBound(1, seconds, 300);
+    settings.setValue("publish_seconds", seconds);
+    settings.sync();
+    publishTimer.setInterval(seconds * 1000);
+    emit changed();
+    publish();
+}
+
+void Controller::saveApiPort(int port) {
     port = qBound(1024, port, 65535);
     const auto oldPort = activePort;
     const bool wasRunning = server.isListening();
     bool portAccepted = true;
-    if (wasRunning && port != oldPort) {
+    if (fluxReceiver.isListening() && port == fluxPort()) {
+        settingsStatus = tr("Port %1 is in use by f.lux. Choose a different API port.").arg(port);
+        portAccepted = false;
+    } else if (wasRunning && port != oldPort) {
         QTcpServer probe;
         if (!probe.listen(testMode ? QHostAddress::LocalHost : QHostAddress::Any, quint16(port))) {
             settingsStatus =
@@ -1058,13 +1335,7 @@ void Controller::saveSettings(double sampling, int publishing, int port, const Q
                 ? QString("Port %1 applied. Reconfigure this PC's port in Home Assistant.").arg(port)
                 : "Settings saved and applied";
     }
-    settings.setValue("license",
-                      QStringList{"unknown", "free", "pro"}.contains(license) ? license : "unknown");
-    if (!testMode && !startupBusy && startupEnabled != startupActive)
-        refreshStartup(startupEnabled);
     settings.sync();
-    sampleTimer.setInterval(qBound(0.5, sampling, 60.0) * 1000);
-    publishTimer.setInterval(qBound(1, publishing, 300) * 1000);
     log(settingsStatus);
     emit changed();
     publish();
@@ -1181,7 +1452,7 @@ void Controller::prepareDiagnosticReport() {
     const auto versions = captureDiagnosticVersions();
     const auto selected = this->selected;
     QSet<QString> enabledSources;
-    for (auto source : {"windows", "hwinfo", "icue", "beacn", "coretemp", "nvidia", "wallpaper", "custom"})
+    for (auto source : {"windows", "hwinfo", "icue", "beacn", "voicemeeter", "coretemp", "flux", "nvidia", "wallpaper", "custom"})
         if (moduleEnabled(source))
             enabledSources.insert(source);
     const bool directEnabled = icueDirectEnabled(), automationEnabled = icueAutomationEnabled();
@@ -1211,6 +1482,8 @@ void Controller::prepareDiagnosticReport() {
         privacy.append(item.toObject()["uuid"]);
     QJsonObject state{{"Core Temp enabled", moduleEnabled("coretemp")},
                       {"Core Temp", coretempData["status"]},
+                      {"f.lux enabled", moduleEnabled("flux")},
+                      {"f.lux", fluxStatus()},
                       {"HWiNFO", sourceStatus()},
                       {"Windows enabled", moduleEnabled("windows")},
                       {"iCUE enabled", moduleEnabled("icue")},
@@ -1347,6 +1620,7 @@ std::function<QJsonObject()> Controller::captureDiagnosticVersions() const {
         {"Windows helper", QCoreApplication::applicationDirPath() + "/helpers/WHAT.WindowsHelper.exe"}};
     QJsonObject versions{{"BEACN API", beacnData.value("api_version").toString()},
                          {"BEACN mixer", beacnData.value("mixer_version").toString()},
+                         {"f.lux app", fluxProbeData.value("version")},
                          {"iCUE app", icueData["app_version"]},
                          {"iCUE SDK client", icueData["sdk_version"]},
                          {"iCUE SDK server", icueData["server_version"]},
@@ -1359,7 +1633,7 @@ std::function<QJsonObject()> Controller::captureDiagnosticVersions() const {
         for (auto it = installed.begin(); it != installed.end(); ++it)
             if (versions[it.key()].toVariant().toString().isEmpty())
                 versions[it.key()] = it.value();
-        for (auto label : {"BEACN app", "BEACN driver", "BEACN API", "BEACN mixer", "HWiNFO app",
+        for (auto label : {"BEACN app", "BEACN driver", "BEACN API", "BEACN mixer", "HWiNFO app", "f.lux app",
                            "Core Temp app", "Core Temp shared memory", "NVIDIA driver", "NVIDIA NVML library",
                            "iCUE app", "iCUE SDK client", "iCUE SDK server", "iCUE Automation server",
                            "Wallpaper Engine app", "Windows helper", "WebView2 Runtime"}) {
@@ -1410,6 +1684,13 @@ std::function<QString()> Controller::captureDiagnostics(bool includeVersions) co
                                {"worker busy", hwinfoJob.isRunning()},
                                {"last sample age (s)", ageSeconds}}},
         {"coretemp", module("coretemp", coretempData, coretempJob.isRunning(), coretempClock)},
+        {"flux", QJsonObject{{"enabled", moduleEnabled("flux")}, {"listening", fluxReceiver.isListening()},
+                             {"connected", fluxConnected()}, {"status", fluxStatus()},
+                             {"port", fluxPort()}, {"expect minute updates", fluxHeartbeat()},
+                             {"extended controls enabled", fluxExtended()}, {"controls available", fluxControlsAvailable()},
+                             {"controls status", fluxControlsStatus()},
+                             {"last sample age (s)", lastSample(fluxClock)}}},
+        {"voicemeeter", module("voicemeeter", voicemeeterData, voicemeeterJob && voicemeeterJob->isRunning(), voicemeeterClock)},
         {"nvidia", module("nvidia", nvidiaData, nvidiaJob.isRunning(), nvidiaClock)},
         {"icue", module("icue", icueData, icueJob.isRunning(), icueClock)},
         {"beacn", QJsonObject{{"enabled", moduleEnabled("beacn")},
@@ -1481,6 +1762,7 @@ std::function<QString()> Controller::captureDiagnostics(bool includeVersions) co
         {"installations", destinations}, {"active route", connectionTransport},
         {"active security", connectionTls}, {"WebSocket", serverStatus},
         {"WebSocket listening", server.isListening()}, {"Home Assistant clients", clientCount},
+        {"publishing preset", settings.value("publishingPreset").toString()},
         {"normal publishing interval (ms)", settings.value("publishingNormalMs", 1000).toInt()},
         {"fast publishing interval (ms)", settings.value("publishingHighMs", 100).toInt()}};
     const auto policies = publishingPolicies;
@@ -1543,9 +1825,11 @@ std::function<QString()> Controller::captureDiagnostics(bool includeVersions) co
         const QMap<QString, QString> names{{"windows", "Windows"},
                                            {"hwinfo", "HWiNFO"},
                                            {"coretemp", "Core Temp"},
+                                           {"flux", "f.lux"},
                                            {"nvidia", "NVIDIA NVML"},
                                            {"icue", "iCUE RGB and Automation"},
                                            {"beacn", "BEACN"},
+                                           {"voicemeeter", "Voicemeeter"},
                                            {"wallpaper", "Wallpaper Engine"}};
         for (auto it = modules.begin(); it != modules.end(); ++it) {
             auto state = it.value().toObject();
@@ -1604,18 +1888,19 @@ std::function<QJsonObject()> Controller::captureSnapshot() const {
     icueState["enabled"] = icueDirectEnabled();
     icueState["control_enabled"] =
         icueDirectEnabled() && settings.value("modules/icue/control", false).toBool();
-    if (!icueDirectEnabled() || !icueClock.isValid() || icueClock.elapsed() > 15000)
+    if (!icueDirectEnabled() || !icueClock.isValid() || icueClock.elapsed() >= 15000)
         icueState["connected"] = false;
     const auto buildReadings = captureReadings(&selected);
     const auto selectedIds = selected;
     QSet<QString> enabledSources;
-    for (auto source : {"windows", "hwinfo", "nvidia", "coretemp", "beacn", "custom"})
+    for (auto source : {"windows", "hwinfo", "nvidia", "coretemp", "flux", "beacn", "voicemeeter", "custom"})
         if (moduleEnabled(source))
             enabledSources.insert(source);
     const bool direct = icueDirectEnabled(), automation = icueAutomationEnabled();
-    const QJsonObject header{
+    QJsonObject header{
         {"_publishing", publishingPolicies},
         {"_default_scope", 1},
+        {"_delivery_preset", settings.value("publishingPreset").toString()},
         {"_normal_ms", settings.value("publishingNormalMs", 1000).toInt()},
         {"_fast_ms", settings.value("publishingHighMs", 100).toInt()},
         {"type", "snapshot"},
@@ -1633,17 +1918,21 @@ std::function<QJsonObject()> Controller::captureSnapshot() const {
         {"app", appState()},
         {"entity_cleanup", entityCleanupRequest},
         {"_cleanup_installation", entityCleanupInstallation},
+        {"_cleanup_session", entityCleanupSession},
 
         {"wallpaper", wallpaperShared()},
         {"custom", customSources->shared(true)},
         {"announcements", announcements->state()},
         {"notifications", richNotifications->state()},
         {"beacn", beacnShared()},
+        {"voicemeeter", voicemeeterShared()},
         {"dynamic_lighting", lightingShared()},
         {"displays", displaysState(true)},
         {"controls", controlState()},
         {"icue", icueState},
         {"icue_automation", icueAutomationState()}};
+    if (fluxExtended())
+        header.insert("flux", fluxShared());
     return [=] {
         QJsonArray readings;
         for (const auto &r : buildReadings()) {
@@ -1654,13 +1943,22 @@ std::function<QJsonObject()> Controller::captureSnapshot() const {
         }
         auto frame = header;
         frame["sensors"] = readings;
-        frame["selected_sensor_ids"] =
-            QJsonArray::fromStringList(QStringList(selectedIds.begin(), selectedIds.end()));
+        if (selectedIds.size() <= PublishingPolicy::maximumWireReadings) {
+            frame["selected_sensor_ids"] =
+                QJsonArray::fromStringList(QStringList(selectedIds.begin(), selectedIds.end()));
+        } else {
+            // Cleanup must never interpret a partial selection as permission to remove entities.
+            frame.remove("entity_cleanup");
+        }
         return frame;
     };
 }
 
 void Controller::publish() {
+    if (!server.isListening()) {
+        emit changed();
+        return;
+    }
     server.setInterval(publishTimer.interval());
     snapshotPending = true;
     if (!snapshotTimer.isActive())
@@ -1668,15 +1966,41 @@ void Controller::publish() {
     emit changed();
 }
 
+int Controller::eventSharingScope(const QJsonArray &ids, bool includeControls) const {
+    if (ids.isEmpty() || ids.contains("app_display_on"))
+        return 3; // Generic events and display metadata apply to both transports.
+    int scopes = 0;
+    for (const auto &value : ids) {
+        const auto id = value.toString();
+        if (!selected.contains(id)) {
+            // The media control panel can carry volume and mute separately
+            // from sensor selection. Its values still respect per-ID scope.
+            if (!includeControls || (id != "win_audio_volume" && id != "win_audio_muted") ||
+                !controlPermissions()["media"].toBool())
+                continue;
+        }
+        scopes |= publishingPolicies.value(id).toObject().value("scope").toInt(1);
+    }
+    return scopes;
+}
+
 void Controller::publishEvent(QJsonArray ids) {
+    if (!server.isListening())
+        return;
+    const int scopes = eventSharingScope(ids);
+    if (!scopes)
+        return;
     if (snapshotTasks.size() >= 64) {
         log("Snapshot event backlog exceeded; replacing it with current state");
         publishPolicy();
     }
     const auto build = captureSnapshot();
-    snapshotTasks.enqueue({[build, ids] {
+    const int readingScopes = eventSharingScope(ids, false);
+    snapshotTasks.enqueue({[build, ids, scopes, readingScopes] {
                                auto frame = build();
                                frame["_event_ids"] = ids;
+                               frame["_event_scopes"] = scopes;
+                               frame["_reading_event_scopes"] = readingScopes;
                                return frame;
                            },
                            true, false, snapshotEpoch});
@@ -1684,7 +2008,7 @@ void Controller::publishEvent(QJsonArray ids) {
 }
 
 void Controller::dispatchSnapshot() {
-    if (snapshotJob.isRunning())
+    if (!server.isListening() || snapshotJob.isRunning())
         return;
     if (snapshotTasks.isEmpty()) {
         if (!snapshotPending)
@@ -1695,7 +2019,7 @@ void Controller::dispatchSnapshot() {
     const auto task = snapshotTasks.dequeue();
     snapshotJob.submit(task.build, [this, task](QJsonObject frame) {
         // Permission/selection changes invalidate older in-flight captures.
-        if (task.epoch == snapshotEpoch) {
+        if (task.epoch == snapshotEpoch && server.isListening()) {
             if (task.reset)
                 server.replaceSnapshot(frame);
             else if (task.event)
@@ -1723,6 +2047,10 @@ void Controller::publishPolicy() {
     ++snapshotEpoch;
     snapshotTasks.clear();
     snapshotPending = false;
+    if (!server.isListening()) {
+        emit changed();
+        return;
+    }
     // Invalidate the network policy immediately; do not leak stale queued data.
     server.replaceSnapshot({});
     snapshotTasks.enqueue({captureSnapshot(), false, true, snapshotEpoch});
