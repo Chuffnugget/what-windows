@@ -3,6 +3,7 @@ import QtQuick.Controls.Basic
 
 ScrollView {
     id: scroll
+    property bool reserveResizeHandle: true
     objectName: "widgetScroll"
     contentWidth: availableWidth
     clip: true
@@ -14,7 +15,8 @@ ScrollView {
         visible: scroll.contentHeight > scroll.availableHeight + 1
         parent: scroll
         x: scroll.width - width
-        height: scroll.availableHeight
+        // Only the track needs to clear the corner grip. Keep the content at full height.
+        height: Math.max(0, scroll.availableHeight - (scroll.reserveResizeHandle ? 16 : 0))
         implicitWidth: 10
         padding: 2
         contentItem: Rectangle {

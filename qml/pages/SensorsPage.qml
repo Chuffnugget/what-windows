@@ -417,7 +417,7 @@ ColumnLayout {
             text: "f.lux"
             checkable: true
             checked: true
-            help: qsTr("Show or hide colour temperature and relative brightness from f.lux.")
+            help: qsTr("Show f.lux readings, saved colour targets and Extended Controls.")
             onClicked: sensorsPage.applyFilters()
         }
 
@@ -633,8 +633,8 @@ ColumnLayout {
                             text: parent.modelData
                             access: parent.modelData === "LOCAL" ? PermissionBadge.Readings : PermissionBadge.Cloud
                             help: parent.modelData === "LOCAL"
-                                ? "Select readings to share with Home Assistant over local connections. This does not grant control permission."
-                                : "Select readings to share with Home Assistant over cloud connections. Module cloud permissions also apply. This does not grant control permission."
+                                ? qsTr("Checkboxes share readings over local connections. On and Off show the module’s local Home Assistant control permission.")
+                                : qsTr("Checkboxes share readings over cloud connections, subject to module permissions. On and Off show the module’s cloud Home Assistant control permission.")
                         }
                     }
                 }
@@ -1082,6 +1082,12 @@ ColumnLayout {
                         Layout.minimumWidth: 150
                         readonly property var parts: {
                             const row = sensorRow.modelData;
+                            if (row.header && row.sharingCounts && row.sharingCounts.actions) {
+                                const format = summary.width >= 210
+                                    ? qsTr("%1/%2 readings shared · %3 actions")
+                                    : qsTr("%1/%2 readings · %3 actions");
+                                return {value: format.arg(row.selected).arg(row.total).arg(row.sharingCounts.actions), unit: ""};
+                            }
                             if (row.header)
                                 return {
                                     value: row.controlOnly ? "Controls" : row.selected + " / " + row.total + " shared",
@@ -1110,6 +1116,10 @@ ColumnLayout {
                                 };
                             if (row.control === "custom")
                                 return {value: row.available ? "Run Command" : "Disabled", unit: ""};
+                            if (row.control === "flux")
+                                return {value: row.localOnly ? qsTr("This PC only")
+                                    : !sensorsPage.status.fluxControlsAvailable ? qsTr("Unavailable")
+                                    : row.haAllowed ? qsTr("HA button") : qsTr("HA control off"), unit: ""};
                             if (row.control === "wallpaper")
                                 return {
                                     value: "Playback",
@@ -1194,7 +1204,7 @@ ColumnLayout {
                                 : modelData === 2
                                 ? "Share over cloud connections"
                                 : sensorsPage.publishingHelp) + (row.header
-                                ? ". Applies to this entire category."
+                                ? ". Applies to readings in this category. Action permissions are unchanged."
                                 : ".")
                             Accessible.name: row.name + ": " + (modelData === 1
                                 ? "Local"
@@ -1218,6 +1228,16 @@ ColumnLayout {
                         Layout.preferredWidth: sensorRow.modelData.control === "custom" ? 260 : 132
                         Layout.minimumWidth: Layout.preferredWidth
                         Layout.preferredHeight: 24
+                        Loader {
+                            // Centre the badges in the 44 px Local and Cloud columns. Actions have no Fast setting.
+                            anchors.left: parent.left
+                            anchors.leftMargin: 2
+                            anchors.verticalCenter: parent.verticalCenter
+                            active: sensorRow.modelData.control === "flux" && !sensorRow.modelData.localOnly
+                            sourceComponent: FluxActionAccess {
+                                row: sensorRow.modelData
+                            }
+                        }
                         Loader {
                             anchors.right: parent.right
                             anchors.rightMargin: 6
@@ -1279,7 +1299,8 @@ ColumnLayout {
                         HaEntityDetails {
                             Layout.fillWidth: true
                             controller: sensorsPage.controller
-                            row: sensorRow.modelData
+                            visible: sensorRow.modelData.localOnly !== true
+                            row: sensorRow.modelData.localOnly ? ({}) : sensorRow.modelData
                             active: sensorRow.expanded && sensorsPage.visible
                         }
 

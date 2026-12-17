@@ -201,6 +201,18 @@ to have history for that entity. Hover over the graph to see the nearest recorde
 reading, its unit when available, and its timestamp in your PC's time zone. This also works
 in the Sensor Browser's live widget preview. Device controls depend on the features the entity exposes.
 
+Camera widgets request a new snapshot one second after the last frame finishes loading.
+Hide or collapse the widget to stop requests. If a capture times out, WHAT keeps the last
+picture with a warning and retries every five seconds. After eight seconds without a
+different picture, the widget shows when the image last changed. A still scene can
+also trigger this notice.
+
+Some Creality cameras return an old snapshot even while live video is working. For
+go2rtc cameras, WHAT can then request a new frame from the same camera's Home Assistant
+stream. Camera addresses and credentials stay in Home Assistant. For a camera that
+only supports direct WebRTC, choose an entity with snapshot support instead. Previews
+do not include audio or full-rate video. Still-image entities refresh once a minute.
+
 For a device or area action, an integration-specific action or an administrative operation,
 save the exact action in the integration's options and enable it for that PC. To use a
 blueprint, create its script or automation in Home Assistant first. For configuration screens,

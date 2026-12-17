@@ -1,3 +1,13 @@
+function Invoke-ReleaseStageRetention {
+    try {
+        Write-Host 'WHAT build task: Checking old staging payloads'
+        & "$PSScriptRoot/Clear-ReleaseStaging.ps1" -Apply | Out-Null
+    } catch {
+        # A busy folder or broken old locator must never turn a successful build into a failure.
+        Write-Host "Staging cleanup skipped: $($_.Exception.Message)"
+    }
+}
+
 # Packaging and validation must agree on the same staging directory, including on a retry.
 function Open-ReleaseStageLock([string]$Directory) {
     $path = Join-Path $Directory '.validation.lock'

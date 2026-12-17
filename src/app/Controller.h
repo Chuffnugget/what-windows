@@ -75,7 +75,7 @@ class Controller : public QObject, public QAbstractNativeEventFilter {
     Q_PROPERTY(QVariantMap uiTimings READ uiTimings NOTIFY uiChanged)
     Q_PROPERTY(QString logs READ logs NOTIFY logChanged)
     Q_PROPERTY(QString diagnostics READ uiDiagnostics NOTIFY diagnosticsChanged)
-    Q_PROPERTY(QVariantMap entityCleanup READ entityCleanup NOTIFY uiChanged)
+    Q_PROPERTY(QVariantMap entityCleanup READ entityCleanup NOTIFY entityCleanupChanged)
     Q_PROPERTY(QVariantList installations READ installations NOTIFY installationsChanged)
     Q_PROPERTY(QVariantList installationConfiguration READ installationConfiguration NOTIFY installationConfigurationChanged)
     Q_PROPERTY(QString defaultInstallationId READ defaultInstallationId NOTIFY installationConfigurationChanged)
@@ -288,12 +288,18 @@ public:
     QString uiDiagnostics();
 
     QVariantMap entityCleanup() const {
-        return entityCleanupState;
+        auto state = entityCleanupState;
+        state["review"] = entityCleanupReview;
+        state["disabledOnly"] = entityCleanupDisabledOnly;
+        state["removing"] = entityCleanupRequest.value("operation") == "remove";
+        return state;
     }
 
-    // Removal is a two-step HA exchange. Confirmation requires the current, unexpired preview.
-    Q_INVOKABLE void previewEntityCleanup(const QString &installation = {});
-    Q_INVOKABLE void confirmEntityCleanup();
+    // Keep the UI review ID separate from HA's private, session-bound removal token.
+    Q_INVOKABLE QString previewEntityCleanup(const QString &installation = {}, bool disabledOnly = false);
+    Q_INVOKABLE void dismissEntityCleanup(const QString &review);
+    Q_INVOKABLE void requestCleanupPage(const QString &review, int page);
+    Q_INVOKABLE void confirmEntityCleanup(const QString &review);
     Q_INVOKABLE void copyDiagnostics();
     Q_INVOKABLE void copyLogSnapshot(const QString &text);
     Q_INVOKABLE void saveLogSnapshot(const QString &text);
@@ -466,6 +472,7 @@ signals:
     void activityRecorded(const QString &module, const QString &message);
     void specsChanged();
     void uiChanged();
+    void entityCleanupChanged();
     void diagnosticSettingsChanged();
     void diagnosticsChanged();
 
@@ -682,10 +689,14 @@ private:
     bool reportBusy = false;
     QVariantMap entityCleanupState;
     QJsonObject entityCleanupRequest;
-    QString entityCleanupToken, entityCleanupSession, entityCleanupInstallation;
+    QString entityCleanupToken, entityCleanupSession, entityCleanupInstallation, entityCleanupReview;
+    bool entityCleanupDisabledOnly = false;
+    int entityCleanupCount = 0;
+    bool cleanupReviewValid(const QString &review);
+    void clearCleanupToken();
     QElapsedTimer entityCleanupPreviewClock;
     void expireDisconnectedCleanup();
-    void sendEntityCleanup(const QString &operation);
+    void sendEntityCleanup(const QString &operation, int page = 0);
     void handleEntityCleanupResult(const QString &session, const QJsonObject &command);
     BackgroundWorker coretempJob{"Core Temp reader"};
     QTimer coretempTimer;
@@ -708,6 +719,7 @@ private:
     bool fluxControlBusy = false;
     std::function<QJsonObject()> fluxProbeOverride;
     std::function<QString(const QString &, const std::function<bool()> &)> fluxDispatchOverride;
+    QVariantList fluxActions() const;
     bool fluxExtended() const;
     bool fluxPermitted(const char *permission) const;
     bool fluxControlsAvailable() const;
@@ -715,7 +727,7 @@ private:
     QVariantMap fluxSchedule() const;
     QJsonObject fluxShared() const;
     void configureFluxExtended();
-    void updateFluxReadings();
+    void updateFluxReadings(bool controlsChanged = false);
     void setFluxPermission(const char *key, bool enabled);
     void handleFluxCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy);
     QTimer fluxExpiry;
@@ -908,6 +920,7 @@ private:
     qint64 haCommunicationTime = 0;
     bool haFeedbackAvailable = false;
     QVariantMap haEntityLookup;
+    void refreshHaEntityLookup(const QVariantMap &sources);
     QSet<QString> selected;
     QStringList logLines;
     QDateTime lastHwinfoAttempt, lastHwinfoSuccess;

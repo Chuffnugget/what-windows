@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls.Basic
 // Attached tooltips load this module dynamically, so deployment must include it.
@@ -500,6 +502,7 @@ ApplicationWindow {
 
         backdropSource: applicationSurface
         controller: window.controller
+        pcName: window.status.name || ""
     }
 
     function showAlreadyRunning() {
@@ -639,6 +642,8 @@ ApplicationWindow {
         onEditRequested: definition => definitionDialog.edit(definition)
     }
 
+    readonly property var installationStates: controller.installationStatus
+
     // Title, warnings and content share the same page transform.
     component AppPage: Page {
         id: page
@@ -646,6 +651,7 @@ ApplicationWindow {
         required property string subtitle
         // Only Overview and Modules show the HWiNFO Free reminder; on every page it was noise.
         property bool hwinfoWarning: false
+        property bool entityLimitWarnings: false
         property real warningRightMargin: Theme.scrollGutter
         // PageStack owns the size; wrapped content must not feed it back into
         // Page's implicit-size calculation through the header layout.
@@ -664,6 +670,35 @@ ApplicationWindow {
                 Layout.minimumWidth: 0
                 title: page.title
                 subtitle: page.subtitle
+            }
+
+            Repeater {
+                model: page.entityLimitWarnings ? window.controller.installationConfiguration : []
+                delegate: WarningBanner {
+                    required property var modelData
+                    readonly property var connection: window.installationStates[modelData.id] || ({})
+                    readonly property bool localSharing: connection.scope === "local" || connection.scope === "hybrid"
+                    objectName: "haEntityLimitWarning_" + modelData.id
+                    Layout.rightMargin: page.warningRightMargin
+                    visible: connection.connected === true && connection.haEntityLimit > 0
+                        && connection.haEnabledEntities >= connection.haEntityLimit
+                    compact: true
+                    title: qsTr("Entity limit reached · %1").arg(modelData.displayName)
+                    detail: visible ? qsTr("Home Assistant has %1 enabled entities for this PC (limit %2). It can't add new ones.")
+                        .arg(Number(connection.haEnabledEntities).toLocaleString(Qt.locale(), "f", 0))
+                        .arg(Number(connection.haEntityLimit).toLocaleString(Qt.locale(), "f", 0))
+                        + (!localSharing ? qsTr(" Connect with local sharing to preview cleanup.")
+                           : window.status.sharingLimitNotice ? qsTr(" Reduce the sharing selection before cleanup.") : "") : ""
+                    inlineAction: true
+                    actionText: visible && localSharing && !window.status.sharingLimitNotice
+                        && !window.controller.entityCleanup.busy ? qsTr("Preview cleanup") : ""
+                    actionHelp: qsTr("Review obsolete or unshared entities for this installation before removing anything.")
+                    onActionTriggered: {
+                        if (!actionText)
+                            return;
+                        entityCleanupDialog.startReview(modelData.id, modelData.displayName);
+                    }
+                }
             }
 
             WarningBanner {
@@ -737,6 +772,7 @@ ApplicationWindow {
 
                 AppPage {
                     title: "Overview"
+                    entityLimitWarnings: true
                     subtitle: "Windows Home Assistant Toolkit"
                     hwinfoWarning: true
                     warningRightMargin: Theme.scrollGutter
@@ -760,6 +796,7 @@ ApplicationWindow {
 
                 AppPage {
                     title: "Sensors"
+                    entityLimitWarnings: true
                     subtitle: "Browse readings and controls from this PC and your Home Assistant installations."
 
                     contentItem: SensorsPage {
@@ -795,7 +832,7 @@ ApplicationWindow {
                         updater: window.updater
                         configurationMessage: window.configurationMessage
                         onNotification: message => window.notify(message)
-                        onEntityCleanupRequested: entityCleanupDialog.open()
+                        onEntityCleanupRequested: (homeId, homeName) => entityCleanupDialog.startReview(homeId, homeName)
                         onTimingRequested: timingDialog.open()
                         onInstallUpdateRequested: updateDialog.open()
                         onReleaseBrowserRequested: releaseBrowser.open()

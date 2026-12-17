@@ -380,7 +380,7 @@ Item {
             anchors.bottom: parent.bottom
             anchors.leftMargin: 12
             anchors.rightMargin: card.compactNavigation && !card.iconOnly ? 42 : 12
-            anchors.bottomMargin: card.compactNavigation ? 0 : card.editable ? grip.height + 2 : Theme.spaceM
+            anchors.bottomMargin: card.compactNavigation ? 0 : Theme.spaceM
             clip: true
             z: 5
             visible: card.compactNavigation || !card.collapsed
@@ -493,7 +493,8 @@ Item {
             height: 8
             anchors.right: parent.right
             anchors.bottom: parent.bottom
-            anchors.margins: 5
+            anchors.rightMargin: 5
+            anchors.bottomMargin: 3
             fillColor: gripHover.hovered || resizeHandler.active ? Theme.accent : Theme.surface
             ink: gripHover.hovered || resizeHandler.active ? Theme.accent : Theme.secondary
             Accessible.ignored: true

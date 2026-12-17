@@ -6,6 +6,7 @@ import "EntityPresentation.js" as Presentation
 
 WidgetScroll {
     id: pane
+    reserveResizeHandle: !!tile?.inCard
     property var tile: null
     readonly property var row: tile ? tile.displayRow : ({})
     readonly property var actions: Presentation.controls(row, tile?.entityCapabilities, row.actions)

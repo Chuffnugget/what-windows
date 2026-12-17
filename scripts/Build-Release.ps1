@@ -120,6 +120,7 @@ try {
     if ($ResultPath) {
         @{ release=$release } | ConvertTo-Json | Set-Content -LiteralPath $ResultPath -Encoding UTF8
     }
+    Invoke-ReleaseStageRetention
 
 } finally {
     foreach ($entry in @(Get-ChildItem Env:)) {

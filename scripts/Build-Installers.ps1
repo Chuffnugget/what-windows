@@ -17,6 +17,7 @@ if (!$ReleaseDirectory) {
 }
 $release = (Resolve-Path -LiteralPath $ReleaseDirectory).Path
 $stageLock = Open-ReleaseStageLock $release
+$packageLock = $null
 try {
     # The latest file locates a build. Only its staging record authorizes packaging.
     $state = Get-Content -LiteralPath "$release/release.json" -Raw | ConvertFrom-Json
@@ -51,6 +52,9 @@ try {
     $stage = Join-Path $ProjectRoot "build/staging/$($state.version)/installer-$runId"
     $logs = Join-Path $ProjectRoot "build/logs/$($state.version)/installer-$runId"
     foreach ($dir in @($output,$bundle,$stage,$logs)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    # Keep this guard outside the payload packed by MakeAppx.
+    $packageLock = [IO.FileStream]::new("$stage.lock", [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite,
+        [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
     Start-Transcript -Path "$logs/Build-Installers.log" | Out-Null
     $oldPassword = $env:WHAT_PFX_PASSWORD
     $oldOpenSSLConfig = $env:OPENSSL_CONF
@@ -203,11 +207,13 @@ using System.Reflection;
         $report | ConvertTo-Json | Set-Content -LiteralPath "$ProjectRoot/build/latest-installers$suffix.json" -Encoding UTF8
         Write-Host "Installers ready: $output" -ForegroundColor Green
         Write-Host "Share $setupExe or $portableZip"
+        Invoke-ReleaseStageRetention
     } finally {
         $env:WHAT_PFX_PASSWORD = $oldPassword; $env:OPENSSL_CONF = $oldOpenSSLConfig
         Stop-Transcript | Out-Null
     }
 
 } finally {
+    if ($packageLock) { $packageLock.Dispose() }
     $stageLock.Dispose()
 }

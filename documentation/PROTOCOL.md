@@ -290,9 +290,23 @@ leases before the worker processes the change. Renaming and editing connection
 settings keep the existing route alive during handover. Global policy revocations
 still invalidate every affected stream.
 
-`connection_options` describes only the receiving installation. Cleanup requests
-are sent only to the chosen installation; its authenticated session must return
-the preview and removal replies. UI entity lookups retain their installation name.
+`connection_options` describes only the receiving installation. UI entity
+lookups retain their installation name. WHAT sends `entity_cleanup` only to
+the chosen installation over local sharing. Requests carry a unique `id`,
+`review_version: 2`, an operation, a zero-based `page` and a `disabled_only`
+boolean. The default review excludes disabled entities.
+
+- `preview` freezes eligible IDs and registry identities for 120 seconds.
+- `page` uses the preview token and authenticated session. Both operations
+  return status `preview` with the request ID, token, review version, scope,
+  page number, total count and up to 100 IDs. Verified pages reset the idle timer.
+- `remove` uses the same token, session and scope. The Windows dialog expires
+  after 110 seconds of inactivity. Home Assistant rechecks eligibility, registry identity,
+  PC key and enabled state. Replacing the preview or disconnecting invalidates
+  approval. Older peers cannot approve a truncated preview.
+
+Capacity warnings track each connection separately. A home stays at capacity
+while any active connection has a fresh report at or above its limit.
 
 Remote-only onboarding stores explicitly supplied pairing credentials and enables
 the selected receiver. It creates no trusted readings until a full authenticated

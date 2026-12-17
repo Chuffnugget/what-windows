@@ -18,33 +18,8 @@ ModuleCard {
     readonly property bool portEdited: port.text !== String(configuredPort)
     readonly property bool validPort: /^[1-9][0-9]{3,4}$/.test(port.text) && Number(port.text) >= 1024 && Number(port.text) <= 65535
     readonly property bool extended: status.fluxExtended === true
-    readonly property bool localAllowed: extended && status.fluxLocalControl === true
     readonly property bool haAllowed: extended && status.fluxHaControl === true
-    readonly property var controlActions: [
-        { operation: "dimmer", label: qsTr("Dimmer") },
-        { operation: "brighter", label: qsTr("Brighter") },
-        { operation: "warmer", label: qsTr("Warmer") },
-        { operation: "cooler", label: qsTr("Cooler") },
-        { operation: "toggle_disable", label: qsTr("Pause 1 Hour / Resume") },
-        { operation: "toggle_darkroom", label: qsTr("Toggle Darkroom") },
-        { operation: "toggle_grayscale", label: qsTr("Toggle Grayscale") },
-        { operation: "open_settings", label: qsTr("Open f.lux Settings") }
-    ]
     property string portError: ""
-    property string lastResult: ""
-    property bool lastResultOk: false
-    onLocalAllowedChanged: lastResult = ""
-    onModuleOnChanged: if (!moduleOn) lastResult = ""
-
-    Connections {
-        target: card.controller
-        function onFluxControlResult(ok, message) {
-            if (card.moduleOn && card.localAllowed) {
-                card.lastResultOk = ok;
-                card.lastResult = message || (ok ? qsTr("Request sent to f.lux.") : qsTr("Could not send the request."));
-            }
-        }
-    }
 
     HintLabel {
         objectName: "fluxStatus"
@@ -176,11 +151,10 @@ ModuleCard {
         id: extendedSection
         objectName: "fluxExtendedSection"
         title: qsTr("Extended Controls (Experimental)")
-        detail: qsTr("Adjust f.lux on this PC or from a paired Home Assistant installation")
+        detail: qsTr("Choose who can control f.lux and check compatibility")
         searchContext: "f.lux flux"
-        keywords: [qsTr("Saved targets"), "day evening bedtime brightness temperature colour color schedule permissions disable greyscale",
-                   localPermission.text, localPermission.badgeText, haPermission.text, cloudPermission.text, refreshControls.text,
-                   card.controlActions.map(action => action.label).join(" ")].join(" ")
+        keywords: [qsTr("Saved targets"), "day evening bedtime temperature colour color schedule permissions",
+                   localPermission.text, localPermission.badgeText, haPermission.text, cloudPermission.text, refreshControls.text].join(" ")
         query: card.query
         active: card.extended
         onToggled: allowed => card.controller.setFluxExtended(allowed)
@@ -237,7 +211,7 @@ ModuleCard {
             visible: extendedSection.active
             text: qsTr("Allow Control from WHAT")
             badgeText: qsTr("Local Control")
-            help: qsTr("Allow the buttons below to change f.lux in your Windows session.")
+            description: qsTr("To control f.lux on this PC, search for “f.lux extended” in Sensors → WHAT Windows.")
             checked: card.status.fluxLocalControl === true
             onToggled: allowed => card.controller.setFluxLocalControl(allowed)
         }
@@ -260,45 +234,6 @@ ModuleCard {
             access: PermissionBadge.Cloud
             checked: card.status.fluxCloudControl === true
             onToggled: allowed => card.controller.setFluxCloudControl(allowed)
-        }
-
-        HintLabel {
-            Layout.fillWidth: true
-            visible: card.localAllowed || card.haAllowed
-            wrapMode: Text.WordWrap
-            text: qsTr("Warmer and Cooler change the active saved schedule target. Darkroom may ask for confirmation in f.lux.")
-        }
-
-        Flow {
-            visible: card.localAllowed
-            Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            spacing: Theme.spaceS
-            Repeater {
-                model: card.controlActions
-                delegate: ActionButton {
-                    required property var modelData
-                    objectName: "fluxControl_" + modelData.operation
-                    text: modelData.label
-                    ToolTip.text: modelData.operation === "open_settings"
-                        ? qsTr("Open the f.lux window on this PC to edit exact colours and presets.") : ""
-                    enabled: card.localAllowed && card.status.fluxControlsAvailable === true
-                             && !card.status.fluxControlBusy
-                    onClicked: {
-                        card.lastResult = "";
-                        card.controller.requestFluxControl(modelData.operation);
-                    }
-                }
-            }
-        }
-        HintLabel {
-            objectName: "fluxControlFeedback"
-            visible: card.localAllowed && text.length > 0
-            Layout.fillWidth: true
-            wrapMode: Text.WordWrap
-            color: card.status.fluxControlBusy || card.lastResultOk ? Theme.muted : Theme.warning
-            text: card.status.fluxControlBusy ? qsTr("Sending request…") : card.lastResult
-            Accessible.role: Accessible.StaticText
         }
     }
 }

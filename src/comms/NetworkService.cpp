@@ -63,13 +63,37 @@ void NetworkWorker::setEntityLookup(QString reading, QStringList keys) {
     lookupTimer->start();
 }
 
+void NetworkWorker::refreshEntityLimit() {
+    // Concurrent connections can report different counts. Keep the highest fresh
+    // count and its own limit together, independent of the order replies arrive.
+    int enabled = 0, limit = 0;
+    for (auto it = feedbackPeers.cbegin(); it != feedbackPeers.cend(); ++it) {
+        if (!it->entityLimit || it->entityLimitExpiry.hasExpired() || !isActiveInstallationPeer(it.key()))
+            continue;
+        if (it->enabledEntities > enabled || (it->enabledEntities == enabled && it->entityLimit < limit)) {
+            enabled = it->enabledEntities;
+            limit = it->entityLimit;
+        }
+    }
+    updateInstallationState({{"haEnabledEntities", enabled}, {"haEntityLimit", limit}});
+}
+
 void NetworkWorker::probeHomeAssistant() {
-    for (auto &probe : feedbackPeers)
+    bool expired = false;
+    for (auto &probe : feedbackPeers) {
         probe.due = true;
+        // A backed-up transport may never send the next probe.
+        if (probe.entityLimit && probe.entityLimitExpiry.hasExpired()) {
+            probe.entityLimit = 0;
+            expired = true;
+        }
+    }
+    if (expired)
+        refreshEntityLimit();
     sendPendingProbes();
 }
 
-void NetworkWorker::sendPendingProbes() {
+void NetworkWorker::sendPendingProbes(int timeoutMs) {
     if (stopped)
         return;
     // A failed send may synchronously disconnect a peer and remove its state.
@@ -82,9 +106,9 @@ void NetworkWorker::sendPendingProbes() {
             || peer->closed || peer->bytesToWrite())
             continue;
         if (!probe.nonce.isEmpty()) {
-            if (probe.sent.elapsed() < 12000)
+            if (probe.sent.elapsed() < timeoutMs)
                 continue;
-            emit entityLookupResult(probe.reading, {}, "Home Assistant did not reply. Retryingâ€¦");
+            emit entityLookupResult(probe.reading, {}, tr("Home Assistant did not reply. Retrying…"));
             if (diagnosticsEnabled)
                 emit diagnostic(QString("%1 debug: application reply timeout; elapsed_ms=%2")
                                     .arg(peer->mqtt ? "MQTT" : "WebSocket").arg(probe.sent.elapsed()));
@@ -476,7 +500,8 @@ void NetworkWorker::attachPeer(WirePeer *s) {
         automationBaselines.remove(s);
         sequences.remove(s);
         authenticated.remove(s);
-        feedbackPeers.remove(s);
+        if (feedbackPeers.take(s).entityLimit)
+            refreshEntityLimit();
         transportPeers.remove(s);
         desktopPeers.remove(s);
         if (desktopPeer == s)
@@ -549,6 +574,20 @@ void NetworkWorker::attachPeer(WirePeer *s) {
                 if (s->mqtt)
                     mqtt->recordFeedback(probe.sent.elapsed());
                 probe.nonce.clear();
+                // Home Assistant counts all enabled entities for this config entry,
+                // including old ones. The PC's current selection cannot tell us this.
+                const int enabled = object.value("ha_enabled_entities").toInt(-1);
+                const int limit = object.value("ha_entity_limit").toInt();
+                if (limit > 0 && enabled >= limit && probe.sent.elapsed() < feedbackTimeoutMs) {
+                    probe.enabledEntities = enabled;
+                    probe.entityLimit = limit;
+                    probe.entityLimitExpiry.setRemainingTime(feedbackTimeoutMs);
+                    refreshEntityLimit();
+                } else if (probe.entityLimit) {
+                    // A recovery or a reply without counts only clears this peer.
+                    probe.entityLimit = 0;
+                    refreshEntityLimit();
+                }
                 emit haCommunication(QDateTime::currentMSecsSinceEpoch());
                 emit entityLookupResult(probe.reading, entities, entities.isEmpty()
                     ? "No Home Assistant entity is registered for this entry. It may be unshared or a local-only control."

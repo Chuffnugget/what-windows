@@ -58,8 +58,24 @@ reconnects. Addresses and credentials are not shared.
 Disabling preserves settings. Deleting revokes that installation's token and
 closes its connections, but keeps its Home Assistant entities and history.
 Renaming does not change entity IDs. Start and Stop control all installations.
-Cleanup requires a selected installation with a Local connection and affects only
-that installation's registry.
+
+### Review unshared entities
+
+Open **Settings > Home Assistant Entities**, select the home, then choose
+**Clear Stale or Unshared Entities**. Check the home and PC shown at the top.
+The **Preview cleanup** link on a capacity warning opens the same review.
+Both ends need the updated cleanup protocol and a local sharing connection.
+
+Each page lists up to 100 IDs. Check your dashboards and automations before
+removing registrations. For a list with several pages you must explicitly
+include all pages before pressing **Remove**. Changing pages resets the 110-second
+review timer. Closing the preview discards it.
+Once you have pressed **Remove**, closing the dialog cannot cancel the request.
+
+The default review includes enabled entities only. **Review disabled entities
+only** starts a separate review. Disabled entities use no enabled slots.
+An unavailable reading stays protected while it is selected. After removal,
+Home Assistant keeps Recorder history and reloads the integration for that PC.
 
 To update existing pairing credentials, select the installation in **Pair This PC**
 and use **Replace Token**. Only its token changes. Copy its new pairing details,
@@ -275,6 +291,25 @@ name or entity ID (for example, `light.led_helper`), then select a result to
 see its live state. The preview controls operate the real entity with this PC’s
 permissions for that home. **Add to WHAT Desktop** saves the widget to the
 active Desktop profile when the module is enabled.
+
+### f.lux controls
+
+Enable **Modules → f.lux → Extended Controls (Experimental)** and **Allow
+Control from WHAT**. In **Sensors → WHAT Windows**, select the f.lux filter
+and search for **f.lux extended**. Expand the f.lux group, then open a
+**Writable** row and press its button. You can favourite individual actions.
+
+**Dimmer** and **Brighter** adjust brightness. **Warmer** and **Cooler**
+change the active saved colour target. To edit an exact temperature, use
+**Open f.lux Settings**. The remaining buttons toggle a one-hour pause,
+Darkroom and Grayscale. The readings and saved temperatures are read-only.
+
+The f.lux heading counts shared readings and actions separately. On the seven
+**HA button** rows, **Local** and **Cloud** show which connections the module
+allows. These labels show permissions, even when Home Assistant is offline.
+Change them in **Modules → f.lux → Extended Controls**. Each Home Assistant
+installation also needs **Allow Controls From This Installation**.
+**Open f.lux Settings** runs only on the PC. Sharing a reading never grants control.
 
 ## Sensor updates
 

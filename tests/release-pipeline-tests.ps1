@@ -9,7 +9,8 @@ Copy-Item -LiteralPath "$root/scripts/Invoke-ReleasePipeline.ps1" -Destination "
 $script:ProjectRoot = Split-Path $PSScriptRoot -Parent
 function Get-ProjectVersion { '0.1.0' }
 '@ | Set-Content "$fixture/scripts/Release.Common.ps1"
-foreach ($name in @('release-policy-tests', 'release-upload-tests', 'setup-layout-tests')) {
+$preflightTests = @('release-policy-tests', 'release-staging-tests', 'release-upload-tests', 'setup-layout-tests')
+foreach ($name in $preflightTests) {
     @'
 $root = Split-Path $PSScriptRoot -Parent
 $name = [IO.Path]::GetFileNameWithoutExtension($PSCommandPath)
@@ -48,11 +49,11 @@ function Reset-Fixture([string]$Failure = '') {
 function Get-Calls { (@(Get-Content "$fixture/build/calls.txt" | Where-Object { $_ }) -join ',') }
 Reset-Fixture
 $output = & "$fixture/scripts/Invoke-ReleasePipeline.ps1" -Stage Preflight -Tag v0.1.0 6>&1 | Out-String
-if ((Get-Calls) -ne 'release-policy-tests,release-upload-tests,setup-layout-tests') { throw 'Preflight omitted or reordered tests.' }
+if ((Get-Calls) -ne ($preflightTests -join ',')) { throw 'Preflight omitted or reordered tests.' }
 if ($output -match 'C4996') { throw 'Intentional fixture warnings leaked into the compilation report.' }
-if ((Get-ChildItem "$fixture/build/logs/validation" -Recurse -Filter '*.txt' | Select-String 'C4996').Count -ne 3) { throw 'Fixture output was not retained in logs.' }
+if ((Get-ChildItem "$fixture/build/logs/validation" -Recurse -Filter '*.txt' | Select-String 'C4996').Count -ne $preflightTests.Count) { throw 'Fixture output was not retained in logs.' }
 Write-Host 'PASS: shared preflight checks, isolated shells and fixture logs.'
-foreach ($failure in @('release-policy-tests', 'release-upload-tests', 'setup-layout-tests')) {
+foreach ($failure in $preflightTests) {
     Reset-Fixture $failure
     $rejected = $false
     try { & "$fixture/scripts/Invoke-ReleasePipeline.ps1" -Stage Preflight 6>$null }

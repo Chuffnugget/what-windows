@@ -9037,6 +9037,7 @@ private slots:
         const auto preview = [&](QString session) {
             local.previewEntityCleanup(home);
             const QJsonObject result{{"request_id", local.entityCleanupRequest["id"]}, {"status", "preview"},
+                                     {"review_version", 2}, {"page", 0}, {"disabled_only", false},
                                      {"count", 1}, {"token", QString(32, 'b')},
                                      {"entities", QJsonArray{"sensor.pc_old"}}};
             local.handleEntityCleanupResult(session, {{"id", "reply"}, {"args", result}});
@@ -9045,12 +9046,12 @@ private slots:
         changeSession({}, "first");
         preview("first");
         changeSession("first", "second");
-        local.confirmEntityCleanup();
+        local.confirmEntityCleanup(local.entityCleanupReview);
         QVERIFY(local.entityCleanupRequest.isEmpty());
         QVERIFY(local.entityCleanupToken.isEmpty());
         QVERIFY(local.entityCleanupState["message"].toString().contains("fresh preview"));
         preview("second");
-        local.confirmEntityCleanup();
+        local.confirmEntityCleanup(local.entityCleanupReview);
         const auto frame = local.snapshot();
         PublishingPolicy policy;
         const auto matching = policy.apply(frame, false, 0, false, "second");
@@ -9067,7 +9068,7 @@ private slots:
         QTemporaryDir dir;
         Controller local(dir.path(), true);
         local.stopService();
-        local.confirmEntityCleanup();
+        local.confirmEntityCleanup({});
         QVERIFY(local.entityCleanupRequest.isEmpty());
         for (const auto &transport : {"none", "cloud"}) {
             local.connectionTransport = transport;
@@ -9090,13 +9091,14 @@ private slots:
         const auto token = QString(32, 'a');
         QJsonObject result{{"request_id", request["id"]},
                            {"status", "preview"},
+                           {"review_version", 2}, {"page", 0}, {"disabled_only", false},
                            {"count", 1},
                            {"token", token},
                            {"entities", QJsonArray{"sensor.what_pc_old"}}};
         local.handleEntityCleanupResult("ha-session", {{"id", "reply"}, {"args", result}});
         QCOMPARE(local.entityCleanupState["status"].toString(), QString("preview"));
         QCOMPARE(local.entityCleanupToken, token);
-        local.confirmEntityCleanup();
+        local.confirmEntityCleanup(local.entityCleanupReview);
         QCOMPARE(local.entityCleanupRequest["operation"].toString(), QString("remove"));
         QCOMPARE(local.entityCleanupRequest["token"].toString(), token);
         result = {{"request_id", local.entityCleanupRequest["id"]}, {"status", "removed"}, {"count", 1}};
@@ -9106,7 +9108,7 @@ private slots:
         QCOMPARE(local.entityCleanupState["status"].toString(), QString("removed"));
         QVERIFY(local.entityCleanupRequest.isEmpty());
         QVERIFY(local.entityCleanupToken.isEmpty());
-        local.confirmEntityCleanup();
+        local.confirmEntityCleanup(local.entityCleanupReview);
         QVERIFY(local.entityCleanupRequest.isEmpty());
         local.previewEntityCleanup();
         result = {{"request_id", local.entityCleanupRequest["id"]},
@@ -9116,6 +9118,154 @@ private slots:
         local.handleEntityCleanupResult("ha-session", {{"id", "error-reply"}, {"args", result}});
         QVERIFY(!local.entityCleanupState["busy"].toBool());
         QCOMPARE(local.entityCleanupState["message"].toString(), result["message"].toString());
+    }
+
+    void cleanupDialogRejectsLateHomeAndRequiresWholeBatchConsent() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        QVERIFY(local.saveInstallation({{"name", "House B"}, {"type", "api"}, {"enabled", true},
+                                        {"controls", true}, {"url", ""}}));
+        local.stopService();
+        const auto a = local.installations().first().toMap()["id"].toString();
+        const auto b = local.installations().last().toMap()["id"].toString();
+        QVERIFY(!a.isEmpty() && !b.isEmpty() && a != b);
+        UpdateManager updater(dir.path(), true);
+        QQmlApplicationEngine engine;
+        engine.setInitialProperties({{"controller", QVariant::fromValue(&local)}, {"updater", QVariant::fromValue(&updater)}});
+        engine.load(QUrl("qrc:/qml/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = engine.rootObjects().first();
+        window->setProperty("previewPage", 2);
+        QTRY_VERIFY(window->findChild<QObject *>("cleanupInstallation"));
+        auto *pick = window->findChild<QObject *>("cleanupInstallation");
+        auto *trigger = window->findChild<QObject *>("previewEntityCleanup");
+        auto *dialog = window->findChild<QObject *>("entityCleanupDialog");
+        auto *closeAction = window->findChild<QObject *>("closeEntityCleanup");
+        auto *status = window->findChild<QObject *>("cleanupStatus");
+        auto *confirm = window->findChild<QObject *>("confirmEntityCleanup");
+        auto *consent = window->findChild<QObject *>("cleanupAllPagesConsent");
+        auto *pages = window->findChild<QObject *>("cleanupPage");
+        auto *list = window->findChild<QObject *>("cleanupEntityList");
+        QVERIFY(trigger && dialog && closeAction && status && confirm && consent && pages && list);
+        for (const auto &home : {a, b})
+            emit local.server.installationState(home, {{"scope", "local"}, {"clients", 1}});
+        {
+            auto control = local.server.worker->control;
+            QMutexLocker lock(&control->mutex);
+            control->installationLeases["session-a"] = local.server.installationGuards[a];
+            control->installationLeases["session-b"] = local.server.installationGuards[b];
+        }
+        pick->setProperty("currentIndex", 0);
+        QCOMPARE(pick->property("currentValue").toString(), a);
+        QVERIFY(QMetaObject::invokeMethod(trigger, "clicked"));
+        QTRY_VERIFY(dialog->property("visible").toBool());
+        QCOMPARE(local.entityCleanupInstallation, a);
+        const auto firstReview = local.entityCleanupReview;
+        const auto firstRequest = local.entityCleanupRequest;
+        QVERIFY(!firstReview.isEmpty() && !firstRequest.isEmpty());
+        QVERIFY(local.previewEntityCleanup(b).isEmpty());
+        QVERIFY(closeAction->property("enabled").toBool());
+        QQmlExpression locked(qmlContext(dialog), dialog, "closePolicy === Popup.NoAutoClose");
+        QVERIFY(!locked.evaluate().toBool());
+        QVERIFY2(!locked.hasError(), qPrintable(locked.error().toString()));
+        QVERIFY(QMetaObject::invokeMethod(closeAction, "clicked"));
+        QTRY_VERIFY(local.entityCleanupRequest.isEmpty());
+        pick->setProperty("currentIndex", 1);
+        QCOMPARE(pick->property("currentValue").toString(), b);
+        QVERIFY(trigger->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(trigger, "clicked"));
+        const auto review = local.entityCleanupReview;
+        QVERIFY(!review.isEmpty() && review != firstReview);
+        QCOMPARE(local.entityCleanupInstallation, b);
+        QCOMPARE(dialog->property("homeName").toString(), QString("House B"));
+        QJsonObject result{{"request_id", firstRequest["id"]}, {"status", "preview"}, {"review_version", 2},
+                           {"count", 1}, {"page", 0}, {"disabled_only", false}, {"token", QString(32, 'b')},
+                           {"entities", QJsonArray{"sensor.home_a"}}};
+        local.handleEntityCleanupResult("session-a", {{"id", "late"}, {"args", result}});
+        QVERIFY(!confirm->property("enabled").toBool());
+        QVERIFY(local.entityCleanupToken.isEmpty());
+        QJsonArray entries;
+        for (int i = 0; i < 100; ++i)
+            entries.append(QString("sensor.old_%1").arg(i));
+        result["entities"] = entries;
+        result["count"] = 101;
+        result["request_id"] = local.entityCleanupRequest["id"];
+        local.handleEntityCleanupResult("session-b", {{"id", "first"}, {"args", result}});
+        QCOMPARE(local.entityCleanupState["pages"].toInt(), 2);
+        QVERIFY(!confirm->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(pages, "activated", Q_ARG(int, 1)));
+        QCOMPARE(local.entityCleanupRequest["operation"].toString(), QString("page"));
+        QCOMPARE(local.entityCleanupRequest["page"].toInt(), 1);
+        QCOMPARE(local.entityCleanupSession, QString("session-b"));
+        result["entities"] = QJsonArray{"sensor.old_100"};
+        result["page"] = 1;
+        result["request_id"] = local.entityCleanupRequest["id"];
+        local.handleEntityCleanupResult("session-b", {{"id", "second"}, {"args", result}});
+        QCOMPARE(list->property("text").toString(), QString("sensor.old_100"));
+        QVERIFY(!confirm->property("enabled").toBool());
+        consent->setProperty("checked", true);
+        QTRY_VERIFY(confirm->property("enabled").toBool());
+        local.confirmEntityCleanup(firstReview);
+        QVERIFY(local.entityCleanupRequest.isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(confirm, "clicked"));
+        QCOMPARE(local.entityCleanupRequest["operation"].toString(), QString("remove"));
+        QCOMPARE(local.entityCleanupInstallation, b);
+        QVERIFY(!closeAction->property("enabled").toBool());
+        QVERIFY(locked.evaluate().toBool());
+        QVERIFY(QMetaObject::invokeMethod(closeAction, "clicked"));
+        auto *quickWindow = qobject_cast<QQuickWindow *>(window);
+        QVERIFY(quickWindow);
+        QTest::keyClick(quickWindow, Qt::Key_Escape);
+        QVERIFY(dialog->property("visible").toBool());
+        local.dismissEntityCleanup(review); // A forced hide must not cancel a submitted removal either.
+        QVERIFY(local.previewEntityCleanup(a).isEmpty());
+        QCOMPARE(local.entityCleanupRequest["operation"].toString(), QString("remove"));
+        const QJsonObject error{{"request_id", local.entityCleanupRequest["id"]}, {"status", "error"},
+                                {"count", 0}, {"message", "Review expired"}};
+        local.handleEntityCleanupResult("session-b", {{"id", "failed"}, {"args", error}});
+        QCOMPARE(status->property("text").toString(), QString("Review expired"));
+        QVERIFY(!locked.evaluate().toBool());
+        QVERIFY(closeAction->property("enabled").toBool());
+        QVERIFY(QMetaObject::invokeMethod(closeAction, "clicked"));
+        QTRY_VERIFY(!dialog->property("visible").toBool());
+    }
+
+    void cleanupRejectsTruncatedOrMismatchedPreviews() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        const auto home = local.installations().first().toMap()["id"].toString();
+        local.installationStates[home] = {{"scope", "local"}, {"clients", 1}};
+        {
+            auto control = local.server.worker->control;
+            QMutexLocker lock(&control->mutex);
+            control->installationLeases["session"] = local.server.installationGuards[home];
+        }
+        for (const auto &problem : {"legacy", "missing", "wrong-page", "wrong-scope", "duplicate"}) {
+            const auto review = local.previewEntityCleanup(home, true);
+            QVERIFY(local.entityCleanupRequest["disabled_only"].toBool());
+            QJsonObject result{{"request_id", local.entityCleanupRequest["id"]}, {"status", "preview"},
+                               {"review_version", 2}, {"page", 0}, {"disabled_only", true},
+                               {"count", 1}, {"token", QString(32, 'b')}, {"entities", QJsonArray{"sensor.old"}}};
+            const QString issue(problem);
+            if (issue == "legacy")
+                result.remove("review_version");
+            if (issue == "missing")
+                result["count"] = 21;
+            if (issue == "wrong-page")
+                result["page"] = 1;
+            if (issue == "wrong-scope")
+                result["disabled_only"] = false;
+            if (issue == "duplicate") {
+                result["count"] = 2;
+                result["entities"] = QJsonArray{"sensor.old", "sensor.old"};
+            }
+            local.handleEntityCleanupResult("session", {{"id", "bad"}, {"args", result}});
+            QVERIFY(!local.entityCleanupState["busy"].toBool());
+            QVERIFY(local.entityCleanupToken.isEmpty());
+            local.confirmEntityCleanup(review);
+            QVERIFY(local.entityCleanupRequest.isEmpty());
+        }
     }
 
     void entityCleanupOverLocalConnection() {
@@ -9148,10 +9298,12 @@ private slots:
             if (operation == "preview")
                 local.previewEntityCleanup();
             else
-                local.confirmEntityCleanup();
+                local.confirmEntityCleanup(local.entityCleanupReview);
             QTRY_COMPARE(request["operation"].toString(), operation);
+            QCOMPARE(request["review_version"].toInt(), 2);
             QJsonObject result{{"request_id", request["id"]},
                                {"status", operation == "preview" ? "preview" : "removed"},
+                               {"review_version", 2}, {"page", 0}, {"disabled_only", false},
                                {"count", 1},
                                {"token", previewToken},
                                {"entities", QJsonArray{"sensor.what_old"}}};
@@ -9179,6 +9331,56 @@ private slots:
         QVERIFY(!frame.contains("ha.example"));
         QVERIFY(!frame.contains(local.token.toUtf8()));
         QVERIFY(!frame.contains("connections/credentials"));
+    }
+
+    void haEntityLimitWarningOffersTargetedPreview() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        QVERIFY(local.saveInstallation({{"name", "Second House"}, {"type", "api"},
+                                        {"enabled", true}, {"controls", true}, {"url", ""}}));
+        const auto first = local.installations().first().toMap().value("id").toString();
+        const auto second = local.installations().last().toMap().value("id").toString();
+        QVERIFY(first != second);
+        UpdateManager updater(dir.path(), true);
+        QQmlApplicationEngine engine;
+        engine.setInitialProperties(
+            {{"controller", QVariant::fromValue(&local)}, {"updater", QVariant::fromValue(&updater)}});
+        engine.load(QUrl("qrc:/qml/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = engine.rootObjects().first();
+        auto *stack = window->findChild<QQuickItem *>("pageStack");
+        QVERIFY(stack);
+        auto *container = stack->property("pageContainer").value<QQuickItem *>();
+        QVERIFY(container && container->childItems().size() >= 2);
+        QVERIFY(local.info()["sharingLimitNotice"].toString().isEmpty());
+        QVariantMap state{{"clients", 1}, {"scope", "cloud"}, {"haEnabledEntities", 10000}, {"haEntityLimit", 10000}};
+        for (int index : {0, 1}) {
+            window->setProperty("previewPage", index);
+            auto *page = container->childItems().at(index);
+            auto *banner = visualItem(page, "haEntityLimitWarning_" + second);
+            auto *other = visualItem(page, "haEntityLimitWarning_" + first);
+            QVERIFY(banner && other);
+            emit local.server.installationState(second, state);
+            QVERIFY(banner->isVisible());
+            QVERIFY(!other->isVisible());
+            QVERIFY(banner->property("title").toString().contains("Second House"));
+            QVERIFY(banner->property("detail").toString().contains(QLocale().toString(10000)));
+            QVERIFY(banner->property("detail").toString().contains("local sharing"));
+            QVERIFY(banner->property("actionText").toString().isEmpty());
+            emit local.server.installationState(second, {{"clients", 1}, {"scope", "local"}});
+            QVERIFY(!banner->isVisible());
+        }
+        state["scope"] = "local";
+        emit local.server.installationState(second, state);
+        auto *banner = visualItem(container->childItems().at(1), "haEntityLimitWarning_" + second);
+        QVERIFY(banner && banner->isVisible());
+        QCOMPARE(banner->property("actionText").toString(), QString("Preview cleanup"));
+        QVERIFY(QMetaObject::invokeMethod(banner, "actionTriggered"));
+        QCOMPARE(local.entityCleanupInstallation, second);
+        QCOMPARE(local.entityCleanupRequest["operation"].toString(), QString("preview"));
+        state["clients"] = 0;
+        emit local.server.installationState(second, state);
+        QVERIFY(!banner->isVisible());
     }
 
     void largeSelectionsRespectEachPeerAndKeepCleanupSafe() {
@@ -12758,6 +12960,189 @@ private slots:
         QVERIFY(!local.info()["fluxLocalControl"].toBool());
         QVERIFY(fluxExchange(port, fluxPost(port, "ct=4100&bri=1")).startsWith("HTTP/1.1 200"));
         QCOMPARE(local.catalog.value("flux_colour_temperature")["value"].toInt(), 4100);
+    }
+
+    void fluxBrowserActionsAndSharing() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        local.setBrowserVisible(false);
+        const auto port = availableFluxPort();
+        QVERIFY(port);
+        QVERIFY(local.setFluxPort(port).isEmpty());
+        local.fluxProbeOverride = [] {
+            return QJsonObject{{"running", true}, {"supported", true}, {"outdoor", 6500},
+                               {"indoor", 4200}, {"late", 3450}};
+        };
+        local.setModuleEnabled("flux", true);
+        local.collapseCategories(false);
+        local.setBrowserFilters("extended", "flux", false, false);
+        QVERIFY(local.browser().isEmpty());
+        local.setFluxExtended(true);
+        QTRY_VERIFY(local.fluxControlsAvailable());
+        QVERIFY(!local.fluxConnected()); // Commands work independently of LAN lighting posts.
+        local.setFluxLocalControl(true);
+        local.setFluxHaControl(true);
+        local.setBrowserFilters("", "flux", false, false);
+        const auto rows = local.browser();
+        QCOMPARE(rows.size(), 16); // One header, seven readings and eight local actions.
+        const auto header = rows.first().toMap();
+        QVERIFY(header["writable"].toBool());
+        QCOMPARE(header["total"].toInt(), 7);
+        QCOMPARE(header["sharingCounts"].toMap()["actions"].toInt(), 8);
+        QSet<QString> operations;
+        for (const auto &value : rows) {
+            const auto row = value.toMap();
+            if (!row["controlOnly"].toBool()) {
+                QVERIFY(!row.contains("control"));
+                continue;
+            }
+            const auto op = row["operation"].toString();
+            const auto id = "flux_" + op;
+            QCOMPARE(row["id"].toString(), id);
+            QCOMPARE(row["control"].toString(), "flux");
+            QVERIFY(row["available"].toBool());
+            QCOMPARE(row["enabled"].toBool(), op != "open_settings");
+            QCOMPARE(row["haAllowed"].toBool(), op != "open_settings");
+            QVERIFY(!row["cloudAllowed"].toBool());
+            QCOMPARE(row["localOnly"].toBool(), op == "open_settings");
+            QVERIFY(!local.catalog.contains(id));
+            QVERIFY(!local.categorySensorIds("flux / f.lux").contains(id));
+            operations.insert(op);
+        }
+        const QSet<QString> expected{"warmer", "cooler", "brighter", "dimmer", "toggle_disable",
+                                     "toggle_darkroom", "toggle_grayscale", "open_settings"};
+        QCOMPARE(operations, expected);
+        local.setFluxCloudControl(true);
+        local.setFluxLocalControl(false);
+        for (const auto &value : local.browser()) {
+            const auto row = value.toMap();
+            if (row["control"] != "flux")
+                continue;
+            QVERIFY(!row["available"].toBool());
+            QCOMPARE(row["cloudAllowed"].toBool(), !row["localOnly"].toBool());
+        }
+        local.setBrowserFilters("extended", "flux", true, false);
+        QCOMPARE(local.browser().size(), 8);
+        local.setFluxHaControl(false);
+        QVERIFY(local.browser().isEmpty());
+        local.setFavourite("flux_toggle_grayscale", true);
+        local.setBrowserFilters("f.lux greyscale", "flux", false, true);
+        QCOMPARE(local.browser().size(), 2);
+        QCOMPARE(local.browser().last().toMap()["id"].toString(), "flux_toggle_grayscale");
+        QVERIFY(!local.browser().last().toMap()["haAllowed"].toBool());
+        QVERIFY(!local.browser().last().toMap()["cloudAllowed"].toBool());
+        local.selectFiltered(true);
+        QVERIFY(!local.selected.contains("flux_toggle_grayscale"));
+        local.setFluxExtended(false);
+        QVERIFY(local.browser().isEmpty());
+    }
+
+    void fluxBrowserControlInteraction_data() {
+        QTest::addColumn<QString>("operation");
+        QTest::addColumn<QString>("search");
+        QTest::newRow("temperature") << QStringLiteral("warmer") << QStringLiteral("flux warmer");
+        QTest::newRow("local-only") << QStringLiteral("open_settings") << QStringLiteral("Open f.lux Settings");
+    }
+
+    void fluxBrowserControlInteraction() {
+        QFETCH(QString, operation);
+        QFETCH(QString, search);
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        const auto port = availableFluxPort();
+        QVERIFY(port);
+        QVERIFY(local.setFluxPort(port).isEmpty());
+        local.fluxProbeOverride = [] {
+            return QJsonObject{{"running", true}, {"supported", true}, {"status", "Ready"}};
+        };
+        local.fluxDispatchOverride = [operation](const QString &action, const std::function<bool()> &cancelled) {
+            return action == operation && !cancelled() ? QString{} : QStringLiteral("Wrong operation");
+        };
+        local.setModuleEnabled("flux", true);
+        local.setBrowserFilters(search, "flux", false, false);
+        local.setBrowserVisible(true);
+        local.collapseCategories(false);
+        QQmlApplicationEngine engine;
+        engine.setInitialProperties({{"controller", QVariant::fromValue(&local)}});
+        engine.loadData(R"(
+            import QtQuick
+            import "qrc:/qml/pages"
+            Window {
+                id: root
+                required property var controller
+                width: 1000; height: 700
+                SensorsPage { anchors.fill: parent; controller: root.controller }
+            }
+        )");
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        auto find = [&](const QString &name) { return visualItem(window->contentItem(), name); };
+        QTRY_VERIFY(!local.browserLoading());
+        QCOMPARE(local.browserModel.rowCount(), 0);
+        local.setFluxExtended(true); // No saved targets or feed changes to drive a refresh.
+        QTRY_VERIFY(local.fluxControlsAvailable());
+        QTRY_COMPARE(local.browserModel.rowCount(), 2);
+        QTRY_VERIFY(openBrowserControl(window, local, "flux", "operation", operation));
+        const auto rowItem = [&](const QString &name) -> QQuickItem * {
+            auto *expand = find("expand_flux_" + operation);
+            return expand ? visualItem(expand->parentItem(), name) : nullptr;
+        };
+        const auto rowText = [&](const QString &name) {
+            auto *item = rowItem(name);
+            return item ? item->property("text").toString() : QString{};
+        };
+        for (const auto *name : {"sharing_1", "sharing_2", "sharing_4"}) {
+            QVERIFY(rowItem(name));
+            QVERIFY(!rowItem(name)->isVisible());
+        }
+        if (operation == "open_settings") {
+            QCOMPARE(rowText("readingDisplayValue"), QStringLiteral("This PC only"));
+            QVERIFY(!rowItem("fluxLocalAccess"));
+            QVERIFY(!rowItem("fluxCloudAccess"));
+        } else {
+            QTRY_COMPARE(rowText("fluxLocalAccess"), QStringLiteral("Off"));
+            QTRY_COMPARE(rowText("fluxCloudAccess"), QStringLiteral("Off"));
+            local.setFluxHaControl(true);
+            QTRY_COMPARE(rowText("fluxLocalAccess"), QStringLiteral("On"));
+            QCOMPARE(rowText("fluxCloudAccess"), QStringLiteral("Off"));
+            QTRY_COMPARE(rowText("readingDisplayValue"), QStringLiteral("HA button"));
+            local.setFluxCloudControl(true);
+            QTRY_COMPARE(rowText("fluxCloudAccess"), QStringLiteral("On"));
+            local.setFluxHaControl(false);
+            QTRY_COMPARE(rowText("fluxLocalAccess"), QStringLiteral("Off"));
+            QTRY_COMPARE(rowText("fluxCloudAccess"), QStringLiteral("Off"));
+            QTRY_COMPARE(rowText("readingDisplayValue"), QStringLiteral("HA control off"));
+        }
+        const auto button = [&] { return find("fluxBrowser_" + operation); };
+        const auto feedback = [&] {
+            auto *item = find("fluxBrowserFeedback");
+            return item ? item->property("text").toString() : QString{};
+        };
+        QTRY_VERIFY(button() && !button()->isEnabled());
+        QTRY_VERIFY(feedback().contains("Allow Control from WHAT"));
+        local.setFluxLocalControl(true);
+        QTRY_VERIFY(button() && button()->isEnabled() && button()->isVisible());
+        QTRY_VERIFY(local.browserModel.snapshot().last().toMap()["available"].toBool());
+        QSignalSpy replies(&local, &Controller::fluxControlResult);
+        QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier,
+                          button()->mapToScene(button()->boundingRect().center()).toPoint());
+        QTRY_COMPARE(replies.size(), 1);
+        QVERIFY(replies.first().first().toBool());
+        QTRY_COMPARE(feedback(), replies.first().at(1).toString());
+        local.fluxProbeOverride = [] {
+            return QJsonObject{{"running", false}, {"supported", true}, {"status", "Start f.lux"}};
+        };
+        local.refreshFluxControls();
+        QTRY_VERIFY(button() && !button()->isEnabled());
+        QTRY_COMPARE(feedback(), QString("Start f.lux"));
+        QTRY_VERIFY(!local.browserModel.snapshot().last().toMap()["available"].toBool());
+        local.setFluxExtended(false);
+        QTRY_COMPARE(local.browserModel.rowCount(), 0);
+        QCOMPARE(replies.size(), 1);
     }
 
     void fluxSharingCountAndDiagnostics() {
@@ -17946,6 +18331,10 @@ private slots:
         const auto pendingCount = sent.size();
         worker.probeHomeAssistant();
         QCOMPARE(sent.size(), pendingCount); // No accumulating probes during a slow reply.
+        worker.sendPendingProbes(0); // Expire the outstanding reply without a real network wait.
+        QCOMPARE(results.count(), 1);
+        QCOMPARE(results.takeFirst().at(2).toString(), QStringLiteral("Home Assistant did not reply. Retrying\u2026"));
+        QVERIFY(sent.last()["id"] != firstProbe["id"]);
         worker.setEntityLookup("second", {"second"});
         worker.probeHomeAssistant();
         const auto secondProbe = sent.last();
@@ -17983,6 +18372,128 @@ private slots:
         QVERIFY(worker.diagnosticsEnabled);
         QVERIFY(worker.mqtt->diagnosticsEnabled);
 #endif
+    }
+
+    void haFeedbackReportsEntityLimitPerInstallation() {
+        NetworkWorker manager;
+        manager.initialize();
+        manager.setInstallations(
+            {QJsonObject{{"id", "first"}, {"type", "api"}, {"enabled", true}, {"token", "one"}},
+             QJsonObject{{"id", "second"}, {"type", "mqtt"}, {"enabled", true}, {"token", "two"}}},
+            {{"first", std::make_shared<std::atomic_bool>(true)},
+             {"second", std::make_shared<std::atomic_bool>(true)}});
+        for (const bool mqtt : {false, true}) {
+            const QString home = mqtt ? "second" : "first";
+            auto *worker = manager.installations.value(home);
+            QVERIFY(worker);
+            worker->stopped = false; // Exercise the authenticated stream without opening a socket or broker.
+            auto *peer = new WirePeer(false, worker);
+            peer->mqtt = mqtt;
+            QString nonce;
+            peer->send = [&](const QString &text) {
+                const auto frame = QJsonDocument::fromJson(text.toUtf8()).object();
+                if (frame["type"] == "ui_probe")
+                    nonce = frame["id"].toString();
+                return text.size();
+            };
+            worker->attachPeer(peer);
+            const auto receive = [&](QJsonObject frame) {
+                emit peer->textMessageReceived(QString::fromUtf8(QJsonDocument(frame).toJson(QJsonDocument::Compact)));
+            };
+            receive({{"type", "auth"}, {"protocol", 2}, {"token", worker->token}, {"ui_feedback_v1", true}});
+            const auto feedback = [&](QJsonValue count, QJsonValue limit, bool stale = false) {
+                worker->probeHomeAssistant();
+                receive({{"type", "ui_feedback"}, {"id", stale ? QString("stale") : nonce},
+                         {"entities", QJsonArray{}}, {"ha_enabled_entities", count}, {"ha_entity_limit", limit}});
+            };
+            const auto reported = [&] { return manager.installationStates.value(home).value("haEntityLimit").toInt(); };
+            feedback(10000, 10000, true);
+            QCOMPARE(reported(), 0);
+            feedback(10000, 10000);
+            QCOMPARE(reported(), 10000);
+            QVERIFY(!manager.installationStates.value(mqtt ? "first" : "second").value("haEntityLimit").toInt());
+            feedback(9999, 10000);
+            QCOMPARE(reported(), 0);
+            feedback(10001, 10000);
+            QCOMPARE(manager.installationStates.value(home).value("haEnabledEntities").toInt(), 10001);
+            feedback("10000", 10000);
+            QCOMPARE(reported(), 0);
+            feedback(20, 20); // The cap is reported by HA, independent of the Windows selection limit.
+            QCOMPARE(reported(), 20);
+            feedback(QJsonValue::Undefined, QJsonValue::Undefined);
+            QCOMPARE(reported(), 0);
+            feedback(10000, 10000);
+            worker->feedbackPeers[peer].entityLimitExpiry.setRemainingTime(0);
+            worker->probeHomeAssistant();
+            QCOMPARE(reported(), 0);
+            feedback(10000, 10000);
+            QCOMPARE(reported(), 10000);
+            peer->abort();
+            QCOMPARE(reported(), 0);
+        }
+        manager.stop();
+    }
+
+    void haFeedbackRetainsFreshEntityLimitAcrossPeers() {
+        NetworkWorker manager;
+        manager.initialize();
+        manager.setInstallations(
+            {QJsonObject{{"id", "home"}, {"type", "api"}, {"enabled", true}, {"token", "one"}}},
+            {{"home", std::make_shared<std::atomic_bool>(true)}});
+        auto *worker = manager.installations.value("home");
+        QVERIFY(worker);
+        worker->stopped = false;
+        const auto receive = [](WirePeer *peer, QJsonObject frame) {
+            emit peer->textMessageReceived(QString::fromUtf8(QJsonDocument(frame).toJson(QJsonDocument::Compact)));
+        };
+        const auto attach = [&] {
+            auto *peer = new WirePeer(false, worker);
+            peer->mqtt = false;
+            peer->send = [](const QString &text) { return text.size(); };
+            worker->attachPeer(peer);
+            receive(peer, {{"type", "auth"}, {"protocol", 2}, {"token", worker->token}, {"ui_feedback_v1", true}});
+            return peer;
+        };
+        auto *first = attach();
+        auto *second = attach();
+        QCOMPARE(worker->authenticated.size(), 2);
+        const auto feedback = [&](WirePeer *peer, QJsonValue count, QJsonValue limit) {
+            const auto nonce = worker->feedbackPeers.value(peer).nonce;
+            QVERIFY(!nonce.isEmpty());
+            receive(peer, {{"type", "ui_feedback"}, {"id", nonce}, {"entities", QJsonArray{}},
+                           {"ha_enabled_entities", count}, {"ha_entity_limit", limit}});
+        };
+        const auto check = [&](int enabled, int limit) {
+            const auto state = manager.installationStates.value("home");
+            QCOMPARE(state.value("haEnabledEntities").toInt(), enabled);
+            QCOMPARE(state.value("haEntityLimit").toInt(), limit);
+        };
+
+        worker->probeHomeAssistant();
+        feedback(first, 10000, 10000);
+        feedback(second, 42, 10000);
+        check(10000, 10000);
+        worker->probeHomeAssistant();
+        feedback(second, QJsonValue::Undefined, QJsonValue::Undefined);
+        check(10000, 10000);
+        feedback(first, 10000, 10000);
+
+        worker->probeHomeAssistant();
+        feedback(second, 10002, 10001);
+        feedback(first, 10000, 10000);
+        check(10002, 10001); // The higher count keeps its own limit regardless of reply order.
+        worker->feedbackPeers[second].entityLimitExpiry.setRemainingTime(0);
+        worker->probeHomeAssistant();
+        check(10000, 10000);
+        feedback(first, 10000, 10000);
+        feedback(second, 10002, 10001);
+        check(10002, 10001);
+        second->abort();
+        check(10000, 10000);
+        worker->probeHomeAssistant();
+        feedback(first, 9999, 10000);
+        check(0, 0);
+        manager.stop();
     }
 
     void haFeedbackSendsWhenTelemetryDrains() {
@@ -18025,10 +18536,56 @@ private slots:
         worker.stop();
     }
 
+    void haEntityLookupTracksConnectedHomes() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        const auto name = local.installations().first().toMap().value("name").toString();
+        QVERIFY(local.saveInstallation({{"name", name}, {"type", "api"}, {"enabled", true},
+                                        {"controls", true}, {"url", ""}}));
+        const auto homes = local.installationConfiguration();
+        QCOMPARE(homes.size(), 2);
+        const auto a = homes.first().toMap().value("id").toString();
+        const auto b = homes.last().toMap().value("id").toString();
+        const auto labelA = homes.first().toMap().value("displayName").toString();
+        const auto labelB = homes.last().toMap().value("displayName").toString();
+        QVERIFY(labelA != labelB);
+        emit local.server.feedbackSupport(true);
+        const QVariantMap connected{{"clients", 1}, {"feedback", true}};
+        emit local.server.installationState(a, connected);
+        emit local.server.installationState(b, connected);
+        local.requestHaEntity({{"id", "fixture"}});
+        emit local.server.installationEntityLookup(a, "fixture", {"sensor.a"}, "");
+        emit local.server.installationEntityLookup(b, "fixture", {"sensor.b"}, "");
+        const auto entries = [&] { return local.haEntity().value("entries").toList(); };
+        QCOMPARE(entries().size(), 2);
+        QCOMPARE(entries().first().toMap().value("installation").toString(), labelA);
+        QCOMPARE(entries().last().toMap().value("installation").toString(), labelB);
+
+        // Home A still supplies feedback. Home B's cached ID must disappear immediately.
+        emit local.server.installationState(b, {{"clients", 0}, {"feedback", false}});
+        QCOMPARE(entries().size(), 1);
+        QCOMPARE(entries().first().toMap().value("entity").toString(), QString("sensor.a"));
+        QVERIFY(!local.copyHaEntity("sensor.b"));
+        emit local.server.installationEntityLookup(b, "fixture", {"sensor.late"}, "");
+        emit local.server.installationState(b, connected);
+        emit local.server.installationEntityLookup(a, "fixture", {"sensor.a"}, "");
+        QCOMPARE(entries().size(), 1);
+        emit local.server.installationEntityLookup(b, "fixture", {"sensor.renamed"}, "");
+        QCOMPARE(entries().size(), 2);
+        QCOMPARE(entries().last().toMap().value("entity").toString(), QString("sensor.renamed"));
+        emit local.server.installationState(b, {{"clients", 1}, {"feedback", false}});
+        QCOMPARE(entries().size(), 1);
+        QVERIFY(local.deleteInstallation(b));
+        QCOMPARE(entries().first().toMap().value("installation").toString(), name);
+    }
+
     void haEntityCopyUsesConfirmedRegistryId() {
         QTemporaryDir dir;
         Controller local(dir.path(), true);
-        local.stopService();
+        // Deliver initial connection state before injecting a connected home.
+        // Disabling the service would make all of its entity IDs ineligible.
+        QVERIFY(QMetaObject::invokeMethod(local.server.worker, [] {}, Qt::BlockingQueuedConnection));
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
         QQmlApplicationEngine engine;
         engine.setInitialProperties({{"controller", QVariant::fromValue(&local)}});
         engine.loadData(R"(
@@ -18056,11 +18613,15 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(window));
         auto *details = window->findChild<QQuickItem *>("entityDetails");
         QVERIFY(details);
-        emit local.server.entityLookupResult("fixture", {"sensor.my_actual_renamed_temperature"}, "");
+        const auto home = local.installations().first().toMap().value("id").toString();
+        emit local.server.feedbackSupport(true);
+        emit local.server.installationState(home, {{"clients", 1}, {"feedback", true}});
+        emit local.server.installationEntityLookup(home, "fixture", {"sensor.my_actual_renamed_temperature"}, "");
+        QCOMPARE(local.haEntity().value("entities").toStringList(), QStringList{"sensor.my_actual_renamed_temperature"});
         QTRY_VERIFY(visualItem(window->contentItem(), "haEntityCopy"));
-        auto *copy = visualItem(window->contentItem(), "haEntityCopy");
-        auto *entityText = visualItem(copy, "haEntityIdText");
-        auto *copyLabel = visualItem(copy, "haEntityCopyLabel");
+        QPointer<QQuickItem> copy = visualItem(window->contentItem(), "haEntityCopy");
+        QPointer<QQuickItem> entityText = visualItem(copy, "haEntityIdText");
+        QPointer<QQuickItem> copyLabel = visualItem(copy, "haEntityCopyLabel");
         QVERIFY(entityText);
         QVERIFY(copyLabel);
         // The confirmation must keep its own right-hand space even when the ID wraps.
@@ -18068,7 +18629,8 @@ private slots:
         // small CI desktops, but the wide layout must still be tested at 1280 px.
         for (int width : {280, 1028, 1280}) {
             details->setWidth(width);
-            QTRY_COMPARE(copy->width(), qreal(width));
+            QTRY_VERIFY(!copy || copy->width() == qreal(width));
+            QVERIFY(copy && entityText && copyLabel);
             if (width == 280)
                 QTRY_VERIFY(entityText->property("lineCount").toInt() > 1);
             else
@@ -18087,6 +18649,9 @@ private slots:
         QCOMPARE(copyLabel->width(), labelWidth);
         QCOMPARE(copyLabel->x(), labelX);
         QVERIFY(!local.copyHaEntity("sensor.not_in_the_reply"));
+        emit local.server.installationState(home, {{"clients", 0}, {"feedback", false}});
+        QTRY_VERIFY(!copy);
+        QVERIFY(!local.copyHaEntity("sensor.my_actual_renamed_temperature"));
         window->hide();
     }
 
@@ -20377,9 +20942,6 @@ private slots:
                 return QJsonObject{{"supported", true}, {"running", true}, {"status", "Supported fixture"},
                                    {"outdoor", 6500}, {"indoor", 4200}, {"late", 3450}};
             };
-            local.fluxDispatchOverride = [](const QString &action, const std::function<bool()> &cancelled) {
-                return action == "open_settings" && !cancelled() ? QString{} : QStringLiteral("Unexpected dispatch");
-            };
             auto *section = item("fluxExtendedSection");
             QVERIFY(section);
             auto *enable = findVisual(section, "submoduleToggle");
@@ -20397,13 +20959,10 @@ private slots:
             QVERIFY(!item("fluxCloudControl")->isVisible());
             QVERIFY(click("fluxLocalControlLabel"));
             QTRY_VERIFY(local.fluxPermitted("local_control"));
-            QVERIFY(item("fluxControl_open_settings"));
-            QSignalSpy replies(&local, &Controller::fluxControlResult);
-            QVERIFY(click("fluxControl_open_settings"));
-            QTRY_COMPARE(replies.size(), 1);
-            QVERIFY(replies.first().first().toBool());
-            QVERIFY(item("fluxControlFeedback"));
-            QTRY_COMPARE(item("fluxControlFeedback")->property("text"), replies.first().at(1));
+            QVERIFY(item("fluxLocalControl"));
+            QVERIFY(item("fluxLocalControl")->property("description").toString().contains("f.lux extended"));
+            for (const auto &action : local.fluxActions())
+                QVERIFY(!findVisual(section, "fluxControl_" + action.toMap()["operation"].toString()));
             QVERIFY(click("fluxHaControlLabel"));
             QTRY_VERIFY(item("fluxCloudControl")->isVisible());
             QVERIFY(!local.fluxPermitted("cloud_control"));
@@ -20464,7 +21023,7 @@ private slots:
         search->setProperty("text", "flux local port");
         QTRY_VERIFY(item("fluxModuleCard")->isVisible());
         QVERIFY(item("fluxPortSection")->property("detail").toString().contains("local port"));
-        for (const auto *label : {"Allow Home Assistant Control", "Open f.lux Settings", "warmer"}) {
+        for (const auto *label : {"Allow Home Assistant Control", "Allow Control from WHAT", "Saved targets"}) {
             search->setProperty("text", label);
             QTRY_VERIFY(item("fluxModuleCard")->isVisible());
             // Check the section's search match even while its parent disclosure is collapsed.

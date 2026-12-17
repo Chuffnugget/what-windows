@@ -5,7 +5,7 @@ project(
     LANGUAGES C CXX RC
 )
 # Leave empty for stable releases; use beta.1, beta.2, etc. for prereleases.
-set(WHAT_PRERELEASE "beta.3")
+set(WHAT_PRERELEASE "beta.8")
 if(WHAT_PRERELEASE AND NOT WHAT_PRERELEASE MATCHES "^beta\\.[1-9][0-9]*$")
     message(FATAL_ERROR "WHAT_PRERELEASE must be empty or beta.N")
 endif()
@@ -338,6 +338,8 @@ set(WHAT_QML_FILES
     qml/sensors/BrowserChoice.qml
     qml/sensors/BrowserColour.qml
     qml/sensors/BrowserDeviceControls.qml
+    qml/sensors/BrowserFlux.qml
+    qml/sensors/FluxActionAccess.qml
     qml/sensors/BrowserAudioMeter.qml
     qml/sensors/BrowserMeter.qml
     qml/sensors/SensorDeliveryEditor.qml

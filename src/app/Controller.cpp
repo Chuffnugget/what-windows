@@ -516,22 +516,7 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
             return;
         auto sources = haEntityLookup.value("sources").toMap();
         sources[installation] = QVariantMap{{"entities", entities}, {"message", message}};
-        QStringList all, messages;
-        QVariantList entries;
-        for (const auto &value : installations()) {
-            const auto row = value.toMap();
-            if (!row.value("enabled").toBool()) continue;
-            const auto result = sources.value(row.value("id").toString()).toMap();
-            for (const auto &entity : result.value("entities").toStringList()) {
-                entries.append(QVariantMap{{"entity", entity}, {"installation", row.value("name")}});
-                if (!all.contains(entity)) all.append(entity);
-            }
-            if (!result.value("message").toString().isEmpty())
-                messages.append(row.value("name").toString() + ": " + result.value("message").toString());
-        }
-        haEntityLookup = {{"reading", reading}, {"entities", all}, {"entries", entries},
-                          {"sources", sources}, {"message", messages.join('\n')}};
-        emit haEntityChanged();
+        refreshHaEntityLookup(sources);
     });
     connect(&server, &NetworkService::diagnostic, this, &Controller::log);
     server.setDiagnostics(settings.value("diagnostics/logging", false).toBool());

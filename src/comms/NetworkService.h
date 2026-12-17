@@ -131,12 +131,17 @@ private:
     void attachPeer(WirePeer *s);
     void updateTransportState();
     void probeHomeAssistant();
-    void sendPendingProbes();
+    static constexpr int feedbackTimeoutMs = 12000;
+    void sendPendingProbes(int timeoutMs = feedbackTimeoutMs);
+    void refreshEntityLimit();
     struct FeedbackPeer {
         QString nonce;
         QString reading;
         QElapsedTimer sent;
         bool due = false;
+        int enabledEntities = 0;
+        int entityLimit = 0;
+        QDeadlineTimer entityLimitExpiry;
     };
     QHash<WirePeer *, FeedbackPeer> feedbackPeers;
     QTimer *feedbackTimer = nullptr, *lookupTimer = nullptr;

@@ -6,10 +6,31 @@ import "../../../controls"
 DetailView {
     id: camera
     kind: tile?.displayRow?.domain === "image" ? "image" : "camera"
-    intervalMs: 60000
+    // Cameras provide snapshots through the same permission-checked route as other details.
+    // Start the next delay only after the last request and decode have finished.
+    autoRefresh: visible && !pending && frame.status !== Image.Loading
+    intervalMs: kind === "image" ? 60000 : (message || frame.status === Image.Error ? 5000 : 1000)
+    detailOptions: kind === "camera" && (unchanged || !!message || detailData.stream_frame === true)
+                   ? {prefer_stream: true} : ({})
     showStatus: false
+    // Some camera providers return the last good JPEG on every failed capture.
+    // A successful reply alone does not mean the picture has changed.
+    readonly property string snapshot: typeof detailData.image === "string" && /^data:image\/(jpeg|png|webp);base64,/.test(detailData.image)
+                                       ? detailData.image : ""
     property string receivedAt: ""
-    onDetailDataChanged: receivedAt = detailData.image ? Qt.formatTime(new Date(), "hh:mm:ss") : ""
+    property bool unchanged: false
+    onSnapshotChanged: {
+        receivedAt = snapshot ? Qt.formatTime(new Date(), "hh:mm:ss") : "";
+        unchanged = false;
+        if (snapshot && kind === "camera") unchangedTimer.restart();
+        else unchangedTimer.stop();
+    }
+    Timer {
+        id: unchangedTimer
+        objectName: "cameraUnchangedTimer"
+        interval: 8000
+        onTriggered: camera.unchanged = true
+    }
     Rectangle {
         Layout.fillWidth: true
         Layout.fillHeight: true
@@ -18,17 +39,21 @@ DetailView {
         radius: Theme.cornerRadius
         Image {
             id: frame
+            objectName: "cameraFrame"
             anchors.fill: parent
+            retainWhileLoading: true
+            property bool hasFrame: false
+            onStatusChanged: if (status !== Image.Loading) hasFrame = status === Image.Ready
             asynchronous: true
             cache: false
             fillMode: Image.PreserveAspectFit
-            source: typeof camera.detailData.image === "string" && /^data:image\/(jpeg|png|webp);base64,/.test(camera.detailData.image) ? camera.detailData.image : ""
+            source: camera.snapshot
         }
         ColumnLayout {
             anchors.centerIn: parent
             width: Math.max(0, parent.width - Theme.spaceM * 2)
             spacing: Theme.spaceXs
-            visible: camera.ready && frame.status !== Image.Ready
+            visible: camera.ready && !frame.hasFrame
             Glyph {
                 Layout.alignment: Qt.AlignHCenter
                 implicitWidth: 26; implicitHeight: 26
@@ -49,21 +74,37 @@ DetailView {
                 onClicked: camera.reload()
             }
         }
-    }
-    RowLayout {
-        objectName: "cameraStaleNotice"
-        Layout.fillWidth: true
-        visible: frame.status === Image.Ready && !!camera.message
-        PanelLabel {
-            Layout.fillWidth: true
-            wrapMode: Text.Wrap
-            color: Theme.warning
-            text: qsTr("Last snapshot %1 · %2").arg(camera.receivedAt).arg(camera.message)
-        }
-        QuietButton {
-            enabled: !camera.pending
-            text: qsTr("Retry")
-            onClicked: camera.reload()
+        // Status changes must not resize or shift the picture.
+        Rectangle {
+            objectName: "cameraStaleNotice"
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            height: statusRow.implicitHeight + Theme.spaceXs * 2
+            visible: frame.hasFrame && (!!camera.message || camera.unchanged)
+            color: Qt.rgba(Theme.inset.r, Theme.inset.g, Theme.inset.b, 0.9)
+            radius: Theme.cornerRadius
+            RowLayout {
+                id: statusRow
+                anchors.fill: parent
+                anchors.leftMargin: Theme.spaceS
+                anchors.rightMargin: Theme.spaceXs
+                PanelLabel {
+                    Layout.fillWidth: true
+                    wrapMode: Text.Wrap
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    color: Theme.warning
+                    text: camera.message ? qsTr("Last snapshot %1 · %2").arg(camera.receivedAt).arg(camera.message)
+                                         : qsTr("Picture unchanged since %1").arg(camera.receivedAt)
+                }
+                QuietButton {
+                    enabled: !camera.pending
+                    compact: true
+                    text: qsTr("Retry")
+                    onClicked: camera.reload()
+                }
+            }
         }
     }
 }

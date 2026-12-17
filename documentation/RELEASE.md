@@ -25,7 +25,7 @@ $build = Get-Content ./build/latest-release.json -Raw | ConvertFrom-Json
 `scripts/Build-All.cmd` builds both x64 and ARM64 by default. On an x64 PC it
 tests and packages x64, then cross-compiles and packages ARM64 without running it.
 ARM64 packages are marked as not runtime-tested. Build-All first runs the same
-release-policy, release-upload and installer-layout checks as GitHub, then checks
+release-policy, staging retention, release-upload and installer-layout checks as GitHub, then checks
 both toolchains and the configured signing identity. After packaging each architecture,
 it tests the updater helper against that build's signed MSIX and public certificate.
 The scripts stop on the first
@@ -99,6 +99,34 @@ Console selection pause is disabled for the run and restored afterwards.
 
 Packaging checks the source and runtime files against the compiled build. If
 either has changed, run Build-Release again before Build-Installers.
+
+## Staging disk space
+
+Successful release builds and installer runs automatically clean verified payloads
+in `build/staging/` older than 24 hours. WHAT keeps the x64 and ARM64 stages named
+by `build/latest-release*.json`, recent work and active stages. If a latest record
+cannot be resolved, cleanup stops and the successful build still stands.
+
+Preview older payloads from the repository root in PowerShell.
+
+```powershell
+./scripts/Clear-ReleaseStaging.ps1
+```
+
+Run the following command to check again and remove eligible payloads.
+
+```powershell
+./scripts/Clear-ReleaseStaging.ps1 -Apply
+```
+
+Cleanup verifies the hashes of `portable/` and `test-runtime/` before removing
+them. It also removes matching timestamped installer and icon scratch folders
+with their unsigned MSIX. It skips payloads with extra files, changed hashes
+or links. The first scan can take a few minutes on a large build history.
+
+Release records, validation logs, test profiles, final installers, build reports,
+compilation caches, dependencies and signing files stay in place. Copy a portable
+build you want to keep out of `build/staging/` before it ages out.
 
 ## Compilation report
 

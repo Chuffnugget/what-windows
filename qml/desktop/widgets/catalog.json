@@ -450,7 +450,7 @@
     "pickerCategory": "Devices",
     "title": "Camera",
     "icon": "mdi:camera-outline",
-    "description": "Show snapshots from a camera",
+    "description": "Show an automatically refreshed camera preview",
     "group": "Home Assistant",
     "version": 1,
     "view": "widgets/homeassistant/EntityWidget.qml",

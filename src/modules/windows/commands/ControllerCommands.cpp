@@ -293,17 +293,46 @@ void Controller::clearCommandStream() {
     emit commandStreamChanged();
 }
 
-void Controller::previewEntityCleanup(const QString &installation) {
-    if (entityCleanupState.value("busy").toBool())
-        return;
-    if (!installation.isEmpty())
-        entityCleanupInstallation = installation;
-    else if (installations().size() == 1)
-        entityCleanupInstallation = installations().first().toMap().value("id").toString();
+namespace {
+// 100 maximum-length entity IDs plus the command envelope fit in 32 KiB.
+constexpr int cleanupPageSize = 100;
+constexpr int cleanupReviewMs = 110000;
+}
+
+void Controller::clearCleanupToken() {
     entityCleanupToken.clear();
     entityCleanupSession.clear();
+    entityCleanupCount = 0;
     entityCleanupPreviewClock.invalidate();
+}
+
+QString Controller::previewEntityCleanup(const QString &installation, bool disabledOnly) {
+    if (entityCleanupState.value("busy").toBool())
+        return {};
+    entityCleanupInstallation = installation;
+    if (installation.isEmpty() && installations().size() == 1)
+        entityCleanupInstallation = installations().first().toMap().value("id").toString();
+    clearCleanupToken();
+    entityCleanupDisabledOnly = disabledOnly;
+    entityCleanupReview = QUuid::createUuid().toString(QUuid::Id128);
     sendEntityCleanup("preview");
+    return entityCleanupReview;
+}
+
+void Controller::dismissEntityCleanup(const QString &review) {
+    // A removal already sent to HA may have taken effect. Wait for its reply even
+    // if the dialog closes, and never replace it with a second operation.
+    if (review.isEmpty() || review != entityCleanupReview || entityCleanupRequest.value("operation") == "remove")
+        return;
+    const bool waiting = !entityCleanupRequest.isEmpty();
+    entityCleanupRequest = {};
+    entityCleanupReview.clear();
+    entityCleanupInstallation.clear();
+    clearCleanupToken();
+    entityCleanupState.clear();
+    emit entityCleanupChanged();
+    if (waiting)
+        publish();
 }
 
 void Controller::expireDisconnectedCleanup() {
@@ -311,69 +340,75 @@ void Controller::expireDisconnectedCleanup() {
         return;
     const bool removing = entityCleanupRequest.value("operation") == "remove";
     entityCleanupRequest = {};
-    entityCleanupToken.clear();
-    entityCleanupSession.clear();
-    entityCleanupPreviewClock.invalidate();
+    clearCleanupToken();
     entityCleanupState = {{"message", removing
         ? tr("The connection changed during cleanup. Check Home Assistant before requesting another preview.")
         : tr("The connection changed. Request a fresh preview before removing entities.")}};
-    emit changed();
-    if (removing)
-        publish();
+    emit entityCleanupChanged();
+    publish();
 }
 
-void Controller::confirmEntityCleanup() {
+bool Controller::cleanupReviewValid(const QString &review) {
+    if (review.isEmpty() || review != entityCleanupReview || entityCleanupState.value("busy").toBool())
+        return false;
     expireDisconnectedCleanup();
-    if (entityCleanupState.value("busy").toBool())
-        return;
-    if (entityCleanupToken.isEmpty() || !entityCleanupPreviewClock.isValid() || entityCleanupPreviewClock.elapsed() > 110000) {
-        entityCleanupState = {{"message", "Request a fresh preview before removing entities."}};
-        emit changed();
-        return;
+    if (entityCleanupToken.isEmpty() || entityCleanupState.value("status") != "preview")
+        return false;
+    if (!entityCleanupPreviewClock.isValid() || entityCleanupPreviewClock.elapsed() >= cleanupReviewMs) {
+        clearCleanupToken();
+        entityCleanupState = {{"message", tr("Request a fresh preview before removing entities.")}};
+        emit entityCleanupChanged();
+        return false;
     }
-    sendEntityCleanup("remove");
+    return entityCleanupCount > 0;
 }
 
-void Controller::sendEntityCleanup(const QString &operation) {
+void Controller::requestCleanupPage(const QString &review, int page) {
+    if (cleanupReviewValid(review) && page >= 0 && page < entityCleanupState.value("pages").toInt()
+        && page != entityCleanupState.value("page").toInt())
+        sendEntityCleanup("page", page);
+}
+
+void Controller::confirmEntityCleanup(const QString &review) {
+    if (cleanupReviewValid(review))
+        sendEntityCleanup("remove");
+}
+
+void Controller::sendEntityCleanup(const QString &operation, int page) {
     if (selected.size() > PublishingPolicy::maximumWireReadings) {
-        entityCleanupToken.clear();
-        entityCleanupSession.clear();
-        entityCleanupPreviewClock.invalidate();
+        clearCleanupToken();
         entityCleanupState = {{"message", tr("Entity cleanup needs the complete selection. Reduce the number of "
                                              "selected readings to %1 and preview again.")
                                               .arg(QLocale().toString(PublishingPolicy::maximumWireReadings))}};
-        emit changed();
+        emit entityCleanupChanged();
         return;
     }
     const auto state = installationStates.value(entityCleanupInstallation);
     const auto scope = state.value("scope").toString();
     if (entityCleanupInstallation.isEmpty() || state.value("clients").toInt() == 0 ||
         (scope != "local" && scope != "hybrid")) {
-        entityCleanupToken.clear();
-        entityCleanupSession.clear();
-        entityCleanupPreviewClock.invalidate();
+        clearCleanupToken();
         entityCleanupState = {{"message",
                               "Choose a connected installation using local sharing before cleaning up. "
                               "Cloud-only sharing does not include the complete sensor selection."}};
-        emit changed();
+        emit entityCleanupChanged();
         return;
     }
     const auto id = QUuid::createUuid().toString(QUuid::Id128);
-    entityCleanupRequest = {{"id", id}, {"operation", operation}, {"token", entityCleanupToken}};
+    entityCleanupRequest = {{"id", id}, {"operation", operation}, {"token", entityCleanupToken},
+                            {"review_version", 2}, {"disabled_only", entityCleanupDisabledOnly}, {"page", page}};
     entityCleanupState = {{"busy", true}, {"message", "Waiting for Home Assistant…"}};
-    emit changed();
+    emit entityCleanupChanged();
     publish();
     QTimer::singleShot(20000, this, [this, id] {
-        if (entityCleanupRequest["id"] != id || !entityCleanupState.value("busy").toBool())
+        if (entityCleanupRequest.value("id") != id || !entityCleanupState.value("busy").toBool())
             return;
         entityCleanupRequest = {};
-        entityCleanupToken.clear();
-        entityCleanupSession.clear();
-        entityCleanupPreviewClock.invalidate();
+        clearCleanupToken();
         entityCleanupState = {
             {"message",
              "No reply from Home Assistant. Use the updated integration with local sharing. If removal was requested, check Home Assistant before retrying."}};
-        emit changed();
+        emit entityCleanupChanged();
         publish();
     });
 }
@@ -381,48 +416,72 @@ void Controller::sendEntityCleanup(const QString &operation) {
 void Controller::handleEntityCleanupResult(const QString &session, const QJsonObject &command) {
     const auto args = command["args"].toObject();
     const auto status = args["status"].toString();
-    const auto operation = entityCleanupRequest["operation"].toString();
-    bool valid = !session.isEmpty() && server.installationForSession(session) == entityCleanupInstallation &&
-                 entityCleanupState.value("busy").toBool() &&
-                 args["request_id"].isString() && args["request_id"] == entityCleanupRequest["id"] &&
-                 (status == "error" || (operation == "preview" && status == "preview") ||
-                  (operation == "remove" && status == "removed")) &&
-                 (operation != "remove" || entityCleanupSession == session);
-    const auto count = args["count"].toInt(-1);
-    valid = valid && count >= 0 && count <= 100000;
-    QStringList entities;
-    if (status == "preview") {
-        valid = valid && QRegularExpression("^[a-f0-9]{32}$").match(args["token"].toString()).hasMatch() &&
-                args["entities"].isArray() && args["entities"].toArray().size() <= 20;
-        for (auto item : args["entities"].toArray()) {
-            const auto name = item.toString();
-            valid = valid && name.size() <= 255 &&
-                    QRegularExpression("^[a-z_]+\\.[a-z0-9_]+$").match(name).hasMatch();
-            entities << name;
-        }
-    }
-    if (!valid) {
+    const auto operation = entityCleanupRequest.value("operation").toString();
+    const bool firstPage = operation == "preview";
+    const bool expected = !session.isEmpty() && server.installationForSession(session) == entityCleanupInstallation &&
+                          entityCleanupState.value("busy").toBool() && args["request_id"].isString() &&
+                          args["request_id"] == entityCleanupRequest.value("id") &&
+                          (firstPage || entityCleanupSession == session);
+    if (!expected) {
         server.replyCommand(session, command["id"].toString(), false, "Cleanup reply is no longer expected.");
         return;
     }
-    entityCleanupRequest = {};
-    entityCleanupState = {
-        {"busy", false}, {"status", status}, {"count", count}, {"entities", entities.join('\n')}};
+    const int page = entityCleanupRequest.value("page").toInt();
+    const int count = args["count"].toInt(-1);
+    const auto token = args["token"].toString();
+    bool valid = count >= 0 && count <= 100000 &&
+                 (status == "error" || ((firstPage || operation == "page") && status == "preview") ||
+                  (operation == "remove" && status == "removed" && count <= entityCleanupCount));
+    QStringList entities;
     if (status == "preview") {
-        entityCleanupToken = args["token"].toString();
-        entityCleanupSession = session;
+        const auto rows = args["entities"].toArray();
+        const int offset = page * cleanupPageSize;
+        valid = valid && args["review_version"].toInt() == 2 && args["page"].toInt(-1) == page &&
+                args["disabled_only"] == entityCleanupDisabledOnly &&
+                QRegularExpression("^[a-f0-9]{32}$").match(token).hasMatch() &&
+                (firstPage || (token == entityCleanupToken && count == entityCleanupCount &&
+                               entityCleanupPreviewClock.isValid() && entityCleanupPreviewClock.elapsed() < cleanupReviewMs)) &&
+                args["entities"].isArray() && rows.size() == qMin(cleanupPageSize, count - offset);
+        static const QRegularExpression entityId(R"(^[a-z_]+\.[a-z0-9_]+\z)");
+        for (const auto &item : rows) {
+            const auto name = item.toString();
+            valid = valid && name.size() <= 255 && entityId.match(name).hasMatch() && !entities.contains(name);
+            entities << name;
+        }
+    }
+    entityCleanupRequest = {};
+    if (!valid) {
+        clearCleanupToken();
+        entityCleanupState = {{"message", operation == "remove"
+            ? tr("Could not verify the removal result. Check Home Assistant before trying again.")
+            : tr("Could not verify the complete preview. Update the WHAT integration and request a fresh preview.")}};
+        server.replyCommand(session, command["id"].toString(), false, "Invalid cleanup result.");
+        emit entityCleanupChanged();
+        publish();
+        return;
+    }
+    entityCleanupState = {{"busy", false}, {"status", status}, {"count", count}, {"entities", entities.join('\n')}};
+    if (status == "preview") {
+        if (firstPage) {
+            entityCleanupToken = token;
+            entityCleanupSession = session;
+            entityCleanupCount = count;
+        }
+        // Each verified page extends the idle window for this same frozen list.
         entityCleanupPreviewClock.start();
-        entityCleanupState["message"] =
-            QString("%1 stale or unshared entities can be removed. First 20:").arg(count);
+        QTimer::singleShot(cleanupReviewMs, Qt::PreciseTimer, this, [this, review = entityCleanupReview] {
+            cleanupReviewValid(review);
+        });
+        entityCleanupState["page"] = page;
+        entityCleanupState["pages"] = (count + cleanupPageSize - 1) / cleanupPageSize;
+        entityCleanupState["message"] = count == 0 ? tr("Nothing to remove.")
+            : entityCleanupDisabledOnly ? tr("%1 disabled entities. Removing them frees no enabled slots.").arg(count)
+                                        : tr("%1 enabled entities. Removal can free up to %1 slots.").arg(count);
     } else {
-        entityCleanupToken.clear();
-        entityCleanupSession.clear();
-        entityCleanupPreviewClock.invalidate();
-        entityCleanupState["message"] =
-            status == "removed"
-                ? QString("Removed %1 stale or unshared entities.").arg(count)
-                : QString(
-                      "Home Assistant could not complete cleanup. Request a fresh preview using local sharing; check Home Assistant logs if it persists.");
+        clearCleanupToken();
+        entityCleanupState["message"] = status == "removed"
+            ? tr("Removed %1 stale or unshared entities.").arg(count)
+            : tr("Home Assistant could not complete cleanup. Request a fresh preview using local sharing.");
     }
     // The dialog renders plain text. Keep HA's reason instead of hiding it behind a generic error.
     if (status == "error" && !args["message"].toString().trimmed().isEmpty())
@@ -431,6 +490,6 @@ void Controller::handleEntityCleanupResult(const QString &session, const QJsonOb
     log(status == "removed" ? QString("Home Assistant entity cleanup removed %1 entries").arg(count)
         : status == "error" ? "Home Assistant entity cleanup failed"
                             : "Home Assistant entity cleanup preview received");
-    emit changed();
+    emit entityCleanupChanged();
     publish();
 }

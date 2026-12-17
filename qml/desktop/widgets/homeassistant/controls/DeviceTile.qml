@@ -8,6 +8,7 @@ import "../Bindings.js" as Bindings
 
 WidgetScroll {
     id: device
+    reserveResizeHandle: !!tile?.inCard
     property var tile: null
     readonly property var commands: tile?.actionRow?.actions || []
 

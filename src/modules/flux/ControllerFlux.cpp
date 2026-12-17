@@ -170,7 +170,7 @@ void Controller::expireFlux() {
     updateFluxReadings();
 }
 
-void Controller::updateFluxReadings() {
+void Controller::updateFluxReadings(bool controlsChanged) {
     auto rows = moduleEnabled("flux") ? fluxReadings(fluxSample) : QJsonArray{};
     const auto targets = fluxSchedule();
     auto add = [&](const char *slot, const char *id, const char *label) {
@@ -194,8 +194,10 @@ void Controller::updateFluxReadings() {
     if (dirty) {
         mergeReadings("flux", rows);
         publish();
-        emit sensorsChanged();
     } else {
         emit changed();
     }
+    // Extended Controls and compatibility can change without a new reading.
+    if (dirty || controlsChanged)
+        emit sensorsChanged();
 }

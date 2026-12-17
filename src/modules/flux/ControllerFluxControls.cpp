@@ -10,6 +10,24 @@ const QStringList &remoteActions() {
 const QString prefix = QStringLiteral("modules/flux/");
 }
 
+QVariantList Controller::fluxActions() const {
+    // The command handler independently checks the remote allowlist and current permissions.
+    static const auto action = [](const QString &operation, const QString &label, const QString &keywords) {
+        return QVariantMap{{"operation", operation}, {"label", label}, {"keywords", keywords},
+                           {"localOnly", !remoteActions().contains(operation)}};
+    };
+    static const QVariantList actions{
+        action("dimmer", tr("Dimmer"), "brightness"),
+        action("brighter", tr("Brighter"), "brightness"),
+        action("warmer", tr("Warmer"), "colour color temperature kelvin schedule"),
+        action("cooler", tr("Cooler"), "colour color temperature kelvin schedule"),
+        action("toggle_disable", tr("Pause 1 Hour / Resume"), "disable"),
+        action("toggle_darkroom", tr("Toggle Darkroom"), "dark room"),
+        action("toggle_grayscale", tr("Toggle Grayscale"), "greyscale"),
+        action("open_settings", tr("Open f.lux Settings"), "presets schedule")};
+    return actions;
+}
+
 bool Controller::fluxExtended() const {
     return moduleEnabled("flux") && settings.value(prefix + "extended", false).toBool();
 }
@@ -67,6 +85,7 @@ void Controller::setFluxPermission(const char *key, bool enabled) {
         settings.setValue(prefix + "cloud_control", false);
     scheduleSettingsFlush();
     publishPolicy();
+    emit sensorsChanged();
 }
 
 void Controller::setFluxLocalControl(bool enabled) { setFluxPermission("local_control", enabled); }
@@ -82,7 +101,7 @@ void Controller::configureFluxExtended() {
     fluxProbeTimer.stop();
     fluxProbeData = {};
     fluxProbePending = false;
-    updateFluxReadings();
+    updateFluxReadings(true);
     if (fluxExtended()) {
         fluxProbeTimer.start();
         refreshFluxControls();
@@ -127,7 +146,7 @@ void Controller::refreshFluxControls() {
     }, [this, generation](const QJsonObject &result) {
         if (generation == fluxProbeGeneration && fluxExtended() && result != fluxProbeData) {
             fluxProbeData = result;
-            updateFluxReadings();
+            updateFluxReadings(true);
             publish();
         }
         if (!fluxExtended() && fluxWorker)

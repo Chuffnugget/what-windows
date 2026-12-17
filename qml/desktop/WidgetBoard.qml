@@ -305,9 +305,9 @@ Item {
     }
     Timer { id: parkingTimer; onTriggered: board.trimParkedCards() }
 
-    function nearViewport(x, y, w, h) {
-        return (x + w) * zoom >= offsetX - 80 && x * zoom <= offsetX + width + 80
-            && (y + h) * zoom >= offsetY - 80 && y * zoom <= offsetY + height + 80;
+    function nearViewport(x, y, w, h, margin = 80) {
+        return (x + w) * zoom > offsetX - margin && x * zoom < offsetX + width + margin
+            && (y + h) * zoom > offsetY - margin && y * zoom < offsetY + height + margin;
     }
     function refreshJumpWidths() {
         let changed = false;
@@ -1927,6 +1927,10 @@ Item {
                     initiallyCollapsed: startCollapsed
                     initialExpandedHeight: startHeight
                     readonly property var displaySettings: templateSet.values
+                    // Keep the preload margin for delegates, never for live feeds.
+                    readonly property bool live: inViewport && board.nearViewport(x, y, width, height, 0)
+                        && board.visible && !board.exiting && !removing && !!board.window?.visible
+                        && board.window.visibility !== Window.Minimized
                     WidgetTemplateSet {
                         id: templateSet
                         kind: widgetCard.kind
@@ -1935,8 +1939,7 @@ Item {
                         bridge: backendManager.homeAssistant
                         cardVisible: widgetCard.visible
                         collapsed: widgetCard.collapsed
-                        watching: widgetCard.inViewport && board.visible && !board.exiting && !widgetCard.removing
-                            && !!board.window?.visible && board.window.visibility !== Window.Minimized
+                        watching: widgetCard.live
                     }
                     visible: inViewport && (board.editing || templateSet.showCard)
                     caption: String(displaySettings?.caption ?? "")
@@ -2094,9 +2097,7 @@ Item {
                             if ("definition" in item)
                                 item.definition = Qt.binding(() => board.definition(widgetCard.kind));
                             if ("activeOnBoard" in item)
-                                item.activeOnBoard = Qt.binding(() => widgetCard.visible && !widgetCard.collapsed
-                                    && board.visible && !board.exiting && !widgetCard.removing && board.window
-                                    && board.window.visible && board.window.visibility !== Window.Minimized);
+                                item.activeOnBoard = Qt.binding(() => widgetCard.live && widgetCard.visible && !widgetCard.collapsed);
                             if ("inCard" in item)
                                 item.inCard = true;
                             if ("board" in item)

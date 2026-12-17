@@ -61,6 +61,8 @@ bool sameReadingMetadata(const QJsonObject &before, const QJsonObject &after) {
 QString searchText(const QVariantMap &row) {
     const auto name = row.value("name").toString();
     QString text = row.value("source").toString() + " / " + row.value("group").toString() + " " + name;
+    if (row.value("control") == "flux")
+        text += " extended controls " + row.value("id").toString() + " " + row.value("keywords").toString();
     const auto unit = row.value("unit").toString().trimmed();
     text += " " + unit;
     if (unit == QString::fromUtf8("°C") || unit == QString::fromUtf8("°F"))
@@ -1254,6 +1256,10 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
     const auto policies = publishingPolicies;
     const auto selected = this->selected;
     const auto favourites = this->favourites;
+    const auto flux = !readingsOnly && fluxExtended() ? fluxActions() : QVariantList{};
+    const bool fluxLocal = !flux.isEmpty() && fluxPermitted("local_control") && fluxControlsAvailable();
+    const bool fluxHa = !flux.isEmpty() && fluxPermitted("ha_control");
+    const bool fluxCloud = fluxHa && fluxPermitted("cloud_control");
     const auto options = sourceOptions();
     QSet<QString> sources;
     for (auto source : {"windows", "hwinfo", "nvidia", "coretemp", "flux", "beacn", "voicemeeter", "wallpaper", "custom"})
@@ -1339,6 +1345,18 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
         if (readingsOnly)
             return BrowserInput{ordinary, {}};
         auto browserRows = makeIcueBrowserRows(ordinary, icue, direct, available, automation, favourites);
+        for (const auto &value : flux) {
+            const auto action = value.toMap();
+            const auto id = "flux_" + action["operation"].toString();
+            const bool haAllowed = fluxHa && !action["localOnly"].toBool();
+            browserRows.append(QVariantMap{
+                {"id", id}, {"source", "flux"}, {"group", "f.lux"}, {"name", action["label"]},
+                {"controlOnly", true}, {"control", "flux"}, {"operation", action["operation"]},
+                {"keywords", action["keywords"]}, {"localOnly", action["localOnly"]},
+                {"available", fluxLocal}, {"enabled", haAllowed},
+                {"haAllowed", haAllowed}, {"cloudAllowed", haAllowed && fluxCloud},
+                {"favourite", favourites.contains(id)}});
+        }
         if (custom["enabled"].toBool()) {
             const auto cloudActions = custom["_cloud_actions"].toArray();
             for (auto value : custom["actions"].toArray()) {
@@ -1536,6 +1554,10 @@ QVariantList Controller::formatBrowser(QVariantList browserRows, QVariantMap fil
                     n[QString::number(bit)] = n[QString::number(bit)].toInt() + 1;
             if (row["highFrequency"].toBool())
                 n["high"] = n["high"].toInt() + 1;
+        } else if (row.value("control") == "flux") {
+            // Keep the category totals independent of filtering and sensor sharing.
+            auto &n = sharingCounts[key];
+            n["actions"] = n.value("actions").toInt() + 1;
         }
         if (source != "all" && !sources.contains(row["source"].toString()))
             continue;

@@ -85,6 +85,8 @@ void Controller::initialiseInstallations() {
             return;
         auto previous = installationStates.value(id);
         installationStates[id] = state;
+        if (previous.value("clients") != state.value("clients") || previous.value("feedback") != state.value("feedback"))
+            refreshHaEntityLookup(haEntityLookup.value("sources").toMap());
         emit installationsChanged();
         previous.remove("lastCommunication");
         state.remove("lastCommunication");
@@ -127,6 +129,44 @@ QVariantList Controller::installations() const {
         result.append(row);
     }
     return result;
+}
+
+void Controller::refreshHaEntityLookup(const QVariantMap &sources) {
+    if (sources.isEmpty())
+        return;
+    // Results belong to connected homes. A surviving connection keeps aggregate
+    // feedback available, so discard each lost home's IDs before it reconnects.
+    auto homes = installations();
+    InstallationConfig::labelHomes(homes);
+    QVariantMap active;
+    QStringList all, messages;
+    QVariantList entries;
+    for (const auto &value : homes) {
+        const auto row = value.toMap();
+        const auto id = row.value("id").toString();
+        if (!sources.contains(id) || !row.value("connected").toBool() ||
+            !row.value("state").toMap().value("feedback").toBool())
+            continue;
+        const auto name = row.value("displayName").toString();
+        const auto result = sources.value(id).toMap();
+        active[id] = result;
+        for (const auto &entity : result.value("entities").toStringList()) {
+            entries.append(QVariantMap{{"entity", entity}, {"installation", name}});
+            if (!all.contains(entity))
+                all.append(entity);
+        }
+        const auto message = result.value("message").toString();
+        if (!message.isEmpty())
+            messages.append(name + ": " + message);
+    }
+    if (active.isEmpty() && !haEntityLookup.contains("sources"))
+        return;
+    const QVariantMap lookup{{"reading", haEntityLookup.value("reading")}, {"entities", all},
+                             {"entries", entries}, {"sources", active}, {"message", messages.join('\n')}};
+    if (haEntityLookup != lookup) {
+        haEntityLookup = lookup;
+        emit haEntityChanged();
+    }
 }
 
 QString Controller::defaultInstallationId() const {
@@ -255,6 +295,7 @@ void Controller::applyInstallations() {
         definitions.append(definition);
     }
     server.setInstallations(definitions);
+    refreshHaEntityLookup(haEntityLookup.value("sources").toMap());
     emit installationConfigurationChanged();
     emit installationsChanged();
     emit changed();

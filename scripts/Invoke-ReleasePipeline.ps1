@@ -36,7 +36,7 @@ switch ($Stage) {
             throw "Release tag '$Tag' does not match source version '$version' (expected 'v$version'). Commit the version bump before tagging."
         }
         $shell = Join-Path $PSHOME 'pwsh.exe'
-        foreach ($name in @('release-policy-tests', 'release-upload-tests', 'setup-layout-tests')) {
+        foreach ($name in @('release-policy-tests', 'release-staging-tests', 'release-upload-tests', 'setup-layout-tests')) {
             Invoke-PipelineTest $name $shell
         }
     }

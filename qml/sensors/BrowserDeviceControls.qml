@@ -21,6 +21,17 @@ Flow {
 
     // Create the matching editor only while its sensor row is expanded.
     Loader {
+        active: modelData.control === "flux"
+        visible: active
+        width: devices.width
+
+        sourceComponent: BrowserFlux {
+            controller: devices.controller
+            row: devices.modelData
+        }
+    }
+
+    Loader {
         active: modelData.control === "wallpaper"
         visible: active
         width: devices.width

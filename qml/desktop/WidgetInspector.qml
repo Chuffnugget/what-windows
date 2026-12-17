@@ -52,6 +52,7 @@ Item {
     }
     WidgetScroll {
         id: scroll
+        reserveResizeHandle: false
         anchors.top: modeBar.bottom
         anchors.topMargin: Theme.spaceM
         anchors.left: parent.left

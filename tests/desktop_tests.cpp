@@ -1,5 +1,7 @@
 #define WHAT_DESKTOP_QML_URL "qrc:/qt/qml/WHAT/Desktop/"
 #include <QApplication>
+#include <QBuffer>
+#include <QImage>
 #include <QFile>
 #include <QVector4D>
 #include <QFontDatabase>
@@ -1551,6 +1553,84 @@ private slots:
         QVERIFY(scene.call("flushAutoSave").toBool());
         QVERIFY(backend.flushPendingWrites());
         QVERIFY(backend.loadProfile("default").value("widgets").toList().isEmpty());
+    }
+
+    void desktopModifiersPreserveWidgetGeometry_data()
+    {
+        QTest::addColumn<QString>("kind");
+        for (const auto *name : {"HaCamera", "HaEntity", "Performance", "HaLight"})
+            QTest::newRow(name) << QString::fromLatin1(name);
+    }
+
+    void desktopModifiersPreserveWidgetGeometry()
+    {
+        QFETCH(QString, kind);
+        QTemporaryDir directory;
+        DesktopBackend backend(nullptr, directory.path());
+        Scene scene(backend);
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        const auto id = scene.call("addWidget", {kind}).toString();
+        auto *card = visualChild(scene.window.contentItem(), "card-" + id);
+        QVERIFY(card);
+        auto *body = visualChild(card, "cardContentHost");
+        auto *loader = visualChild(card, "widgetContent");
+        auto *grip = visualChild(card, "resizeHandle");
+        QVERIFY(body && loader && grip);
+        QTRY_VERIFY(loader->property("item").value<QObject *>());
+        scene.object->setProperty("editMode", false);
+        QTRY_VERIFY(!grip->isVisible());
+        const QRectF original(body->position(), body->size());
+        QVERIFY(original.height() > 0);
+        const auto pos = card->position();
+        const auto offset = scene.object->property("offsetY");
+        QTest::keyPress(&scene.window, Qt::Key_Shift);
+        QCoreApplication::processEvents();
+        QCOMPARE(QRectF(body->position(), body->size()), original);
+        QCOMPARE(card->position(), pos);
+        QCOMPARE(scene.object->property("offsetY"), offset);
+        QTest::keyRelease(&scene.window, Qt::Key_Shift);
+        for (const auto *mode : {"editModifier", "editMode"}) {
+            scene.object->setProperty(mode, true);
+            QTRY_VERIFY(grip->isVisible());
+            QCOMPARE(QRectF(body->position(), body->size()), original);
+            QCOMPARE(loader->size(), original.size());
+            scene.object->setProperty(mode, false);
+            QTRY_VERIFY(!grip->isVisible());
+            QCOMPARE(QRectF(body->position(), body->size()), original);
+        }
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void cameraSuspendsInPreloadMargin()
+    {
+        QTemporaryDir directory;
+        DesktopBackend backend(nullptr, directory.path());
+        Scene scene(backend);
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        const auto id = scene.call("addWidget", {"HaCamera"}).toString();
+        auto *card = visualChild(scene.window.contentItem(), "card-" + id);
+        QVERIFY(card);
+        auto *loader = visualChild(card, "widgetContent");
+        QVERIFY(loader);
+        QTRY_VERIFY(loader->property("item").value<QObject *>());
+        QPointer<QObject> content = loader->property("item").value<QObject *>();
+        QTRY_VERIFY(content->property("activeOnBoard").toBool());
+        const double right = (card->x() + card->width()) * scene.object->property("zoom").toDouble();
+        const double bottom = (card->y() + card->height()) * scene.object->property("zoom").toDouble();
+        for (const auto *axis : {"offsetX", "offsetY"}) {
+            const auto old = scene.object->property(axis);
+            const auto edge = qstrcmp(axis, "offsetX") == 0 ? right : bottom;
+            for (double extra : {0.0, 40.0}) {
+                scene.object->setProperty(axis, edge + extra);
+                QVERIFY(card->property("inViewport").toBool());
+                QVERIFY(content && !content->property("activeOnBoard").toBool());
+            }
+            scene.object->setProperty(axis, edge - 1);
+            QVERIFY(content && content->property("activeOnBoard").toBool());
+            scene.object->setProperty(axis, old);
+        }
+        QCOMPARE(loader->property("item").value<QObject *>(), content.data());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
     }
 
     void loadedContentSurvivesPanAndCollapse()
@@ -4347,6 +4427,95 @@ private slots:
         QVERIFY2(widget.warnings.isEmpty(), qPrintable(widget.warnings.join('\n')));
     }
 
+    void cameraWidgetRecoversFromCachedFrames()
+    {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id", "house"}, {"enabled", true}}});
+        home.setRoute("house", "route");
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const QVariantMap binding{{"installationId", "house"}, {"entityId", "camera.printer"}};
+        Scene widget(backend, "widgets/homeassistant/EntityWidget.qml", {
+            {"definition", QVariantMap{{"kind", "HaCamera"}, {"body", "details/CameraTile.qml"}, {"control", false}}},
+            {"board", QVariantMap{{"editing", false}}}, {"activeOnBoard", true}, {"width", 336}, {"height", 224},
+            {"widgetSettings", QVariantMap{{"display", binding}}}
+        });
+        QVERIFY2(widget.object, qPrintable(widget.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto subscribe = requests.takeFirst()[2].toJsonObject();
+        const QJsonObject row{{"entity_id", "camera.printer"}, {"domain", "camera"}, {"state", "idle"}, {"available", true}};
+        home.receiveMessage("house", "route", QJsonObject{{"type", "desktop_result"}, {"ok", true},
+                            {"id", subscribe["id"]}, {"rows", QJsonArray{row}}}.toVariantMap());
+        QTRY_COMPARE(requests.size(), 1);
+        auto *loader = visualChild(widget.window.contentItem(), "desktopEntityBody");
+        QVERIFY(loader);
+        auto *camera = loader->property("item").value<QObject *>();
+        QVERIFY(camera);
+        auto *frame = camera->findChild<QQuickItem *>("cameraFrame");
+        auto *notice = camera->findChild<QQuickItem *>("cameraStaleNotice");
+        auto *timer = camera->findChild<QObject *>("cameraUnchangedTimer");
+        QVERIFY(frame && notice && timer);
+        // Keep real signals, decoding and scheduling. Shorten just the test delays.
+        QVERIFY(QQmlProperty::write(camera, "intervalMs", 100));
+        QVERIFY(timer->setProperty("interval", 500));
+        const auto image = [](Qt::GlobalColor colour) {
+            QImage pixels(16, 9, QImage::Format_RGB32);
+            pixels.fill(colour);
+            QBuffer out;
+            out.open(QIODevice::WriteOnly);
+            if (!pixels.save(&out, "PNG")) return QString{};
+            return "data:image/png;base64," + QString::fromLatin1(out.data().toBase64());
+        };
+        const QString original = image(Qt::red);
+        QVERIFY(!original.isEmpty());
+        auto respond = [&](const QString &url, bool fromStream = false, const QString &error = {}) {
+            const auto query = requests.takeFirst()[2].toJsonObject();
+            QJsonObject reply{{"type", "desktop_result"}, {"id", query["id"]}, {"ok", error.isEmpty()}};
+            if (error.isEmpty()) reply["data"] = QJsonObject{{"image", url}, {"stream_frame", fromStream}};
+            else reply["code"] = error;
+            home.receiveMessage("house", "route", reply.toVariantMap());
+        };
+        respond(original);
+        QTRY_COMPARE(frame->property("sourceSize").toSize(), QSize(16, 9));
+        const auto renderedPixel = [&] {
+            const auto image = widget.window.grabWindow();
+            const auto centre = (frame->mapToScene(frame->boundingRect().center()) * image.devicePixelRatio()).toPoint();
+            return image.rect().contains(centre) ? image.pixelColor(centre) : QColor();
+        };
+        QTRY_COMPARE(renderedPixel(), QColor(Qt::red));
+        const auto bounds = frame->mapRectToScene(frame->boundingRect());
+        QTRY_COMPARE(requests.size(), 1);
+        QTRY_VERIFY(notice->isVisible());
+        QCOMPARE(frame->mapRectToScene(frame->boundingRect()), bounds);
+        QVERIFY(timer->setProperty("interval", 8000));
+        respond(original);
+        QTRY_COMPARE(requests.size(), 1);
+        QVERIFY(notice->isVisible());
+        for (const auto colour : {Qt::blue, Qt::green, Qt::red}) {
+            QVERIFY(requests.first()[2].toJsonObject()["prefer_stream"].toBool());
+            const auto next = image(colour);
+            respond(next, true);
+            QTRY_COMPARE(frame->property("source").toUrl(), QUrl(next));
+            QTRY_COMPARE(renderedPixel(), QColor(colour));
+            QCOMPARE(frame->mapRectToScene(frame->boundingRect()), bounds);
+            QTRY_COMPARE(requests.size(), 1);
+            QVERIFY(frame->property("hasFrame").toBool());
+            QVERIFY(!notice->isVisible());
+        }
+        respond({}, false, "snapshot_unavailable");
+        QTRY_VERIFY(notice->isVisible());
+        QCOMPARE(frame->property("source").toUrl(), QUrl(original));
+        QTRY_COMPARE(requests.size(), 1);
+        respond(image(Qt::blue), true);
+        QTRY_VERIFY(!notice->isVisible());
+        QTRY_COMPARE(requests.size(), 1);
+        respond({}, false, "denied");
+        QTRY_VERIFY(frame->property("source").toUrl().isEmpty());
+        QVERIFY(!notice->isVisible());
+        QVERIFY2(widget.warnings.isEmpty(), qPrintable(widget.warnings.join('\n')));
+    }
+
     void automaticEntityReadingsAndDetails_data()
     {
         QTest::addColumn<QString>("domain");
@@ -4404,14 +4573,34 @@ private slots:
             QCOMPARE(query.value("op").toString(), "detail");
             QCOMPARE(query.value("kind").toString(), detail);
             QCOMPARE(query.value("binding").toObject().value("entity_id").toString(), entityId);
+            QObject *camera = nullptr;
+            if (domain == "camera" || domain == "image") {
+                auto *loader = visualChild(widget.window.contentItem(), "desktopEntityDetail");
+                QVERIFY(loader);
+                camera = loader->property("item").value<QObject *>();
+                QVERIFY(camera);
+                QCOMPARE(camera->property("intervalMs").toInt(), domain == "image" ? 60000 : 1000);
+                QVERIFY(!camera->property("autoRefresh").toBool());
+            }
             if (domain == "camera") {
                 const QString png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGAAAAAEAAH2FzhVAAAAAElFTkSuQmCC";
                 home.receiveMessage("house", "route", QJsonObject{{"type", "desktop_result"}, {"id", query["id"]},
                     {"ok", true}, {"data", QJsonObject{{"image", png}}}}.toVariantMap());
-                auto *loader = visualChild(widget.window.contentItem(), "desktopEntityDetail");
-                QVERIFY(loader);
-                auto *camera = loader->property("item").value<QObject *>();
-                QVERIFY(camera && QMetaObject::invokeMethod(camera, "reload"));
+                auto *frame = camera->findChild<QQuickItem *>("cameraFrame");
+                QVERIFY(frame);
+                QTRY_COMPARE(frame->property("sourceSize").toSize(), QSize(1, 1));
+                // A camera must refresh even if HA's entity state remains idle.
+                QTRY_COMPARE(requests.size(), 1);
+                const auto next = requests.takeFirst()[2].toJsonObject();
+                QCOMPARE(next.value("binding"), query.value("binding"));
+                QCOMPARE(next.value("kind"), query.value("kind"));
+                QVERIFY(!camera->property("autoRefresh").toBool());
+                QVERIFY(QMetaObject::invokeMethod(camera, "reload"));
+                QVERIFY(requests.isEmpty());
+                const QString second = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAADUlEQVR4nGP4zwAE/wEHAAH/4iOeWQAAAABJRU5ErkJggg==";
+                home.receiveMessage("house", "route", QJsonObject{{"type", "desktop_result"}, {"id", next["id"]},
+                    {"ok", true}, {"data", QJsonObject{{"image", second}}}}.toVariantMap());
+                QTRY_COMPARE(frame->property("sourceSize").toSize(), QSize(2, 1));
                 QTRY_COMPARE(requests.size(), 1);
                 const auto refresh = requests.takeFirst()[2].toJsonObject();
                 home.receiveMessage("house", "route", QJsonObject{{"type", "desktop_result"}, {"id", refresh["id"]},
@@ -4420,6 +4609,16 @@ private slots:
                 QVERIFY(notice);
                 QTRY_VERIFY(notice->isVisible());
                 QVERIFY(!camera->property("receivedAt").toString().isEmpty());
+                QCOMPARE(camera->property("intervalMs").toInt(), 5000);
+                QCOMPARE(frame->property("sourceSize").toSize(), QSize(2, 1));
+                QVERIFY(QMetaObject::invokeMethod(camera, "reload"));
+                QTRY_COMPARE(requests.size(), 1);
+                const auto retry = requests.takeFirst()[2].toJsonObject();
+                home.receiveMessage("house", "route", QJsonObject{{"type", "desktop_result"}, {"id", retry["id"]},
+                    {"ok", true}, {"data", QJsonObject{{"image", png}}}}.toVariantMap());
+                QTRY_COMPARE(frame->property("sourceSize").toSize(), QSize(1, 1));
+                QTRY_VERIFY(!notice->isVisible());
+                QCOMPARE(camera->property("intervalMs").toInt(), 1000);
             }
         }
         QVERIFY2(widget.warnings.isEmpty(), qPrintable(widget.warnings.join('\n')));

@@ -77,7 +77,7 @@ DragScrollView {
             port.text = String(status.configuredPort);
     }
     signal notification(string message)
-    signal entityCleanupRequested
+    signal entityCleanupRequested(string homeId, string homeName)
     signal timingRequested
     signal installUpdateRequested
     signal releaseBrowserRequested
@@ -193,10 +193,8 @@ DragScrollView {
                 objectName: "previewEntityCleanup"
                 text: "Clear Stale or Unshared Entities…"
 
-                onClicked: {
-                    settingsScroll.entityCleanupRequested();
-                    controller.previewEntityCleanup(cleanupInstallation.currentValue || "");
-                }
+                enabled: !!cleanupInstallation.currentValue && controller.entityCleanup.busy !== true
+                onClicked: settingsScroll.entityCleanupRequested(cleanupInstallation.currentValue, cleanupInstallation.currentText)
             }
         }
 

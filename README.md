@@ -221,11 +221,16 @@ With f.lux 4.150 running in your Windows session, enable **Extended Controls
 day, evening and bedtime colour targets. These are schedule settings in kelvin.
 Use the **Colour temperature** sensor for the current lighting reading.
 
-Choose **Allow Control from WHAT** for buttons on the PC, **Allow Home Assistant
+Choose **Allow Control from WHAT** for buttons in the Sensor Browser, **Allow Home Assistant
 Control** for buttons on the paired PC’s f.lux device in Home Assistant, or both.
 Home Assistant commands work over the WHAT API and MQTT. Enable **Allow Control
 over Cloud Connections** if those commands should also work on connections
 configured with cloud scope. Each control permission starts off.
+
+In **Sensors → WHAT Windows**, search for **f.lux extended** and expand the
+f.lux group. Each action has a writable row you can add to favourites.
+Expand a row and press its button to run the action. The temperature and
+brightness readings stay read-only.
 
 **Warmer** and **Cooler** adjust the active saved schedule target. **Dimmer** and
 **Brighter** step the display brightness. The other three buttons toggle a
@@ -234,9 +239,9 @@ Darkroom can display a confirmation in f.lux. WHAT reports whether it sent the
 request. f.lux’s lighting feed reports observed readings separately.
 
 For an exact schedule temperature or a preset, select **Open f.lux Settings**
-in WHAT. Movie mode is available in f.lux’s own menu. WHAT checks the running
+in the Sensor Browser. Movie mode is available in f.lux’s own menu. WHAT checks the running
 version before enabling its experimental buttons. After updating or starting
-f.lux, select **Refresh** to check again.
+f.lux, select **Refresh** under **Modules → f.lux → Extended Controls** to check again.
 
 ## Connections and sharing
 
