@@ -58,6 +58,12 @@ bool sameReadingMetadata(const QJsonObject &before, const QJsonObject &after) {
     }
 }
 
+// Readings that reveal what is being listened to. All of them are gated by
+// sources/media_titles, so new metadata readings join the list here instead of
+// multiplying the same condition across every filter.
+bool gatedByMediaTitles(const QString &id) {
+    return id == "win_media_title" || id == "win_media_artist" || id == "win_media_album_art";
+}
 QString searchText(const QVariantMap &row) {
     const auto name = row.value("name").toString();
     QString text = row.value("source").toString() + " / " + row.value("group").toString() + " " + name;
@@ -239,7 +245,7 @@ bool Controller::readingBrowserEnabled(const QJsonObject &row) const {
         return false;
     if (id.startsWith("win_media_") && !options["media"].toBool())
         return false;
-    if ((id == "win_media_title" || id == "win_media_artist") && !options["media_titles"].toBool())
+    if (gatedByMediaTitles(id) && !options["media_titles"].toBool())
         return false;
     if (id.startsWith("win_notifications_") && !options["notifications"].toBool())
         return false;
@@ -1094,7 +1100,7 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
                     allowed = allowed && options["security"].toBool();
                 if (id.startsWith("win_media_"))
                     allowed = mediaReady && options["media"].toBool();
-                if (id == "win_media_title" || id == "win_media_artist")
+                if (gatedByMediaTitles(id))
                     allowed = allowed && options["media_titles"].toBool();
                 if (id.startsWith("win_notifications_"))
                     allowed = allowed && options["notifications"].toBool();
@@ -1311,7 +1317,7 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
                 return false;
             if (id.startsWith("win_media_") && !options["media"].toBool())
                 return false;
-            if ((id == "win_media_title" || id == "win_media_artist") && !options["media_titles"].toBool())
+            if (gatedByMediaTitles(id) && !options["media_titles"].toBool())
                 return false;
             if (id.startsWith("win_notifications_") && !options["notifications"].toBool())
                 return false;

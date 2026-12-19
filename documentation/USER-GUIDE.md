@@ -382,7 +382,7 @@ Search text is cleared when WHAT starts. Use the **×** at the right of the sear
 | Network | Adapter connectivity, IPs, link speed, byte counters/rates, Wi-Fi SSID/signal when permitted by Windows |
 | Windows Security (optional) | Registered antivirus, firewall and automatic-update settings health; read-only, refreshed once a minute |
 | Events (optional) | System/Application critical/error counts over the last 24 hours, latest source/ID/time, optional message excerpt |
-| Media (optional) | Current system media session application/playback state, optional track title/artist |
+| Media (optional) | Current system media session application/playback state, optional track title/artist and album art |
 | Notifications (optional) | Current toast count, latest app/time, separately enabled title/body excerpt; Windows package/permission required |
 | App health | App uptime, client count, repeat connections, last snapshot queued, per-source health and console display state |
 
@@ -583,7 +583,7 @@ all groups default to off. Disabling Windows also blocks its commands.
 - Monitor: a button requests display sleep; input or another app may wake it.
 
 Media permission shares playback and volume state even if those individual
-sensors are unchecked. Titles and artist information still require the separate
+sensors are unchecked. Titles, artist information and album art still require the separate
 media-title privacy option. URL contents and pairing secrets are not logged.
 
 Commands require the existing authenticated TLS connection. They run on a

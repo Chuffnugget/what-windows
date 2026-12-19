@@ -6,7 +6,7 @@ OptionCheckBox {
     id: option
 
     ToolTip.text: ({
-        "media_titles": "Include track title and artist in media readings. Leave this off to keep listening details private.",
+        "media_titles": "Include track title, artist and album art in media readings. Leave this off to keep listening details private.",
         "window_titles": "Include the foreground window title. Titles may contain document names, browser pages or other private text.",
         "event_messages": "Include the text of collected Windows events. Messages may contain local paths or user information.",
         "notification_contents": "Include notification titles and message bodies in collected readings. Notifications can contain private messages.",

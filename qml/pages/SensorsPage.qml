@@ -236,6 +236,12 @@ ColumnLayout {
                 unit: row.unit || ""
             };
         }
+        if (row.kind === "image")
+            return {
+                // The value is a large Base64 payload; show a label, never the blob.
+                value: "Image",
+                unit: ""
+            };
         return {
             value: String(row.value) || "(empty)",
             unit: ""

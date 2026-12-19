@@ -66,7 +66,10 @@
 #include <QColorDialog>
 #include <QPushButton>
 #include <QToolButton>
+#include <QBuffer>
+#include <QImage>
 #include <QJsonDocument>
+#include <QPainter>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QNetworkProxy>
@@ -17835,6 +17838,16 @@ private slots:
         QVERIFY(!local.controlPermissions()["media"].toBool());
         QVERIFY(local.commandEpoch->load() > epoch);
         QVERIFY(!local.readingBrowserEnabled({{"id", "win_media_title"}, {"source", "windows"}}));
+        QVERIFY(!local.readingBrowserEnabled({{"id", "win_media_album_art"}, {"source", "windows"}}));
+        local.saveSources({{"media", true}, {"media_titles", false}});
+        QVERIFY(local.readingBrowserEnabled({{"id", "win_media_state"}, {"source", "windows"}}));
+        QVERIFY(!local.readingBrowserEnabled({{"id", "win_media_title"}, {"source", "windows"}}));
+        QVERIFY(!local.readingBrowserEnabled({{"id", "win_media_artist"}, {"source", "windows"}}));
+        QVERIFY(!local.readingBrowserEnabled({{"id", "win_media_album_art"}, {"source", "windows"}}));
+        local.saveSources({{"media_titles", true}});
+        QVERIFY(local.readingBrowserEnabled({{"id", "win_media_title"}, {"source", "windows"}}));
+        QVERIFY(local.readingBrowserEnabled({{"id", "win_media_artist"}, {"source", "windows"}}));
+        QVERIFY(local.readingBrowserEnabled({{"id", "win_media_album_art"}, {"source", "windows"}}));
         local.appendCommandStream(QString(100000, 'x'));
         QCOMPARE(local.commandStream().size(), 65536);
         local.clearCommandStream();
@@ -19408,7 +19421,8 @@ private slots:
                               for (auto value : rows) {
                                   const auto id = value.toObject()["id"].toString();
                                   QVERIFY(id.startsWith("win_media_"));
-                                  QVERIFY(id != "win_media_title" && id != "win_media_artist");
+                                  QVERIFY(id != "win_media_title" && id != "win_media_artist" &&
+                                          id != "win_media_album_art");
                               }
                               finished = true;
                           });
@@ -19428,7 +19442,7 @@ private slots:
 
     void privacyRevocationMasksCachedAndInFlightValues() {
         for (const auto id : {"win_foreground_title", "win_notifications_title", "win_notifications_body",
-                              "win_events_system_message", "win_media_title"}) {
+                              "win_events_system_message", "win_media_title", "win_media_album_art"}) {
             auto r = row(id, "PRIVATE FIXTURE", "text");
             c->mergeReadings("windows", {r});
             c->setSensorEnabled(id, true);
@@ -19436,6 +19450,53 @@ private slots:
             QVERIFY(find(id)["value"].isNull());
             QVERIFY(!QJsonDocument(c->snapshot()).toJson().contains("PRIVATE FIXTURE"));
         }
+    }
+
+    // Regression guard: win_media_album_art matches the win_media_ prefix but
+    // must never be mirrored into controls.values. A large Base64 string there
+    // would exceed the 512-character control-value limit and invalidate the
+    // whole controls frame for the integration.
+    void albumArtIsNeverMirroredIntoControlValues() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        local.setModuleEnabled("windows", true);
+        local.setControlPermission("media", true);
+        local.saveSources({{"media_titles", true}});
+        local.mediaClock.restart();
+        local.mergeReadings("windows",
+                            {row("win_media_album_art", QString(4096, 'A'), "image"),
+                             row("win_media_state", "Playing", "text")},
+                            7);
+        const auto values = local.controlState()["values"].toObject();
+        QVERIFY(!values.contains("win_media_album_art"));
+        QCOMPARE(values.value("win_media_state").toString(), QString("Playing"));
+    }
+
+    void encodeAlbumArtStaysWithinWireCaps() {
+        QImage image(2048, 1024, QImage::Format_ARGB32);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        painter.fillRect(image.rect(), QColor(30, 90, 160));
+        painter.setPen(Qt::white);
+        painter.drawRect(10, 10, 500, 300);
+        painter.end();
+        QBuffer source;
+        QVERIFY(source.open(QIODevice::WriteOnly));
+        QVERIFY(image.save(&source, "PNG"));
+        source.close();
+        const auto base64 = encodeAlbumArt(source.buffer());
+        QVERIFY(!base64.isEmpty());
+        QVERIFY(base64.size() <= 96 * 1024);
+        const auto jpeg = QByteArray::fromBase64(base64);
+        QVERIFY(jpeg.startsWith("\xff\xd8\xff"));
+        QImage decoded;
+        QVERIFY(decoded.loadFromData(jpeg));
+        QCOMPARE(decoded.width(), 512);
+        QCOMPARE(decoded.height(), 256);
+        // Undecodable and pathological inputs are rejected, not encoded.
+        QVERIFY(encodeAlbumArt("not an image").isEmpty());
+        QVERIFY(encodeAlbumArt(QByteArray(16 * 1024 * 1024 + 1, 'x')).isEmpty());
     }
 
     void browserFiltersCollapseAndFavourites() {
