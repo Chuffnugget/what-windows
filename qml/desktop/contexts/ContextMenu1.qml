@@ -136,6 +136,11 @@ Popup {
 
     function addEntry(entry, installation, entity) {
         const position = placeAtPointer ? worldPosition : undefined;
+        if (entry.kind === "HaLovelace") {
+            close();
+            board.openLovelace("import");
+            return;
+        }
         if (entry.kind === "HaEntity" && entity && installation) {
             board.addEntityWidget(installation, entity, position, true);
             close();

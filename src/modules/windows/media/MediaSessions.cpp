@@ -1,10 +1,9 @@
 #include "MediaSessions.h"
 #include <QBuffer>
 #include <QCryptographicHash>
-#include <QHash>
 #include <QImage>
+#include <QImageReader>
 #include <QJsonDocument>
-#include <QMutex>
 #include <QScopeGuard>
 #include <windows.h>
 #include <winrt/Windows.Foundation.h>
@@ -15,7 +14,6 @@
 #include <winrt/Windows.Storage.Streams.h>
 #include <algorithm>
 #include <chrono>
-#include <functional>
 
 namespace {
 using namespace winrt;
@@ -29,7 +27,7 @@ constexpr int kAlbumArtMaxEdge = 512;
 constexpr int kAlbumArtFallbackEdge = 384;
 constexpr qint64 kAlbumArtMaxBase64 = 96 * 1024;
 constexpr qint64 kAlbumArtMaxInput = 16 * 1024 * 1024;
-constexpr int kAlbumArtCacheLimit = 32;
+constexpr qint64 kAlbumArtMaxPixels = 4096 * 4096;
 
 template <class Operation> auto awaitMedia(Operation operation) {
     if (operation.wait_for(std::chrono::seconds(2)) != Windows::Foundation::AsyncStatus::Completed) {
@@ -71,76 +69,99 @@ QByteArray encodeJpeg(const QImage &image, int quality) {
     return buffer;
 }
 
-// Cached encoded art per track, keyed by a hash of the source app plus
-// title and artist (the same title from different apps can carry different
-// art). The media worker re-runs about every 15 seconds; without this cache
-// the same thumbnail would be decoded and re-encoded on every cycle. Empty
-// results are never cached: a null thumbnail is usually transient (the first
-// poll after a track change often lands before the app has loaded its art),
-// and re-fetching is nearly free — a null reference costs one OpenReadAsync.
-QHash<QByteArray, QByteArray> &albumArtCache() {
-    static QHash<QByteArray, QByteArray> cache;
-    return cache;
-}
-QMutex &albumArtCacheMutex() {
-    static QMutex mutex;
-    return mutex;
-}
-
-QByteArray cachedAlbumArt(const QByteArray &key, const std::function<QByteArray()> &fetch) {
-    {
-        QMutexLocker lock(&albumArtCacheMutex());
-        const auto it = albumArtCache().constFind(key);
-        if (it != albumArtCache().constEnd())
-            return it.value();
-    }
-    const auto value = fetch();
-    if (value.isEmpty())
-        return value;
-    QMutexLocker lock(&albumArtCacheMutex());
-    auto &cache = albumArtCache();
-    if (cache.size() >= kAlbumArtCacheLimit)
-        cache.clear();
-    cache.insert(key, value);
-    return value;
-}
-
 QByteArray fetchAlbumArt(const GlobalSystemMediaTransportControlsSessionMediaProperties &properties) {
     using namespace Windows::Storage::Streams;
     const auto reference = properties.Thumbnail();
     if (!reference)
         return {};
     const auto stream = awaitMedia(reference.OpenReadAsync());
+    if (!stream)
+        return {};
     const auto size = stream.Size();
     if (size == 0 || size > kAlbumArtMaxInput)
         return {};
     const auto count = static_cast<uint32_t>(size);
     auto buffer = Buffer(count);
     const auto input = stream.GetInputStreamAt(0);
-    const auto read = awaitMedia(input.ReadAsync(buffer, count, InputStreamOptions::None));
-    const auto length = read.Length();
-    if (length == 0)
+    if (!input)
         return {};
-    return QByteArray(reinterpret_cast<const char *>(read.data()), static_cast<int>(length));
+    const auto read = awaitMedia(input.ReadAsync(buffer, count, InputStreamOptions::None));
+    if (!read || read.Length() != count)
+        return {};
+    return QByteArray(reinterpret_cast<const char *>(read.data()), static_cast<int>(count));
+}
+
+void appendMediaDetails(JsonArray &rows, const GlobalSystemMediaTransportControlsSession &session,
+                        AlbumArtCache &cache) {
+    auto title = JsonValue::CreateNullValue();
+    auto artist = JsonValue::CreateNullValue();
+    QByteArray thumbnail;
+    if (session) {
+        try {
+            const auto properties = awaitMedia(session.TryGetMediaPropertiesAsync());
+            if (properties) {
+                title = text(properties.Title());
+                artist = text(properties.Artist());
+                thumbnail = fetchAlbumArt(properties);
+            }
+        } catch (const hresult_error &) {
+            // A session closing mid-read or a thumbnail timeout must leave
+            // playback controls and any metadata already read intact.
+        }
+    }
+    add(rows, L"win_media_title", L"Media", L"Track title", title);
+    add(rows, L"win_media_artist", L"Media", L"Artist", artist);
+    const auto art = cache.update(thumbnail);
+    add(rows, L"win_media_album_art", L"Media", L"Album art",
+        art.isEmpty() ? JsonValue::CreateNullValue()
+                      : JsonValue::CreateStringValue(QString::fromLatin1(art).toStdWString()),
+        L"image");
 }
 } // namespace
+
+QByteArray AlbumArtCache::update(const QByteArray &thumbnail) {
+    if (thumbnail.isEmpty() || thumbnail.size() > kAlbumArtMaxInput) {
+        digest.clear();
+        encoded.clear();
+        return {};
+    }
+    // Radio and browser sessions can change the picture without changing any
+    // track metadata. Sample the stream on each media poll, then skip decoding
+    // unchanged bytes. A missing or malformed cover never returns the old one.
+    const auto current = QCryptographicHash::hash(thumbnail, QCryptographicHash::Sha256);
+    if (current != digest) {
+        encoded = encodeAlbumArt(thumbnail);
+        digest = current;
+    }
+    return encoded;
+}
 
 QByteArray encodeAlbumArt(const QByteArray &imageData) {
     if (imageData.isEmpty() || imageData.size() > kAlbumArtMaxInput)
         return {};
-    QImage image;
-    if (!image.loadFromData(imageData) || image.isNull())
+    QBuffer source;
+    source.setData(imageData);
+    if (!source.open(QIODevice::ReadOnly))
+        return {};
+    QImageReader reader(&source);
+    if (!QList<QByteArray>{"png", "jpeg", "jpg", "webp", "gif", "bmp"}.contains(reader.format()))
+        return {};
+    const auto size = reader.size();
+    if (size.isEmpty() || qint64(size.width()) * size.height() > kAlbumArtMaxPixels)
+        return {};
+    if (size.width() > kAlbumArtMaxEdge || size.height() > kAlbumArtMaxEdge)
+        reader.setScaledSize(size.scaled(kAlbumArtMaxEdge, kAlbumArtMaxEdge, Qt::KeepAspectRatio));
+    QImage image = reader.read();
+    if (image.isNull())
         return {};
     // JPEG has no alpha channel; flatten so transparent pixels cannot encode
     // as artifacts.
     image = image.convertToFormat(QImage::Format_RGB32);
-    if (image.width() > kAlbumArtMaxEdge || image.height() > kAlbumArtMaxEdge)
-        image = image.scaled(kAlbumArtMaxEdge, kAlbumArtMaxEdge, Qt::KeepAspectRatio, Qt::SmoothTransformation);
     // A photo-like image that still exceeds the cap at the lowest quality on
     // the 512 px edge gets one more chance at a smaller edge before giving up.
     for (const int edge : {kAlbumArtMaxEdge, kAlbumArtFallbackEdge}) {
         QImage candidate = image;
-        if (edge != kAlbumArtMaxEdge)
+        if (image.width() > edge || image.height() > edge)
             candidate = candidate.scaled(edge, edge, Qt::KeepAspectRatio, Qt::SmoothTransformation);
         for (const int quality : {85, 70, 55, 40}) {
             const auto jpeg = encodeJpeg(candidate, quality);
@@ -155,6 +176,10 @@ QByteArray encodeAlbumArt(const QByteArray &imageData) {
 }
 
 QJsonArray readMediaSessions(bool includeTitles) {
+    // Each Controller owns a dedicated long-lived media worker.
+    thread_local AlbumArtCache cache;
+    if (!includeTitles)
+        cache.update({});
     // All WinRT objects are released before this worker's COM apartment closes.
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     const auto cleanup = qScopeGuard([] { winrt::uninit_apartment(); });
@@ -234,42 +259,10 @@ QJsonArray readMediaSessions(bool includeTitles) {
                          : repeat.Value() == MediaPlaybackAutoRepeatMode::Track         ? L"one"
                                                                                         : L"all"));
             }
-            if (includeTitles) {
-                if (session) {
-                    auto properties = awaitMedia(session.TryGetMediaPropertiesAsync());
-                    const auto title = properties.Title();
-                    const auto artist = properties.Artist();
-                    add(rows, L"win_media_title", L"Media", L"Track title", text(title));
-                    add(rows, L"win_media_artist", L"Media", L"Artist", text(artist));
-                    // Album art gets its own failure domain: a broken or slow
-                    // thumbnail must not reset the other readings through the
-                    // catch below. The Base64 value bypasses text(), which
-                    // truncates at 255 characters.
-                    QByteArray art;
-                    try {
-                        const auto key = QCryptographicHash::hash(
-                            (QString::fromStdWString(std::wstring(session.SourceAppUserModelId())) +
-                             QChar(0x1f) + QString::fromStdWString(std::wstring(title)) + QChar(0x1f) +
-                             QString::fromStdWString(std::wstring(artist)))
-                                .toUtf8(),
-                            QCryptographicHash::Sha256);
-                        art = cachedAlbumArt(key, [&properties] { return encodeAlbumArt(fetchAlbumArt(properties)); });
-                    } catch (hresult_error const &) {
-                        // Transient thumbnail failure: emit no art this cycle
-                        // and retry on the next one. Not cached, by design.
-                    }
-                    add(rows, L"win_media_album_art", L"Media", L"Album art",
-                        art.isEmpty() ? JsonValue::CreateNullValue()
-                                      : JsonValue::CreateStringValue(QString::fromLatin1(art).toStdWString()),
-                        L"image");
-                } else {
-                    add(rows, L"win_media_title", L"Media", L"Track title", JsonValue::CreateNullValue());
-                    add(rows, L"win_media_artist", L"Media", L"Artist", JsonValue::CreateNullValue());
-                    add(rows, L"win_media_album_art", L"Media", L"Album art", JsonValue::CreateNullValue(),
-                        L"image");
-                }
-            }
+            if (includeTitles)
+                appendMediaDetails(rows, session, cache);
         } catch (hresult_error const &) {
+            cache.update({});
             rows = JsonArray{};
             add(rows, L"win_media_status", L"Media", L"Collection status",
                 text(L"Media API unavailable or access denied"));

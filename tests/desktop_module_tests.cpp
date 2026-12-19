@@ -1,6 +1,7 @@
 #include "modules/desktop/WhatDesktop.h"
 #include "modules/desktop/DesktopBackend.h"
 #include "modules/desktop/DesktopArchive.h"
+#include "modules/desktop/DesktopLovelace.h"
 #include "modules/desktop/DesktopWindowPlacement.h"
 #include <QApplication>
 #include <QDir>
@@ -23,6 +24,13 @@
 #include <QtTest>
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include "modules/haweb/GlobalHotkey.h"
+
+static bool stackedAbove(HWND top, HWND bottom) {
+    for (auto hwnd = GetWindow(top, GW_HWNDNEXT); hwnd; hwnd = GetWindow(hwnd, GW_HWNDNEXT))
+        if (hwnd == bottom) return true;
+    return false;
+}
 #endif
 
 class DesktopModuleTests : public QObject {
@@ -36,6 +44,98 @@ private slots:
             QFontDatabase::addApplicationFont(fonts + name);
 #endif
     }
+    void lovelacePreservesDashboardAndCardFields() {
+        QString error = "previous failure";
+        const auto dashboard = DesktopLovelace::parse(R"yaml(
+title: Upstairs
+views:
+  - type: sections
+    badges: [sensor.hall]
+    sections:
+      - type: grid
+        cards:
+          - type: tile
+            entity: light.desk
+            features: [{type: light-brightness}]
+          - type: custom:example
+            settings: [on, off, true, 'true', 001, "3", 2.5, null]
+            content: |-
+              Line one
+              {{ states('sensor.desk') }}
+  - cards:
+      - type: vertical-stack
+        cards:
+          - type: conditional
+            conditions: [{entity: light.desk, state: on}]
+            card: {type: button, entity: light.desk, tap_action: {action: toggle}}
+      - type: entities
+        entities:
+          - type: conditional
+            conditions: [{entity: light.desk, state: off}]
+            row: {entity: sensor.power}
+    header: {card: {type: markdown, content: Hello}}
+    footer: {card: {type: button, entity: light.desk}}
+)yaml", error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        const auto views = dashboard.value("views").toArray();
+        QCOMPARE(views.size(), 2);
+        const auto cards = views.first().toObject().value("sections").toArray().first().toObject().value("cards").toArray();
+        QCOMPARE(cards.size(), 2);
+        const auto custom = cards.last().toObject();
+        const QJsonArray settings{"on", "off", true, "true", "001", "3", 2.5, QJsonValue::Null};
+        QCOMPARE(custom.value("settings").toArray(), settings);
+        QCOMPARE(custom.value("content").toString(), QString("Line one\n{{ states('sensor.desk') }}"));
+        QCOMPARE(DesktopLovelace::warnings(dashboard).size(), 1);
+        for (const auto &doc : {dashboard, custom, cards.first().toObject()}) {
+            const auto encoded = DesktopLovelace::encode(doc);
+            QVERIFY(!encoded.isEmpty());
+            const auto result = DesktopLovelace::parse(encoded, error);
+            QVERIFY2(error.isEmpty(), qPrintable(error));
+            QCOMPARE(result, doc);
+        }
+        const auto button = DesktopLovelace::parse("type: button\ntap_action: {action: fire-dom-event}", error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        QVERIFY(!DesktopLovelace::warnings(button).isEmpty());
+        QVERIFY(!button.contains("views"));
+        QCOMPARE(DesktopLovelace::parse("views: []", error).value("views"), QJsonValue(QJsonArray{}));
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+    }
+
+    void lovelaceRejectsMalformedAndUnsafeInput() {
+        const QList<QByteArray> invalid{
+            "", "- type: button", "views: {}", "views: [null]", "views: [{sections: [42]}]",
+            "views: [{cards: {}}]", "type: tile", "type: vertical-stack\ncards: [42]",
+            "type: conditional\nconditions: []", "type: entities\nentities: sensor.pc",
+            "type: entities\nentities: [{type: grid, cards: []}]",
+            "views: [{header: {card: 42}}]", "views: [{badges: [null]}]",
+            "type: button\ntype: tile", "type: button\nextra: {on: 1, 'on': 2}",
+            "type: button\nname: !secret example", "type: button\nextra: !include data.yaml",
+            "type: button\nextra: &x [*x]", "type: button\n---\ntype: button",
+            "type: button\nextra: {__proto__: {}}", "type: button\nextra: [{constructor: false}]",
+            "type: button\nextra: {<<: {}}", "type: button\nname: \"\\0\"", "type: button\nname: \xff",
+            "type: button\nextra: " + QByteArray(40, '[') + "1" + QByteArray(40, ']'),
+            "type: button\nname: " + QByteArray(2 * 1024 * 1024, 'a'),
+        };
+        QString error;
+        for (const auto &bytes : invalid) {
+            error.clear();
+            QVERIFY2(DesktopLovelace::parse(bytes, error).isEmpty(), bytes.left(96).constData());
+            QVERIFY2(!error.isEmpty(), bytes.left(96).constData());
+        }
+        QJsonArray cards;
+        const QJsonObject button{{"type", "button"}};
+        for (int i = 0; i < DesktopArchive::maximumWidgets; ++i) cards.append(button);
+        const QJsonObject dashboard{{"views", QJsonArray{QJsonObject{{"cards", cards}}}}};
+        QVERIFY2(DesktopLovelace::validate(dashboard, error), qPrintable(error));
+        const QJsonObject oversized{{"type", "grid"}, {"cards", cards}}; // The enclosing grid is also a card.
+        QVERIFY(!DesktopLovelace::validate(oversized, error));
+        QVERIFY(DesktopLovelace::encode(oversized).isEmpty());
+        QJsonArray rows;
+        for (int i = 0; i < DesktopArchive::maximumWidgets; ++i) rows.append("sensor.power");
+        QVERIFY(!DesktopLovelace::validate({{"type", "entities"}, {"entities", rows}}, error));
+        QVERIFY(!DesktopLovelace::validate({{"type", "button"}, {"extra", QJsonObject{{"prototype", true}}}}, error));
+    }
+
     void widgetDetailsQueuePerHomeAndRetryOnlyBusyReads() {
         DesktopHomeAssistant bridge;
         const QVariantMap home{{"id", "home"}, {"enabled", true}};
@@ -686,6 +786,29 @@ private slots:
         QCOMPARE(module.window(), canvas);
     }
 
+    void desktopShortcutSettings() {
+        QTemporaryDir dir;
+        QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
+        {
+            WhatDesktop module(settings, dir.path(), true);
+            QCOMPARE(module.hotkey(), "Ctrl+Alt+D");
+            for (const auto &invalid : {"D", "Shift+Q", "Ctrl+A, Ctrl+B", "Ctrl+Escape", "Meta+F25"}) {
+                QVERIFY(!module.setHotkey(invalid));
+                QVERIFY(!module.hotkeyError().isEmpty());
+                QCOMPARE(module.hotkey(), "Ctrl+Alt+D");
+            }
+            QVERIFY(module.setHotkey("  Alt+Ctrl+j  "));
+            QCOMPARE(module.hotkey(), "Ctrl+Alt+J");
+            QVERIFY(module.hotkeyError().isEmpty());
+            QVERIFY(!module.running());
+        }
+        WhatDesktop restored(settings, dir.path(), true);
+        QCOMPARE(restored.hotkey(), "Ctrl+Alt+J");
+        QVERIFY(restored.setHotkey("  "));
+        QVERIFY(restored.hotkey().isEmpty());
+        QCOMPARE(settings.value("modules/desktop/hotkey", "missing").toString(), QString(""));
+    }
+
     void nativeDesktopFocusAndTaskbar() {
 #ifdef Q_OS_WIN
         if (QGuiApplication::platformName() != "windows") QSKIP("Requires the native Windows platform");
@@ -694,9 +817,20 @@ private slots:
         QQuickWindow window;
         DesktopWindowPlacement placement;
         placement.setMainWindow(&window);
-        placement.stickyFullscreen();
+        placement.stickyFullscreen(false);
         QTRY_VERIFY(window.isVisible());
         const auto hwnd = reinterpret_cast<HWND>(window.winId());
+        const auto other = reinterpret_cast<HWND>(main.winId());
+        QVERIFY(!placement.raised());
+        QTRY_VERIFY(stackedAbove(other, hwnd));
+        // Focus and a synchronous z-order request from widget interaction
+        // must not promote the pinned canvas, even for one frame.
+        window.requestActivate();
+        QTRY_COMPARE(GetFocus(), hwnd);
+        window.raise();
+        QVERIFY(stackedAbove(other, hwnd));
+        QCoreApplication::processEvents();
+        QVERIFY(stackedAbove(other, hwnd));
         QCOMPARE(window.geometry(), window.screen()->availableGeometry());
         const auto checkFocus = [&] {
             const auto canvas = reinterpret_cast<HWND>(window.winId());
@@ -710,12 +844,37 @@ private slots:
             QTRY_COMPARE(GetFocus(), canvas);
             // Both test windows share a thread. Check their actual stacking
             // order even on a test desktop that does not own system foreground.
-            auto below = GetWindow(canvas, GW_HWNDNEXT);
-            while (below && below != reinterpret_cast<HWND>(main.winId()))
-                below = GetWindow(below, GW_HWNDNEXT);
-            QCOMPARE(below, reinterpret_cast<HWND>(main.winId()));
+            QTRY_VERIFY(stackedAbove(canvas, other));
         };
         checkFocus();
+        QVERIFY(placement.raised());
+        // A dialog owned by the canvas isn't a switch to another app.
+        QWindow dialog;
+        dialog.setTransientParent(&window);
+        dialog.show();
+        dialog.requestActivate();
+        QTRY_COMPARE(GetFocus(), reinterpret_cast<HWND>(dialog.winId()));
+        QCoreApplication::processEvents();
+        QVERIFY(placement.raised());
+        QVERIFY(stackedAbove(hwnd, other));
+        dialog.hide();
+        placement.bringToFront();
+        placement.dismiss();
+        QTRY_COMPARE(GetFocus(), other);
+        QTRY_VERIFY(stackedAbove(other, hwnd));
+        QVERIFY(!placement.raised());
+        checkFocus();
+        QWindow third;
+        third.show();
+        third.requestActivate();
+        const auto thirdHandle = reinterpret_cast<HWND>(third.winId());
+        QTRY_COMPARE(GetFocus(), thirdHandle);
+        // Activation is synchronous here, placement runs on the queued notification.
+        QTRY_VERIFY(stackedAbove(other, hwnd));
+        QVERIFY(!placement.raised());
+        QVERIFY(stackedAbove(thirdHandle, hwnd));
+        QCOMPARE(GetFocus(), thirdHandle);
+        third.hide();
         placement.minimize();
         QTRY_COMPARE(window.visibility(), QWindow::Minimized);
         placement.bringToFront();
@@ -724,13 +883,187 @@ private slots:
         QCOMPARE(window.geometry(), window.screen()->availableGeometry());
         placement.showNormal();
         QTRY_COMPARE(window.visibility(), QWindow::Windowed);
+        QVERIFY(!placement.raised());
         QVERIFY(!(window.flags() & Qt::FramelessWindowHint));
         checkFocus();
         placement.stickyFullscreen();
         QVERIFY(window.flags() & Qt::FramelessWindowHint);
         checkFocus();
+
+        // The private desktop has no Explorer. Exercise its placement branch
+        // with a local shell stand-in, without sending Win+D to the user's PC.
+        if (qEnvironmentVariableIsSet("WHAT_TEST_DESKTOP")) {
+            placement.dismiss();
+            QWindow shell;
+            shell.show();
+            const auto wallpaper = reinterpret_cast<HWND>(shell.winId());
+            WNDCLASSW viewClass{};
+            viewClass.lpfnWndProc = DefWindowProcW;
+            viewClass.hInstance = GetModuleHandleW(nullptr);
+            viewClass.lpszClassName = L"SHELLDLL_DefView";
+            const auto atom = RegisterClassW(&viewClass);
+            QVERIFY(atom);
+            const auto unregister = qScopeGuard([&] { UnregisterClassW(MAKEINTATOM(atom), viewClass.hInstance); });
+            const auto child = CreateWindowExW(0, MAKEINTATOM(atom), L"", WS_CHILD, 0, 0, 1, 1, wallpaper,
+                                               nullptr, viewClass.hInstance, nullptr);
+            QVERIFY(child);
+            const auto destroy = qScopeGuard([&] { DestroyWindow(child); });
+            shell.lower();
+            main.requestActivate();
+            QTRY_COMPARE(GetFocus(), other);
+            placement.stickyFullscreen(false);
+            QTRY_VERIFY(stackedAbove(other, hwnd) && stackedAbove(hwnd, wallpaper));
+            shell.raise();
+            shell.requestActivate();
+            QTRY_COMPARE(GetFocus(), wallpaper);
+            QTRY_VERIFY(stackedAbove(hwnd, wallpaper));
+            QCOMPARE(GetFocus(), wallpaper);
+            shell.lower();
+            main.requestActivate();
+            QTRY_COMPARE(GetFocus(), other);
+            QTRY_VERIFY(stackedAbove(other, hwnd) && stackedAbove(hwnd, wallpaper));
+            window.requestActivate();
+            QTRY_COMPARE(GetFocus(), hwnd);
+            window.raise();
+            QVERIFY(stackedAbove(other, hwnd) && stackedAbove(hwnd, wallpaper));
+        }
 #else
         QSKIP("Windows desktop placement");
+#endif
+    }
+
+    void nativeDesktopOpenStaysPinned() {
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName() != "windows") QSKIP("Requires the native Windows platform");
+        QTest::failOnWarning(QRegularExpression("WhatDesktopLogo\\.qml.*TypeError"));
+        QTemporaryDir dir;
+        QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
+        settings.setValue("modules/desktop/enabled", true);
+        settings.setValue("modules/desktop/hotkey", "");
+        WhatDesktop module(settings, dir.path(), false);
+        QWindow rear, front;
+        rear.show();
+        front.show();
+        front.requestActivate();
+        const auto backApp = reinterpret_cast<HWND>(rear.winId());
+        const auto activeApp = reinterpret_cast<HWND>(front.winId());
+        QTRY_COMPARE(GetFocus(), activeApp);
+        QVERIFY(module.open());
+        auto *window = module.window();
+        QVERIFY(window);
+        const auto canvas = reinterpret_cast<HWND>(window->winId());
+        const auto checkPinned = [&](const char *stage) {
+            QCOMPARE(module.window(), window);
+            QCOMPARE(window->visibility(), QWindow::Windowed);
+            QVERIFY(window->flags() & Qt::FramelessWindowHint);
+            QVERIFY(stackedAbove(activeApp, canvas));
+            QVERIFY(stackedAbove(backApp, canvas));
+            QVERIFY2(GetFocus() == activeApp, qPrintable(QString("%1 focused %2").arg(stage,
+                GetFocus() == canvas ? "Desktop" : GetFocus() == backApp ? "background app" : "another window")));
+        };
+        checkPinned("first open");
+        QTRY_VERIFY_WITH_TIMEOUT(!window->property("introRunning").toBool(), 8000);
+        checkPinned("after intro");
+        QVERIFY(module.open(false));
+        checkPinned("re-open");
+        module.minimise();
+        QTRY_COMPARE(window->visibility(), QWindow::Minimized);
+        QTRY_COMPARE(GetFocus(), activeApp);
+        QVERIFY(module.open());
+        checkPinned("restore");
+        module.performIconAction("toggle");
+        QTRY_COMPARE(window->visibility(), QWindow::Minimized);
+        QTRY_COMPARE(GetFocus(), activeApp);
+        module.performIconAction("toggle");
+        checkPinned("toggle");
+        module.performIconAction("front");
+        QTRY_COMPARE(GetFocus(), canvas);
+        QVERIFY(stackedAbove(canvas, activeApp));
+        QVERIFY(module.open());
+        checkPinned("dismiss overlay");
+        QVERIFY(module.open(true));
+        QTRY_COMPARE(GetFocus(), canvas);
+        QVERIFY(!(window->flags() & Qt::FramelessWindowHint));
+        front.requestActivate();
+        QTRY_COMPARE(GetFocus(), activeApp);
+        QVERIFY(module.open(false));
+        checkPinned("return to pinned mode");
+#else
+        QSKIP("Windows desktop placement");
+#endif
+    }
+
+    void nativeDesktopShortcut() {
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName() != "windows") QSKIP("Requires the native Windows platform");
+        QTest::failOnWarning(QRegularExpression("WhatDesktopLogo\\.qml.*TypeError"));
+        QTemporaryDir dir;
+        QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
+        settings.setValue("modules/desktop/enabled", true);
+        // Windows shares global shortcuts across private desktops. Reserve
+        // one trio per concurrent run using its deliberately occupied key.
+        constexpr UINT modifiers = MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT;
+        int first = 13;
+        while (first <= 22 && !RegisterHotKey(nullptr, 0x5752, modifiers, VK_F1 + first - 1))
+            first += 3;
+        QVERIFY(first <= 22);
+        const auto release = qScopeGuard([] { UnregisterHotKey(nullptr, 0x5752); });
+        const auto shortcut = [first](int n) { return QString("Ctrl+Alt+Shift+F%1").arg(first + n); };
+        settings.setValue("modules/desktop/hotkey", shortcut(1));
+        WhatDesktop module(settings, dir.path(), false);
+        QVERIFY2(module.hotkeyError().isEmpty(), qPrintable(module.hotkeyError()));
+        QVERIFY(!module.setHotkey(shortcut(0)));
+        QVERIFY(!module.hotkeyError().isEmpty());
+        QCOMPARE(module.hotkey(), shortcut(1));
+        QWindow main;
+        main.show();
+        main.requestActivate();
+        const auto other = reinterpret_cast<HWND>(main.winId());
+        QTRY_COMPARE(GetFocus(), other);
+        QVERIFY(!module.running());
+        const auto fire = [](int id) { return PostThreadMessage(GetCurrentThreadId(), WM_HOTKEY, id, 0); };
+        QVERIFY(fire(GlobalHotkey::desktop));
+        QTRY_VERIFY(module.running());
+        auto *window = module.window();
+        const auto canvas = reinterpret_cast<HWND>(window->winId());
+        QTRY_VERIFY_WITH_TIMEOUT(!window->property("introRunning").toBool(), 8000);
+        QTRY_COMPARE(GetFocus(), canvas);
+        QVERIFY(stackedAbove(canvas, other));
+        QVERIFY(fire(GlobalHotkey::desktop));
+        QTRY_COMPARE(GetFocus(), other);
+        QTRY_VERIFY(stackedAbove(other, canvas));
+        QVERIFY(module.setHotkey(shortcut(2)));
+        QVERIFY(module.hotkeyError().isEmpty());
+        QVERIFY(fire(GlobalHotkey::desktopAlternate));
+        QTRY_COMPARE(GetFocus(), canvas);
+        QCOMPARE(module.window(), window);
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_COMPARE(GetFocus(), other);
+        QVERIFY(stackedAbove(other, canvas));
+        QVERIFY(window->isVisible());
+        module.minimise();
+        QTRY_COMPARE(window->visibility(), QWindow::Minimized);
+        QTRY_COMPARE(GetFocus(), other);
+        QVERIFY(fire(GlobalHotkey::desktopAlternate));
+        QTRY_COMPARE(GetFocus(), canvas);
+        QVERIFY(fire(GlobalHotkey::desktopAlternate));
+        QTRY_COMPARE(GetFocus(), other);
+        QVERIFY(module.open(true));
+        QTRY_COMPARE(GetFocus(), canvas);
+        QVERIFY(fire(GlobalHotkey::desktopAlternate));
+        QTRY_COMPARE(window->visibility(), QWindow::Minimized);
+        QVERIFY(fire(GlobalHotkey::desktopAlternate));
+        QTRY_COMPARE(window->visibility(), QWindow::Windowed);
+        QVERIFY(!(window->flags() & Qt::FramelessWindowHint));
+        module.setEnabled(false);
+        QVERIFY(!module.running());
+        QVERIFY(RegisterHotKey(nullptr, 0x5753, modifiers, VK_F1 + first + 1));
+        UnregisterHotKey(nullptr, 0x5753);
+        QVERIFY(fire(GlobalHotkey::desktopAlternate));
+        QCoreApplication::processEvents();
+        QVERIFY(!module.running());
+#else
+        QSKIP("Windows global shortcut");
 #endif
     }
 };

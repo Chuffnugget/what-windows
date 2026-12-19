@@ -4,6 +4,8 @@ import QtQuick.Controls.Basic
 import "widgets"
 import "contexts"
 import "controls"
+import "lovelace"
+import "lovelace/Editor.js" as LovelaceEditorLogic
 import "BoardLayout.js" as BoardLayout
 import "widgets/homeassistant/Bindings.js" as EntityBindings
 import "TemplateFields.js" as Templates
@@ -12,6 +14,88 @@ Item {
     id: board
     objectName: "widgetBoard"
     signal widgetLimitReached(string message)
+    signal lovelaceRequested(string mode, string widgetId, var path)
+    // A responsive profile uses one saved widget for backup and home remapping.
+    // It never enters the freeform model or creates a second set of subscriptions.
+    property var dashboardWidget: null
+    readonly property bool isDashboard: dashboardWidget !== null
+    readonly property var dashboardSettings: dashboardWidget?.settings || ({})
+    readonly property var dashboardData: isDashboard
+        ? backendManager.parseLovelaceYaml(dashboardSettings.lovelaceYaml || "") : null
+    readonly property int dashboardView: dashboardLoader.item?.viewIndex ?? 0
+    function openLovelace(mode, widgetId, path) {
+        if (!profileReady || exiting || _applyingProfile || _exitRunning) return;
+        if (isDashboard && (mode === "edit" || mode === "append") && dashboardView < 0) {
+            mode = "dashboard";
+            path = [];
+        }
+        ctx.close();
+        closeWidgetContextMenu();
+        inspectorOpen = false;
+        lovelaceRequested(mode || (isDashboard ? "dashboard" : "import"), widgetId || "", path || []);
+    }
+    function lovelaceSettings(id) {
+        if (!id) return dashboardSettings;
+        const index = indexForWidgetId(id);
+        if (index < 0) return null;
+        const widget = cardsModel.get(index);
+        return widget.kind === "HaLovelace" && !widget.removing ? widget.settings : null;
+    }
+    function saveLovelace(profile, mode, id, original, yaml, installationId, newName, dashboardPath = "") {
+        if (!profileReady || exiting || _applyingProfile || _exitRunning ||
+                profile !== _activeProfileName || profile !== currentProfileName())
+            return qsTr("The profile changed. Reopen the editor and try again.");
+        const site = backendManager.homeAssistant.installations.find(home => home.id === installationId);
+        if (installationId && !site) return qsTr("Choose a paired Home Assistant installation.");
+        const settings = {lovelaceYaml: yaml, display: site
+            ? {installationId: site.id, installationName: site.name} : {reviewRequired: true}};
+        const parsed = backendManager.parseLovelaceYaml(yaml);
+        if (parsed.error) return parsed.error;
+        const dashboard = parsed.document.views instanceof Array;
+        if (mode !== "import") {
+            const current = lovelaceSettings(id);
+            if (!current || original !== (current.lovelaceYaml || "") || dashboard !== (!id && isDashboard))
+                return qsTr("The layout changed. Reopen the editor before saving.");
+            if (mode === "edit" || mode === "append") {
+                if ((current.display?.installationId || "") !== installationId)
+                    return qsTr("Choose an entity from this dashboard’s home.");
+                // Editing one card cannot approve the entire dashboard or
+                // change the home selected for the other cards.
+                settings.display = current.display || {reviewRequired: true};
+                dashboardPath = typeof current.dashboardPath === "string" ? current.dashboardPath : "";
+            } else if (!site && !current.display?.installationId) {
+                settings.display = Object.assign({}, current.display, {reviewRequired: true});
+            }
+        }
+        if (!dashboard) {
+            if (isDashboard) return qsTr("Use Add card to place a card in this view.");
+            const key = id || addWidget("HaLovelace", undefined, undefined, undefined, false);
+            if (!key || !patchWidgetSettings(key, settings)) return qsTr("Could not add this card to the grid.");
+            if (!id) selectWidget(key);
+            return "";
+        }
+        settings.dashboard = true;
+        if (dashboardPath.trim()) {
+            settings.dashboardPath = LovelaceEditorLogic.dashboardPath(dashboardPath);
+            if (!settings.dashboardPath) return qsTr("Enter the dashboard path only, for example /dashboard-home.");
+        }
+        if (mode !== "import") {
+            dashboardWidget = Object.assign({}, dashboardWidget, {settings: settings});
+            scheduleAutoSave("lovelace");
+            return "";
+        }
+        const name = backendManager.sanitizeProfileName(newName);
+        if (!newName.trim() || backendManager.listProfiles().includes(name))
+            return qsTr("Choose a new profile name. Existing profiles are never replaced.");
+        const widget = {idKey: _newIdKey(), kind: "HaLovelace", title: "Lovelace",
+                        posX: 0, posY: 0, w: 400, h: 280, settings: settings};
+        if (!flushAutoSave() || !backendManager.saveProfile(name, {
+                profile: {name: name, version: 1}, settings: captureProfileSettings(), widgets: [widget]}))
+            return backendManager.lastError || qsTr("Could not save the dashboard.");
+        if (!backendManager.saveSetting("profile.current", name))
+            return qsTr("Profile saved. Open it from Profiles.");
+        return "";
+    }
     anchors.fill: parent
     focus: true
     clip: true
@@ -1115,9 +1199,11 @@ Item {
         cancelLinkPick();
     }
 
-    Keys.onEscapePressed: {
+    Keys.onEscapePressed: event => {
         if (linkPicking)
             cancelLinkPick();
+        else
+            event.accepted = false;
     }
 
     // ---- profile switching trigger ----
@@ -1385,6 +1471,7 @@ Item {
     }
 
     function getWidgetsSnapshot(forLayout = false) {
+        if (isDashboard) return forLayout ? [] : [dashboardWidget];
         const out = [];
         for (let i = 0; i < cardsModel.count; i++) {
             const m = cardsModel.get(i);
@@ -1588,7 +1675,10 @@ Item {
         applyDefaultView();
 
         const w = (p.widgets !== undefined ? p.widgets : null);
-        if (w && _listLen(w) > 0)
+        const only = w && _listLen(w) === 1 ? w[0] : null;
+        dashboardWidget = only?.kind === "HaLovelace" && only.settings?.dashboard === true ? only : null;
+        if (isDashboard) inspectorOpen = false;
+        if (!isDashboard && w && _listLen(w) > 0)
             applyWidgetsSnapshot(w, true, p.widgetState);
         else
             cardsModel.clear();
@@ -1686,6 +1776,10 @@ Item {
     function showWidgetMenu(anchor) {
         if (exiting || !profileReady)
             return;
+        if (isDashboard) {
+            openLovelace("append");
+            return;
+        }
         cancelZoom();
         if (ctx.visible && !ctx.placeAtPointer) {
             ctx.close();
@@ -1738,6 +1832,25 @@ Item {
             return "";
         // Sensor Browser can add while the canvas is still showing its startup animation.
         loadAfterSplash();
+        if (isDashboard) {
+            const binding = dashboardSettings.display;
+            if (dashboardData?.error || !binding?.installationId || binding.reviewRequired ||
+                    binding.installationId !== installation.id || dashboardView < 0) {
+                widgetLimitReached(qsTr("Choose a dashboard for this home or switch to a freeform profile."));
+                return "";
+            }
+            const view = dashboardData.document.views[dashboardView];
+            const next = LovelaceEditorLogic.change(dashboardData.document, [],
+                {type: "tile", entity: entity.entity_id}, dashboardView, Math.max(0, (view?.sections?.length || 1) - 1));
+            const yaml = next ? backendManager.lovelaceYaml(next) : "";
+            const error = yaml ? saveLovelace(_activeProfileName, "append", "", dashboardSettings.lovelaceYaml,
+                yaml, installation.id, "") : qsTr("Cannot add another card to this view. Choose a different view or profile.");
+            if (error) {
+                widgetLimitReached(error);
+                return "";
+            }
+            return dashboardWidget.idKey;
+        }
         const id = addWidget("HaEntity", undefined, undefined, worldPosition, inspect, entity);
         if (id) {
             patchWidgetSettings(id, {display: EntityBindings.automaticDisplay(installation, entity)});
@@ -1764,7 +1877,7 @@ Item {
     }
 
     function addWidget(kind, screenX, screenY, worldPosition, inspect, entity) {
-        if (!profileReady || _applyingProfile || _exitRunning || _activeProfileName !== currentProfileName())
+        if (isDashboard || !profileReady || _applyingProfile || _exitRunning || _activeProfileName !== currentProfileName())
             return "";
         if (exiting || !definition(kind).view && !definition(kind).page)
             return "";
@@ -2161,13 +2274,48 @@ Item {
         onTranslationChanged: delta => board.panBy(-delta.x, -delta.y)
     }
 
+    Loader {
+        id: dashboardLoader
+        anchors.fill: parent
+        anchors.topMargin: dashboardReview.visible ? dashboardReview.height + 8 : 0
+        z: 10
+        active: !board._applyingProfile && board.isDashboard && !!board.dashboardData?.document?.views
+        property var owner: board
+        sourceComponent: LovelaceDashboard {
+            board: dashboardLoader.owner
+            document: board.dashboardData?.document || ({views: []})
+            dashboardPath: typeof board.dashboardSettings.dashboardPath === "string" ? board.dashboardSettings.dashboardPath : ""
+            installationId: board.dashboardSettings.display?.installationId || ""
+            reviewRequired: !!board.dashboardSettings.display?.reviewRequired || !installationId
+            live: visible && board.enabled && !!board.window?.visible && !board.exiting && !!installationId
+            onEditCard: path => board.openLovelace("edit", "", path)
+        }
+    }
+    QuietButton {
+        id: dashboardReview
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.top: parent.top
+        anchors.topMargin: 4
+        z: 11
+        visible: dashboardLoader.active && (!board.dashboardSettings.display?.installationId ||
+            !!board.dashboardSettings.display?.reviewRequired)
+        text: qsTr("Review dashboard and choose a home")
+        onClicked: board.openLovelace("dashboard")
+    }
+    ActionButton {
+        z: 11
+        anchors.centerIn: parent
+        visible: board.isDashboard && !dashboardLoader.active
+        text: qsTr("Repair dashboard YAML")
+        onClicked: board.openLovelace("dashboard")
+    }
     MouseArea {
         id: panArea
         z: -100
         anchors.fill: parent
         acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
         hoverEnabled: true
-        enabled: !board.exiting
+        enabled: !board.exiting && !board.isDashboard
 
         property bool panning: false
         property real lx: 0

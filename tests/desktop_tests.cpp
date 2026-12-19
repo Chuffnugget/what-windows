@@ -742,6 +742,946 @@ private slots:
         QVERIFY(error.contains("Duplicate"));
     }
 
+    void lovelaceDashboardImportEditAndRestore() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        const QVariantMap flat{{"id","flat"},{"name","Flat"},{"enabled",true},{"connected",true}};
+        const QVariantMap studio{{"id","studio"},{"name","Studio"},{"enabled",true},{"connected",true}};
+        home.setInstallations({flat, studio}, "flat");
+        home.setRoute("flat", "local");
+        home.setRoute("studio", "mqtt");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        Scene scene(backend, "Main.qml", {{"visibility", QWindow::Windowed}, {"width", 1280}, {"height", 800}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_VERIFY_WITH_TIMEOUT(!scene.object->property("introRunning").toBool(), 7000);
+        auto *window = qobject_cast<QQuickWindow *>(scene.object.get());
+        QVERIFY(window);
+        auto *board = visualChild(window->contentItem(), "widgetBoard");
+        auto *editor = scene.object->findChild<QObject *>("lovelaceEditor");
+        auto *button = visualChild(window->contentItem(), "lovelaceButton");
+        QVERIFY(board && editor && button);
+        auto b = scene.engine.newQObject(board);
+        auto e = scene.engine.newQObject(editor);
+        auto apply = [&]() { return e.property("apply").callWithInstance(e, {false}).toBool(); };
+        auto begin = [&](const QString &mode, const QVariantList &path = {}) {
+            b.property("openLovelace").callWithInstance(b, {mode, "", scene.engine.toScriptValue(path)});
+        };
+        const auto existing = b.property("addWidget").callWithInstance(b, {"Performance"}).toString();
+        QVERIFY(!existing.isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(button, "clicked"));
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto *yaml = visualChild(window->contentItem(), "lovelaceYaml");
+        auto *name = visualChild(window->contentItem(), "lovelaceProfileName");
+        auto *choice = visualChild(window->contentItem(), "lovelaceHome");
+        QVERIFY(yaml && name && choice);
+        yaml->setProperty("text", "views: broken");
+        QVERIFY(!apply());
+        QCOMPARE(backend.listProfiles().size(), 1);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const QString source = QStringLiteral(
+            "# keep this until edited\ntitle: House\nviews:\n"
+            "  - title: Kitchen\n    type: sections\n    sections:\n"
+            "      - type: grid\n        cards:\n"
+            "          - type: tile\n            entity: light.desk\n            extra: '001'\n"
+            "          - type: custom:keep-me\n            data: [null, false, 'off']\n"
+            "  - title: Outside\n    path: garden\n    cards:\n"
+            "      - type: entities\n        entities: [sensor.outside]\n");
+        yaml->setProperty("text", source);
+        QTRY_COMPARE(name->property("text").toString(), "House");
+        QVERIFY(QMetaObject::invokeMethod(choice, "activated", Q_ARG(int, 1)));
+        QCOMPARE(editor->property("home").toString(), "studio");
+        name->setProperty("text", "DEFAULT");
+        QVERIFY(!apply());
+        QVERIFY(requests.isEmpty()); // Preview must never open subscriptions.
+        name->setProperty("text", "House");
+        QVERIFY2(apply(), qPrintable(editor->property("error").toString()));
+        QTRY_VERIFY(board->property("isDashboard").toBool());
+        QCOMPARE(firstId(backend.loadProfile("default")), existing);
+        auto settings = [&] {
+            return backend.loadProfile("House")["widgets"].toList().value(0).toMap().value("settings").toMap();
+        };
+        QCOMPARE(settings()["lovelaceYaml"].toString(), source);
+        QCOMPARE(settings()["display"].toMap()["installationId"].toString(), "studio");
+        QTRY_VERIFY(visualChild(board, "lovelaceLeaf-light.desk"));
+        QTRY_VERIFY(!requests.isEmpty());
+        for (const auto &event : requests) {
+            QCOMPARE(event[0].toString(), "studio");
+            QCOMPARE(event[1].toString(), "mqtt");
+        }
+        QVERIFY(b.property("addWidget").callWithInstance(b, {"HaLight"}).toString().isEmpty());
+        begin("edit", {"views", 0, "sections", 0, "cards", 0});
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QVERIFY(editor->property("visual").toBool());
+        auto *field = visualChild(window->contentItem(), "lovelaceField-name");
+        QVERIFY(field);
+        field->setProperty("text", "Work light");
+        QVERIFY(QMetaObject::invokeMethod(field, "textEdited"));
+        QVERIFY2(apply(), qPrintable(editor->property("error").toString()));
+        QVERIFY(b.property("flushAutoSave").callWithInstance(b).toBool());
+        auto document = [&] { return backend.parseLovelaceYaml(settings()["lovelaceYaml"].toString())["document"].toMap(); };
+        const auto cards = document()["views"].toList().first().toMap()["sections"].toList().first().toMap()["cards"].toList();
+        QCOMPARE(cards.size(), 2);
+        QCOMPARE(cards[0].toMap()["name"].toString(), "Work light");
+        QCOMPARE(cards[0].toMap()["extra"].toString(), "001");
+        QCOMPARE(cards[1].toMap()["type"].toString(), "custom:keep-me");
+        QCOMPARE(cards[1].toMap()["data"].toList().size(), 3);
+        const auto addFromBrowser = [&](const QVariantMap &site) {
+            return b.property("addEntityWidget").callWithInstance(b, {scene.engine.toScriptValue(site),
+                scene.engine.toScriptValue(QVariantMap{{"entity_id","sensor.heating"}})}).toString();
+        };
+        QVERIFY(addFromBrowser(flat).isEmpty());
+        QVERIFY(!addFromBrowser(studio).isEmpty());
+        QTRY_VERIFY(visualChild(board, "lovelaceLeaf-sensor.heating"));
+        auto *dashboard = visualChild(board, "lovelaceDashboard");
+        QVERIFY(dashboard);
+        auto d = scene.engine.newQObject(dashboard);
+        QVERIFY(d.property("navigate").callWithInstance(d, {"/lovelace/garden"}).toBool());
+        QTRY_VERIFY(visualChild(board, "lovelaceLeaf-sensor.outside"));
+        begin("append");
+        QTRY_VERIFY(editor->property("opened").toBool());
+        yaml->setProperty("text", "type: heading\nheading: Lights\n");
+        QVERIFY2(apply(), qPrintable(editor->property("error").toString()));
+        QVERIFY(backend.saveSetting("profile.current", "default"));
+        QTRY_COMPARE(board->property("widgetCount").toInt(), 1);
+        QVERIFY(!board->property("isDashboard").toBool());
+        QVERIFY(backend.flushPendingWrites());
+        const auto path = dir.filePath("profiles/House.yaml");
+        QString error;
+        const auto profile = DesktopLayoutYaml::readLocalProfile(path, error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        const auto second = document()["views"].toList().at(1).toMap();
+        QCOMPARE(second["cards"].toList().size(), 2);
+        QCOMPARE(second["cards"].toList().last().toMap()["heading"].toString(), "Lights");
+        QCOMPARE(profile["widgets"].toArray().first().toObject()["settings"].toObject()["lovelaceYaml"].toString(),
+                 settings()["lovelaceYaml"].toString());
+        const auto shared = dir.filePath("house.whatdesktop");
+        QCOMPARE(DesktopArchive::writeProfile(shared, profile), "");
+        const auto imported = DesktopArchive::readProfile(shared, error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        const auto display = imported["widgets"].toArray().first().toObject()["settings"].toObject()["display"].toObject();
+        QVERIFY(!display.contains("installationId"));
+        QVERIFY(display["reviewRequired"].toBool());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceFreeformCardUsesOnlyItsSelectedHome() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","a"},{"enabled",true},{"connected",true}},
+                               QVariantMap{{"id","b"},{"enabled",true},{"connected",true}}}, "a");
+        home.setRoute("a","one");
+        home.setRoute("b","two");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        Scene scene(backend);
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        scene.object->setProperty("editMode", false);
+        const QString yaml = "type: vertical-stack\ncards:\n  - type: entity\n    entity: switch.lamp\n";
+        auto save = [&](const QString &installation) {
+            return scene.call("saveLovelace", {"default","import","","",yaml,installation,""}).toString();
+        };
+        QVERIFY(!save("missing").isEmpty());
+        QCOMPARE(scene.object->property("widgetCount").toInt(), 0);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        QCOMPARE(save("b"), "");
+        QTRY_VERIFY(visualChild(scene.window.contentItem(), "lovelaceLeaf-switch.lamp"));
+        QTRY_VERIFY(!requests.isEmpty());
+        QCOMPARE(requests.first()[0].toString(), "b");
+        QVERIFY(scene.call("flushAutoSave").toBool());
+        auto widgets = backend.loadProfile("default")["widgets"].toList();
+        QCOMPARE(widgets.size(), 1);
+        const auto widget = widgets.first().toMap();
+        QCOMPARE(widget["kind"].toString(), "HaLovelace");
+        QCOMPARE(widget["settings"].toMap()["lovelaceYaml"].toString(), yaml);
+        QVERIFY(!scene.call("saveLovelace", {"default","card",widget["idKey"].toString(),"stale",yaml,"a",""}).toString().isEmpty());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceGesturesRespectGrantsAndVisibility() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","flat"},{"enabled",true}},
+                               QVariantMap{{"id","studio"},{"enabled",true}}}, "flat");
+        home.setRoute("flat", "local");
+        home.setRoute("studio", "mqtt");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const QVariantMap card{{"type","button"},{"entity","switch.kettle"},
+            {"tap_action", QVariantMap{{"action","toggle"}}},
+            {"hold_action", QVariantMap{{"action","perform-action"},{"perform_action","switch.turn_on"},
+                {"target",QVariantMap{{"entity_id","switch.kettle"}}}}}};
+        Scene scene(backend, "lovelace/LovelaceLeaf.qml", {{"width", 260}, {"height", 150},
+            {"board", QVariantMap{{"editing",false}}}, {"installationId","studio"},
+            {"card", card}, {"live",true}, {"reviewRequired",true}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto subscribe = requests.takeFirst()[2].toJsonObject();
+        QCOMPARE(subscribe["op"].toString(), "subscribe");
+        const QVariantMap row{{"entity_id","switch.kettle"},{"domain","switch"},{"available",true},{"state","off"},
+            {"actions", QVariantList{QVariantMap{{"id","switch.toggle"},{"label","Toggle"},{"fields",QVariantList{}}}}}};
+        home.receiveMessage("studio", "mqtt", {{"type","desktop_result"},{"id",subscribe["id"].toString()},
+                            {"ok",true},{"rows",QVariantList{row}}});
+        QTRY_COMPARE(scene.engine.newQObject(scene.object.get()).property("row").property("state").toString(), "off");
+        scene.call("gesture", {"tap_action"});
+        QVERIFY(requests.isEmpty());
+        scene.object->setProperty("reviewRequired", false);
+        scene.call("gesture", {"hold_action"}); // Service has no grant.
+        QVERIFY(requests.isEmpty());
+        scene.call("clearInteraction");
+        QTest::mouseClick(&scene.window, Qt::LeftButton, Qt::NoModifier, QPoint(100,70));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto event = requests.takeFirst();
+        QCOMPARE(event[0].toString(), "studio");
+        QCOMPARE(event[1].toString(), "mqtt");
+        const auto request = event[2].toJsonObject();
+        QCOMPARE(request["op"].toString(), "action");
+        QCOMPARE(request["action"].toString(), "switch.toggle");
+        QCOMPARE(request["binding"].toObject()["entity_id"].toString(), "switch.kettle");
+        home.receiveMessage("studio", "mqtt", {{"type","desktop_result"},{"id",request["id"].toString()},{"ok",true}});
+        scene.object->setProperty("live", false);
+        scene.call("gesture", {"tap_action"});
+        QTRY_VERIFY(home.watches_.isEmpty());
+        for (const auto &message : requests) QVERIFY(message[2].toJsonObject()["op"] != "action");
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceFilterFollowsLiveReadingsAndReleasesWatches() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","studio"},{"enabled",true}}});
+        home.setRoute("studio", "route");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const auto yaml = QStringLiteral("type: entity-filter\nshow_empty: false\n"
+            "conditions: [{condition: state, state: 'on'}]\n"
+            "card: {type: glance, title: Active}\n"
+            "entities:\n  - light.office\n  - entity: sensor.power\n"
+            "    state_filter: [{operator: '>', value: 10}]\n");
+        const auto data = backend.parseLovelaceYaml(yaml);
+        QVERIFY2(data["error"].toString().isEmpty(), qPrintable(data["error"].toString()));
+        Scene scene(backend, "lovelace/LovelaceCard.qml", {{"width", 340}, {"card", data["document"]},
+            {"board", QVariantMap{{"editing",false}}}, {"installationId","studio"}, {"live",true}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto id = requests.first()[2].toJsonObject()["id"].toString();
+        auto deliver = [&](const QString &type, const QString &light, int power) {
+            const QVariantList rows{QVariantMap{{"entity_id","light.office"},{"state",light},{"domain","light"}},
+                                    QVariantMap{{"entity_id","sensor.power"},{"state",QString::number(power)},{"domain","sensor"}}};
+            home.receiveMessage("studio", "route", {{"type",type},{"id",id},{"ok",true},{"rows",rows}});
+        };
+        deliver("desktop_result","off",10);
+        QTRY_COMPARE(scene.object->property("implicitHeight").toDouble(), 0.);
+        deliver("desktop_states","on",10);
+        QTRY_VERIFY(visualChild(scene.window.contentItem(), "lovelaceLeaf-light.office"));
+        QTRY_VERIFY(scene.object->property("implicitHeight").toDouble() > 0.);
+        QVERIFY(!visualChild(scene.window.contentItem(), "lovelaceLeaf-sensor.power"));
+        deliver("desktop_states","off",11);
+        QTRY_VERIFY(visualChild(scene.window.contentItem(), "lovelaceLeaf-sensor.power"));
+        QTRY_VERIFY(!visualChild(scene.window.contentItem(), "lovelaceLeaf-light.office"));
+        deliver("desktop_states","off",0);
+        QTRY_COMPARE(scene.object->property("implicitHeight").toDouble(), 0.);
+        scene.object->setProperty("live", false);
+        QTRY_VERIFY(home.watches_.isEmpty());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceTileGestureTargets_data() {
+        QTest::addColumn<QString>("gesture");
+        QTest::addColumn<bool>("icon");
+        QTest::addColumn<QString>("overrideAction");
+        QTest::addColumn<bool>("granted");
+        QTest::addColumn<QString>("expected");
+        for (const auto &gesture : {QString("tap_action"), QString("hold_action"), QString("double_tap_action")}) {
+            QTest::newRow(qPrintable("card-" + gesture)) << gesture << false << QString() << true << QString("switch.turn_on");
+            QTest::newRow(qPrintable("icon-" + gesture)) << gesture << true << QString() << true
+                << (gesture == "tap_action" ? QString("switch.toggle") : QString());
+            QTest::newRow(qPrintable("explicit-" + gesture)) << gesture << true << QString("toggle") << true << QString("switch.toggle");
+            QTest::newRow(qPrintable("disabled-" + gesture)) << gesture << true << QString("none") << true << QString();
+        }
+        QTest::newRow("denied") << QString("tap_action") << true << QString() << false << QString();
+    }
+
+    void lovelaceTileGestureTargets() {
+        QFETCH(QString, gesture);
+        QFETCH(bool, icon);
+        QFETCH(QString, overrideAction);
+        QFETCH(bool, granted);
+        QFETCH(QString, expected);
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","flat"},{"enabled",true}}});
+        home.setRoute("flat", "route");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        QVariantMap card{{"type","tile"},{"entity","switch.lamp"},
+            {gesture,QVariantMap{{"action","perform-action"},{"perform_action","switch.turn_on"},
+                {"target",QVariantMap{{"entity_id","switch.lamp"}}}}}};
+        if (!overrideAction.isEmpty()) card["icon_" + gesture] = QVariantMap{{"action", overrideAction}};
+        Scene scene(backend, "lovelace/LovelaceLeaf.qml", {{"width",300},{"height",160},
+            {"board",QVariantMap{{"editing",false}}},{"installationId","flat"},{"card",card},{"live",true}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto sub = requests.takeFirst()[2].toJsonObject();
+        QVariantList actions{QVariantMap{{"id","switch.turn_on"},{"fields",QVariantList{}}}};
+        if (granted) actions.append(QVariantMap{{"id","switch.toggle"},{"fields",QVariantList{}}});
+        const QVariantMap row{{"entity_id","switch.lamp"},{"domain","switch"},{"state","on"},
+                              {"available",true},{"actions",actions}};
+        home.receiveMessage("flat", "route", {{"type","desktop_result"},{"id",sub["id"].toString()},
+                            {"ok",true},{"rows",QVariantList{row}}});
+        auto *glyph = visualChild(scene.window.contentItem(), "lovelaceIcon");
+        QVERIFY(glyph);
+        QTRY_VERIFY(glyph->width() > 0 && glyph->isVisible());
+        const auto centre = glyph->mapToScene(glyph->boundingRect().center());
+        const auto pos = icon ? centre : QPointF(200, centre.y());
+        if (gesture == "tap_action") {
+            QTest::mouseClick(&scene.window, Qt::LeftButton, Qt::NoModifier, pos.toPoint());
+        } else {
+            QVERIFY(!scene.call("gesture", {gesture,scene.engine.toScriptValue(pos)}).isError());
+        }
+        QCOMPARE(requests.size(), expected.isEmpty() ? 0 : 1);
+        if (!expected.isEmpty()) {
+            const auto action = requests.takeFirst()[2].toJsonObject();
+            QCOMPARE(action["op"].toString(), "action");
+            QCOMPARE(action["action"].toString(), expected);
+        }
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceActionMapping_data() {
+        QTest::addColumn<QString>("service");
+        QTest::addColumn<bool>("granted");
+        QTest::addColumn<bool>("confirm");
+        QTest::addColumn<int>("brightness");
+        QTest::addColumn<int>("percent");
+        for (const auto &service : {QString("switch.toggle"), QString("scene.turn_on"),
+                                    QString("button.press"), QString("input_button.press")}) {
+            QTest::newRow(qPrintable(service)) << service << true << false << -1 << -1;
+            QTest::newRow(qPrintable(service + "-denied")) << service << false << false << -1 << -1;
+            QTest::newRow(qPrintable(service + "-review")) << service << true << true << -1 << -1;
+        }
+        QTest::newRow("off") << QString("light.turn_on") << true << false << 0 << 0;
+        QTest::newRow("minimum") << QString("light.turn_on") << true << false << 1 << 1;
+        QTest::newRow("two") << QString("light.turn_on") << true << false << 2 << 1;
+        QTest::newRow("maximum") << QString("light.turn_on") << true << false << 255 << 100;
+        QTest::newRow("native") << QString("light.turn_on") << true << false << 1 << -1;
+    }
+
+    void lovelaceActionMapping() {
+        QFETCH(QString, service);
+        QFETCH(bool, granted);
+        QFETCH(bool, confirm);
+        QFETCH(int, brightness);
+        QFETCH(int, percent);
+        const auto domain = service.section('.',0,0);
+        const auto entity = domain + ".example";
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","flat"},{"enabled",true}}});
+        home.setRoute("flat", "route");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        QVariantMap card{{"type","button"},{"entity",entity}};
+        QVariantList fields;
+        if (brightness >= 0) {
+            card["tap_action"] = QVariantMap{{"action","perform-action"},{"perform_action",service},
+                {"target",QVariantMap{{"entity_id",entity}}},{"data",QVariantMap{{"brightness",brightness}}}};
+            fields.append(QVariantMap{{"name",percent < 0 ? "brightness" : "brightness_pct"},{"type","number"},
+                                     {"min",0},{"max",percent < 0 ? 255 : 100}});
+        } else if (!confirm) {
+            card["tap_action"] = QVariantMap{{"action","toggle"}};
+        }
+        Scene scene(backend, "lovelace/LovelaceLeaf.qml", {{"width",300},{"height",320},
+            {"board",QVariantMap{{"editing",false}}},{"installationId","flat"},{"card",card},{"live",true}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto sub = requests.takeFirst()[2].toJsonObject();
+        QVariantList actions;
+        if (granted) actions.append(QVariantMap{{"id",service},{"confirm",confirm},{"fields",fields}});
+        const QVariantMap row{{"entity_id",entity},{"domain",domain},{"state","off"},{"available",true},{"actions",actions}};
+        home.receiveMessage("flat", "route", {{"type","desktop_result"},{"id",sub["id"].toString()},
+                            {"ok",true},{"rows",QVariantList{row}}});
+        QVERIFY(!scene.call("gesture", {"tap_action"}).isError());
+        if (confirm) {
+            const auto detail = scene.engine.newQObject(scene.object.get()).property("detailWidget");
+            QVERIFY(detail.property("reviewing").toBool());
+            QCOMPARE(detail.property("shownAction").property("id").toString(), service);
+        }
+        QCOMPARE(requests.size(), granted && !confirm ? 1 : 0);
+        if (granted && !confirm) {
+            const auto action = requests.takeFirst()[2].toJsonObject();
+            QCOMPARE(action["action"].toString(), service);
+            if (brightness >= 0) {
+                const QJsonObject expected = percent < 0 ? QJsonObject{{"brightness",brightness}}
+                                                         : QJsonObject{{"brightness_pct",percent}};
+                QCOMPARE(action["data"].toObject(), expected);
+            }
+        }
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceEditorScroll_data() {
+        QTest::addColumn<bool>("embedded");
+        QTest::newRow("details") << false;
+        QTest::newRow("inline") << true;
+    }
+
+    void lovelaceEditorScroll() {
+        QFETCH(bool, embedded);
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","flat"},{"enabled",true}}});
+        home.setRoute("flat", "route");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        QVariantMap card{{"type","tile"},{"entity","input_text.note"}};
+        if (embedded) card["features"] = QVariantList{QVariantMap{{"type","text-input"}}};
+        Scene scene(backend, "lovelace/LovelaceLeaf.qml", {{"width",320},{"height",400},
+            {"board",QVariantMap{{"editing",false}}},{"installationId","flat"},{"card",card},{"live",true}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        auto leaf = scene.engine.newQObject(scene.object.get());
+        const auto editor = [&] { return leaf.property(embedded ? "inlineWidget" : "detailWidget"); };
+        const QVariantMap field{{"name","value"},{"type","text"},{"required",true}};
+        const QVariantMap grant{{"id","input_text.set_value"},{"fields",QVariantList{field}}};
+        const QVariantMap row{{"entity_id","input_text.note"},{"domain","input_text"},{"state","existing"},
+                              {"available",true},{"actions",QVariantList{grant}}};
+        const auto connectRow = [&] {
+            QTRY_VERIFY(!requests.isEmpty() && !requests.last()[2].toJsonObject()["bindings"].toArray().isEmpty());
+            for (const auto &request : requests) QCOMPARE(request[2].toJsonObject()["op"].toString(), "subscribe");
+            const auto sub = requests.last()[2].toJsonObject();
+            requests.clear();
+            home.receiveMessage("flat", "route", {{"type","desktop_result"},{"id",sub["id"].toString()},
+                                {"ok",true},{"rows",QVariantList{row}}});
+        };
+        connectRow();
+        if (!embedded) scene.call("gesture", {"tap_action"});
+        QQuickItem *form = nullptr;
+        QTRY_VERIFY((form = visualChild(scene.window.contentItem(), "desktopEntityInputFields")));
+        auto fields = scene.engine.newQObject(form);
+        fields.property("changed").callWithInstance(fields, {"value","draft"});
+        const auto secret = scene.engine.toScriptValue(QVariantMap{{"fields",QVariantList{QVariantMap{{"name","pin"}}}}});
+        editor().property("editInput").callWithInstance(editor(), {"hidden",secret,"pin","discard"});
+        QCOMPARE(editor().property("inputDrafts").toVariant().toMap().size(), 1);
+        QVERIFY(leaf.property("retainOffscreen").toBool());
+        scene.object->setProperty("live", false);
+        QTRY_VERIFY(home.watches_.isEmpty());
+        QTRY_VERIFY(!visualChild(scene.window.contentItem(), "desktopEntityInputFields"));
+        QVERIFY(leaf.property("retainOffscreen").toBool());
+        QVERIFY(!editor().property("canAct").toBool());
+        scene.object->setProperty("live", true);
+        connectRow();
+        QTRY_VERIFY((form = visualChild(scene.window.contentItem(), "desktopEntityInputFields")));
+        fields = scene.engine.newQObject(form);
+        QCOMPARE(fields.property("values").property("value").toString(), "draft");
+        auto *apply = visualChild(scene.window.contentItem(), "desktopApply-input_text.set_value");
+        QVERIFY(apply && apply->isEnabled() && QMetaObject::invokeMethod(apply, "clicked"));
+        QCOMPARE(requests.size(), 1);
+        const auto action = requests.takeFirst()[2].toJsonObject();
+        QCOMPARE(action["data"].toObject()["value"].toString(), "draft");
+        scene.object->setProperty("live", false);
+        home.receiveMessage("flat", "route", {{"type","desktop_result"},{"id",action["id"].toString()},
+                            {"ok",true},{"message","Saved"}});
+        scene.object->setProperty("live", true);
+        connectRow();
+        QVERIFY(editor().property("inputDrafts").toVariant().toMap().isEmpty());
+        QCOMPARE(editor().property("actionFeedback").toString(), "Saved");
+        scene.object->setProperty("installationId", "other");
+        QVERIFY(!leaf.property("retainOffscreen").toBool());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceVisibilityTracksSubjectsAndComparisons() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","studio"},{"enabled",true}}});
+        home.setRoute("studio", "route");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const auto data = backend.parseLovelaceYaml(QStringLiteral(
+            "type: conditional\nconditions:\n"
+            "  - condition: state\n    entity_id: [switch.one, switch.two]\n    state: 'on'\n"
+            "  - condition: state\n    entity: switch.one\n    state_not: switch.other\n"
+            "  - condition: numeric_state\n    entity_id: sensor.temp\n"
+            "    above: input_number.limit\n    below: '21.5'\n"
+            "card: {type: markdown, content: Visible}\n"));
+        QVERIFY2(data["error"].toString().isEmpty(), qPrintable(data["error"].toString()));
+        Scene scene(backend, "lovelace/LovelaceCard.qml", {{"width", 340}, {"card", data["document"]},
+            {"board", QVariantMap{{"editing",false}}}, {"installationId","studio"}, {"live",true}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_COMPARE(requests.size(), 1);
+        QTRY_COMPARE(home.houses_["studio"].readings.size(), 5);
+        const auto id = requests.first()[2].toJsonObject()["id"].toString();
+        auto deliver = [&](const QString &type, const QString &two, const QString &other, const QString &limit) {
+            const QVariantList rows{
+                QVariantMap{{"entity_id","switch.one"},{"state","on"},{"domain","switch"}},
+                QVariantMap{{"entity_id","switch.two"},{"state",two},{"domain","switch"}},
+                QVariantMap{{"entity_id","switch.other"},{"state",other},{"domain","switch"}},
+                QVariantMap{{"entity_id","sensor.temp"},{"state","20"},{"domain","sensor"}},
+                QVariantMap{{"entity_id","input_number.limit"},{"state",limit},{"domain","input_number"}}};
+            home.receiveMessage("studio", "route", {{"type",type},{"id",id},{"ok",true},{"rows",rows}});
+        };
+        deliver("desktop_result","on","on","19");
+        QTRY_VERIFY(!scene.object->property("matches").toBool());
+        deliver("desktop_states","on","off","19");
+        QTRY_VERIFY(scene.object->property("matches").toBool());
+        deliver("desktop_states","on","off","20");
+        QTRY_VERIFY(!scene.object->property("matches").toBool());
+        deliver("desktop_states","on","off","18");
+        QTRY_VERIFY(scene.object->property("matches").toBool());
+        deliver("desktop_states","off","off","18");
+        QTRY_VERIFY(!scene.object->property("matches").toBool());
+        scene.object->setProperty("live", false);
+        QTRY_VERIFY(home.watches_.isEmpty());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceRulesRejectMalformedAndMissingData() {
+        QQmlEngine engine;
+        QQmlComponent component(&engine);
+        component.setData(R"(
+            import QtQml
+            import "lovelace/LovelaceLayout.js" as Engine
+            QtObject {
+                function check() {
+                    const states = new Map([["sensor.temp", {state:"20", attributes: {target:19}}],
+                                            ["sensor.limit", {state:"19"}], ["sensor.other",{state:"21"}]])
+                    const valid = [
+                        {entity_id:["sensor.temp","sensor.other"], match:"any", state:"21"},
+                        {entity_id:"sensor.temp", attribute:"target", state:["18","sensor.limit"]},
+                        {condition:"numeric_state", entity_id:["sensor.temp","sensor.other"], above:"sensor.limit", below:22},
+                        {condition:"numeric_state", entity:"sensor.temp", below:"sensor.other", above:"sensor.limit"}
+                    ]
+                    const invalid = [
+                        {entity_id:"sensor.temp"}, {entity:"sensor.temp", state:[]},
+                        {entity:"sensor.temp", state:"off", state_not:"on"},
+                        {entity_id:["sensor.temp",null], state:"off"},
+                        {entity:"sensor.temp", state:"sensor.missing"},
+                        {entity:"sensor.temp", state_not:"sensor.missing"},
+                        {condition:"numeric_state", entity:"sensor.temp"},
+                        {condition:"numeric_state", entity:"sensor.temp", above:null},
+                        {condition:"numeric_state", entity:"sensor.temp", below:"sensor.missing"},
+                        {condition:"and", conditions:[]}, {condition:"screen", media_query:2}
+                    ]
+                    const filter = {type:"entity-filter", card:{type:"picture-glance"},
+                        conditions:[{condition:"numeric_state",above:"sensor.limit"}],
+                        entities:[{entity:"sensor.temp", visibility:[{entity_id:"sensor.other",state:"21"}]}]}
+                    const entries = Engine.entries("picture", filter, [])
+                    return entries.length === 2 && entries[1].card.visibility === undefined
+                        && entries[1].conditions.length === 2 && Engine.conditionEntities(entries[1].conditions).length === 3
+                        && valid.concat(entries[1].conditions).every(c => Engine.testCondition(c, states, 800, 600) === true)
+                        && invalid.every(c => Engine.testCondition({condition:"not",conditions:[c]}, states, 800, 600) === null)
+                }
+            })", QUrl(WHAT_DESKTOP_QML_URL "RulesProbe.qml"));
+        std::unique_ptr<QObject> object(component.create());
+        QVERIFY2(object, qPrintable(component.errorString()));
+        const auto probe = engine.newQObject(object.get());
+        const auto result = probe.property("check").callWithInstance(probe);
+        QVERIFY2(!result.isError() && result.toBool(), qPrintable(result.toString()));
+    }
+
+    void lovelaceHeadingBadgesForwardReadingsAndNavigation() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","studio"},{"enabled",true}}});
+        home.setRoute("studio", "route");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const auto data = backend.parseLovelaceYaml(QStringLiteral(
+            "type: heading\nheading: Garage\nbadges:\n"
+            "  - type: entity\n    entity: sensor.badge\n    show_state: true\n"
+            "    tap_action: {action: navigate, navigation_path: /lovelace/sensor}\n"
+            "  - type: button\n    text: Details\n"
+            "    tap_action: {action: navigate, navigation_path: /lovelace/details}\n"));
+        QVERIFY2(data["error"].toString().isEmpty(), qPrintable(data["error"].toString()));
+        Scene scene(backend, "lovelace/LovelaceCard.qml", {{"width", 500}, {"card", data["document"]},
+            {"board", QVariantMap{{"editing",false}}}, {"installationId","studio"}, {"live",true}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QSignalSpy nav(scene.object.get(), SIGNAL(navigate(QString)));
+        QTRY_COMPARE(requests.size(), 1);
+        const auto id = requests.first()[2].toJsonObject()["id"].toString();
+        const QVariantList rows{QVariantMap{{"entity_id","sensor.badge"},{"state","23"},{"domain","sensor"}}};
+        home.receiveMessage("studio", "route", {{"type","desktop_result"},{"id",id},{"ok",true},{"rows",rows}});
+        auto *sensor = visualChild(scene.window.contentItem(), "lovelaceLeaf-sensor.badge");
+        QVERIFY(sensor);
+        QTRY_COMPARE(sensor->property("stateText").toString(), QStringLiteral("23"));
+        auto detailsButton = [](auto &&find, QQuickItem *item) -> QQuickItem * {
+            if (item->objectName() == "lovelaceLeaf-" && item->property("title").toString() == "Details") return item;
+            for (auto *child : item->childItems())
+                if (auto *found = find(find, child)) return found;
+            return nullptr;
+        };
+        QTRY_VERIFY(detailsButton(detailsButton, scene.window.contentItem()));
+        for (auto *item : {sensor, detailsButton(detailsButton, scene.window.contentItem())}) {
+            auto leaf = scene.engine.newQObject(item);
+            const auto result = leaf.property("gesture").callWithInstance(leaf, {"tap_action"});
+            QVERIFY2(!result.isError(), qPrintable(result.toString()));
+        }
+        QTRY_COMPARE(nav.size(), 2);
+        QCOMPARE(nav.first()[0].toString(), QStringLiteral("/lovelace/sensor"));
+        QCOMPARE(nav.last()[0].toString(), QStringLiteral("/lovelace/details"));
+        scene.object->setProperty("live", false);
+        QTRY_VERIFY(home.watches_.isEmpty());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceOfflineDraftAndSectionMigration() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        Scene scene(backend, "Main.qml", {{"visibility", QWindow::Windowed}, {"width", 1280}, {"height", 800}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_VERIFY_WITH_TIMEOUT(!scene.object->property("introRunning").toBool(), 7000);
+        auto *window = qobject_cast<QQuickWindow *>(scene.object.get());
+        QVERIFY(window);
+        auto *board = visualChild(window->contentItem(), "widgetBoard");
+        auto *editor = scene.object->findChild<QObject *>("lovelaceEditor");
+        QVERIFY(board && editor);
+        auto b = scene.engine.newQObject(board);
+        auto begin = [&](const QString &mode) {
+            b.property("openLovelace").callWithInstance(b, {mode, "", scene.engine.newArray()});
+        };
+        begin("import");
+        QTRY_VERIFY(editor->property("opened").toBool());
+        auto *yaml = visualChild(window->contentItem(), "lovelaceYaml");
+        auto *path = visualChild(window->contentItem(), "lovelaceDashboardPath");
+        auto *apply = visualChild(window->contentItem(), "lovelaceApply");
+        auto *choice = visualChild(window->contentItem(), "lovelaceHome");
+        QVERIFY(yaml && path && apply && choice);
+        const QString source = "title: Draft\nviews:\n  - type: sections\n    cards:\n"
+                               "      - type: tile\n        entity: light.desk\n        extra: '001'\n";
+        yaml->setProperty("text", source);
+        QTRY_VERIFY(path->isVisible());
+        path->setProperty("text", "/dashboard-home/kitchen");
+        QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        QVERIFY(!editor->property("error").toString().isEmpty());
+        QCOMPARE(backend.listProfiles().size(), 1);
+        path->setProperty("text", "/dashboard-home");
+        QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        QTRY_VERIFY(board->property("isDashboard").toBool());
+        QTRY_VERIFY(visualChild(board, "lovelaceLeaf-light.desk"));
+        auto settings = [&] {
+            return backend.loadProfile("Draft")["widgets"].toList().value(0).toMap().value("settings").toMap();
+        };
+        QVERIFY(settings()["display"].toMap()["reviewRequired"].toBool());
+        QCOMPARE(settings()["lovelaceYaml"].toString(), source);
+        begin("dashboard");
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QCOMPARE(path->property("text").toString(), "dashboard-home");
+        yaml->setProperty("text", QString(source).replace("title: Draft", "title: Edited"));
+        QTRY_VERIFY(apply->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        QTRY_VERIFY(!editor->property("visible").toBool());
+        begin("append");
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QCOMPARE(editor->property("mode").toString(), "append");
+        yaml->setProperty("text", "type: tile\nentity: sensor.room\n");
+        QTRY_VERIFY(apply->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        QTRY_VERIFY(visualChild(board, "lovelaceLeaf-sensor.room"));
+        QVERIFY(visualChild(board, "lovelaceLeaf-light.desk"));
+        QVERIFY(b.property("flushAutoSave").callWithInstance(b).toBool());
+        QVERIFY(backend.flushPendingWrites());
+        QString error;
+        const auto saved = DesktopLayoutYaml::readLocalProfile(dir.filePath("profiles/Draft.yaml"), error);
+        QVERIFY2(error.isEmpty(), qPrintable(error));
+        const auto config = saved["widgets"].toArray().first().toObject()["settings"].toObject();
+        QVERIFY(config["display"].toObject()["reviewRequired"].toBool());
+        QCOMPARE(config["dashboardPath"].toString(), "dashboard-home");
+        const auto doc = backend.parseLovelaceYaml(config["lovelaceYaml"].toString())["document"].toMap();
+        QCOMPARE(doc["title"].toString(), "Edited");
+        QVERIFY(!doc.contains("dashboardPath"));
+        const auto view = doc["views"].toList().value(0).toMap();
+        QVERIFY(!view.contains("cards"));
+        const auto cards = view["sections"].toList().value(0).toMap()["cards"].toList();
+        QCOMPARE(cards.size(), 2);
+        QCOMPARE(cards[0].toMap()["extra"].toString(), "001");
+        QCOMPARE(cards[1].toMap()["entity"].toString(), "sensor.room");
+        home.setInstallations({QVariantMap{{"id","a"},{"name","Home"},{"enabled",true}}}, "a");
+        home.setRoute("a", "local");
+        begin("dashboard");
+        QTRY_VERIFY(editor->property("opened").toBool());
+        QVERIFY(editor->property("home").toString().isEmpty());
+        QVERIFY(requests.isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(choice, "activated", Q_ARG(int, 0)));
+        QCOMPARE(editor->property("home").toString(), "a");
+        QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        QTRY_VERIFY(!requests.isEmpty());
+        QVERIFY(b.property("flushAutoSave").callWithInstance(b).toBool());
+        QCOMPARE(settings()["display"].toMap()["installationId"].toString(), "a");
+        QVERIFY(!settings()["display"].toMap()["reviewRequired"].toBool());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceLocalNavigationAndHistory() {
+        QTemporaryDir dir;
+        DesktopBackend backend(nullptr, dir.path());
+        const auto parsed = backend.parseLovelaceYaml(
+            "views:\n"
+            "  - {path: hidden, visible: false}\n"
+            "  - {path: home}\n"
+            "  - {path: first, subview: true}\n"
+            "  - {path: second, subview: true}\n"
+            "  - {path: private, visible: [{user: test}]}\n"
+            "  - {path: shortcut, subview: true, back_path: /lovelace/home}\n");
+        QVERIFY(parsed["error"].toString().isEmpty());
+        Scene scene(backend, "lovelace/LovelaceDashboard.qml", {{"board", QVariantMap{}},
+            {"width", 800}, {"height", 500}, {"document", parsed["document"]}, {"installationId",""}, {"live",false}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        const auto view = [&] { return scene.object->property("viewIndex").toInt(); };
+        const auto go = [&](const QString &path) { return scene.call("navigate", {path}).toBool(); };
+        QTRY_COMPARE(view(), 1);
+        QVERIFY(!scene.call("tabVisible", {0}).toBool());
+        QVERIFY(go("/lovelace/hidden"));
+        scene.call("syncView");
+        QCOMPARE(view(), 0);
+        QVERIFY(!go("/lovelace/private"));
+        QCOMPARE(view(), 0);
+        scene.call("back");
+        QCOMPARE(view(), 1);
+        QVERIFY(go("/lovelace/first?edit=1"));
+        QVERIFY(go("./second"));
+        scene.call("back");
+        QCOMPARE(view(), 2);
+        scene.call("back");
+        QCOMPARE(view(), 1);
+        QVERIFY(go("first"));
+        QVERIFY(go("/lovelace/shortcut"));
+        scene.call("back");
+        QCOMPARE(view(), 1);
+        QVERIFY(!go("/other-panel/first"));
+        QVERIFY(!go("/lovelace/wrong/first"));
+        QVERIFY(!go("//external/first"));
+        QCOMPARE(view(), 1);
+        scene.object->setProperty("dashboardPath", "dashboard-home");
+        QVERIFY(!go("/lovelace/first"));
+        QVERIFY(go("/dashboard-home/second#details"));
+        QCOMPARE(view(), 3);
+        QVERIFY(go("/dashboard-home/"));
+        QCOMPARE(view(), 1);
+        QVERIFY(go("first"));
+        QVERIFY(go("second"));
+        const auto revised = backend.parseLovelaceYaml(
+            "views:\n"
+            "  - {path: other}\n"
+            "  - {path: home}\n"
+            "  - {path: second, subview: true}\n"
+            "  - {path: unrelated, subview: true}\n");
+        QVERIFY(scene.object->setProperty("document", revised["document"]));
+        QTRY_COMPARE(view(), 2);
+        scene.call("back");
+        QCOMPARE(view(), 1);
+        QVERIFY(go("second"));
+        QVERIFY(go("other"));
+        QVERIFY(go("second"));
+        scene.call("back");
+        QCOMPARE(view(), 0);
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelacePagedFilterAndForegroundCapacity() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","studio"},{"enabled",true}}});
+        home.setRoute("studio", "route");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        QVariantList entities;
+        for (int i = 1; i <= 129; ++i) entities.append(QString("light.room_%1").arg(i));
+        QVariantMap card{{"type","entity-filter"},{"state_filter",QVariantList{"on"}},
+                         {"entities",entities},{"show_empty",false}};
+        Scene scene(backend, "lovelace/LovelaceCard.qml", {{"width",340},{"card",card},
+            {"board",QVariantMap{{"editing",false}}},{"installationId","studio"},{"live",true}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        auto *pager = visualChild(scene.window.contentItem(), "lovelaceFilter");
+        QVERIFY(pager);
+        const auto page = scene.engine.newQObject(pager);
+        QTRY_COMPARE(home.watches_.size(), 128);
+        QTRY_VERIFY(scene.object->property("implicitHeight").toDouble() > 0);
+        QVERIFY(pager->property("paged").toBool());
+        QVERIFY(!pager->property("incomplete").toBool());
+        QTRY_VERIFY(!requests.isEmpty());
+        const auto respond = [&](const QString &light) {
+            const auto sub = requests.takeLast()[2].toJsonObject();
+            QCOMPARE(sub["op"].toString(), "subscribe");
+            QVariantList rows;
+            for (const auto &ref : sub["bindings"].toArray()) {
+                QVERIFY(!ref.toObject().contains("filter_watch"));
+                const auto entity = ref.toObject()["entity_id"].toString();
+                rows.append(QVariantMap{{"entity_id",entity},{"domain","light"},{"state",entity == light ? "on" : "off"}});
+            }
+            home.receiveMessage("studio", "route", {{"type","desktop_result"},{"id",sub["id"].toString()},
+                {"ok",true},{"rows",rows}});
+        };
+        respond("light.room_128");
+        QTRY_VERIFY(visualChild(scene.window.contentItem(), "lovelaceLeaf-light.room_128"));
+        page.property("nextPage").callWithInstance(page);
+        QTRY_COMPARE(home.houses_["studio"].readings.size(), 1);
+        QTRY_VERIFY(!requests.isEmpty());
+        respond("light.room_129");
+        QTRY_VERIFY(visualChild(scene.window.contentItem(), "lovelaceLeaf-light.room_129"));
+        page.property("previousPage").callWithInstance(page);
+        QTRY_COMPARE(home.houses_["studio"].readings.size(), 128);
+        Scene feed(backend, "widgets/homeassistant/EntitySubscription.qml",
+                   {{"bridge", QVariant::fromValue(&home)},{"watching",true},
+                    {"binding",QVariantMap{{"installationId","studio"},{"entityId","sensor.outside"}}}});
+        QVERIFY2(feed.object, qPrintable(feed.errors));
+        QTRY_VERIFY(!feed.object->property("handle").toString().isEmpty());
+        QVERIFY(pager->property("pageSize").toInt() < 128);
+        QVERIFY(!pager->property("incomplete").toBool());
+        scene.object->setProperty("live", false);
+        QTRY_COMPARE(home.watches_.size(), 1);
+        // With a foreground subscription already occupying a slot, show a
+        // partial result, then recover as soon as the slot is free.
+        page.property("reset").callWithInstance(page);
+        scene.object->setProperty("live", true);
+        QTRY_VERIFY(pager->property("incomplete").toBool());
+        feed.object->setProperty("watching", false);
+        QTRY_VERIFY(!pager->property("incomplete").toBool());
+        QTRY_COMPARE(home.houses_["studio"].readings.size(), 128);
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelacePictureFilterLifetime_data() {
+        QTest::addColumn<bool>("showEmpty");
+        QTest::newRow("hide-when-empty") << false;
+        QTest::newRow("keep-when-empty") << true;
+    }
+
+    void lovelacePictureFilterLifetime() {
+        QFETCH(bool, showEmpty);
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","studio"},{"enabled",true}}});
+        home.setRoute("studio", "route");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        QVariantMap card{{"type","entity-filter"},{"state_filter",QVariantList{"on"}},
+                         {"entities",QVariantList{"switch.gate"}},{"show_empty",showEmpty},
+                         {"card",QVariantMap{{"type","picture-glance"},{"camera_image","camera.front"}}}};
+        Scene scene(backend, "lovelace/LovelaceCard.qml", {{"width",340},{"card",card},
+            {"board",QVariantMap{{"editing",false}}},{"installationId","studio"},{"live",true}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_VERIFY(!requests.isEmpty());
+        const auto id = requests.first()[2].toJsonObject()["id"].toString();
+        const auto deliver = [&](const QString &type, const QString &state) {
+            const QVariantList rows{QVariantMap{{"entity_id","switch.gate"},{"domain","switch"},{"state",state}}};
+            home.receiveMessage("studio", "route", {{"type",type},{"id",id},{"ok",true},{"rows",rows}});
+        };
+        const auto camera = [&] { return home.houses_["studio"].readings.contains("camera.front"); };
+        deliver("desktop_result", "off");
+        QTRY_COMPARE(camera(), showEmpty);
+        QTRY_COMPARE(scene.object->property("implicitHeight").toDouble() > 0, showEmpty);
+        deliver("desktop_states", "on");
+        QTRY_VERIFY(camera());
+        QTRY_VERIFY(visualChild(scene.window.contentItem(), "lovelaceLeaf-switch.gate"));
+        deliver("desktop_states", "off");
+        QTRY_COMPARE(camera(), showEmpty);
+        QTRY_COMPARE(scene.object->property("implicitHeight").toDouble() > 0, showEmpty);
+        scene.object->setProperty("live", false);
+        QTRY_VERIFY(home.watches_.isEmpty());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceSharedFilterPredicates() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","studio"},{"enabled",true}}});
+        home.setRoute("studio", "route");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QVariantList rows, rules;
+        for (int i = 0; i < 10; ++i) {
+            rows.append(QString("light.room_%1").arg(i));
+            rules.append(QVariantMap{{"condition","state"},{"entity_id",QString("switch.check_%1").arg(i)},{"state","on"}});
+        }
+        rows.append(QVariantMap{{"entity","light.other"},{"state_filter",QVariantList{"off"}}});
+        QVariantMap card{{"type","entity-filter"},{"conditions",rules},{"entities",rows},{"show_empty",false}};
+        Scene scene(backend, "lovelace/LovelaceCard.qml", {{"width",340},{"card",card},
+            {"board",QVariantMap{{"editing",false}}},{"installationId","studio"},{"live",false}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        auto *filter = visualChild(scene.window.contentItem(), "lovelaceFilter");
+        QVERIFY(filter);
+        const auto count = [&] { return scene.engine.newQObject(filter).property("dependencies").property("length").toInt(); };
+        QCOMPARE(count(), 0);
+        QVERIFY(home.watches_.isEmpty());
+        scene.object->setProperty("live", true);
+        QTRY_COMPARE(count(), 11);
+        QTRY_COMPARE(home.watches_.size(), 11);
+        QVERIFY(home.houses_["studio"].readings.contains("light.other"));
+        scene.object->setProperty("board", QVariantMap{{"editing",true}});
+        QTRY_COMPARE(count(), 0);
+        scene.object->setProperty("live", false);
+        QTRY_VERIFY(home.watches_.isEmpty());
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceNestedCapacityNoticeRecovers() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","studio"},{"enabled",true}}});
+        home.setRoute("studio", "route");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QString handle;
+        for (int i = 0; i < 128; ++i) {
+            handle = home.watch("studio", {{"entity_id",QString("light.lamp_%1").arg(i)}})["handle"].toString();
+            QVERIFY(!handle.isEmpty());
+        }
+        const auto data = backend.parseLovelaceYaml("type: vertical-stack\ncards:\n"
+            "  - type: conditional\n    conditions: [{entity: switch.gate, state: 'on'}]\n"
+            "    card: {type: entity, entity: sensor.garden}\n");
+        QVERIFY2(data["error"].toString().isEmpty(), qPrintable(data["error"].toString()));
+        Scene scene(backend, "lovelace/LovelaceCard.qml", {{"width",340},{"card",data["document"]},
+            {"board",QVariantMap{{"editing",false}}},{"installationId","studio"},{"live",true}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_VERIFY(scene.object->property("implicitHeight").toInt() > 0);
+        QVERIFY(!visualChild(scene.window.contentItem(), "lovelaceLeaf-sensor.garden"));
+        home.unwatch(handle);
+        QTRY_VERIFY(home.houses_["studio"].readings.contains("switch.gate"));
+        QTRY_COMPARE(scene.object->property("implicitHeight").toInt(), 0);
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void lovelaceNestedVisibilitySurvivesScroll() {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        home.setInstallations({QVariantMap{{"id","studio"},{"enabled",true}}});
+        home.setRoute("studio", "route");
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        const auto data = backend.parseLovelaceYaml("type: vertical-stack\ncards:\n"
+            "  - type: conditional\n    conditions: [{condition: state, entity: switch.gate, state: 'on'}]\n"
+            "    card: {type: entity, entity: sensor.garden}\n");
+        QVERIFY2(data["error"].toString().isEmpty(), qPrintable(data["error"].toString()));
+        QVariantMap viewport{{"width",340},{"height",200},{"contentY",0}};
+        Scene scene(backend, "lovelace/LovelaceCard.qml", {{"width",340},{"card",data["document"]},
+            {"board",QVariantMap{{"editing",false}}},{"installationId","studio"},{"live",true},{"viewport",viewport}});
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        QTRY_VERIFY(!requests.isEmpty());
+        const auto id = requests.first()[2].toJsonObject()["id"].toString();
+        const auto deliver = [&](const QString &type, const QString &state) {
+            const QVariantList rows{QVariantMap{{"entity_id","switch.gate"},{"domain","switch"},{"state",state}}};
+            home.receiveMessage("studio", "route", {{"type",type},{"id",id},{"ok",true},{"rows",rows}});
+        };
+        deliver("desktop_result", "on");
+        const auto extent = [&] { return scene.object->property("implicitHeight").toInt(); };
+        QTRY_VERIFY(extent() > 0);
+        QTRY_COMPARE(home.watches_.size(), 2);
+        const auto height = extent();
+        viewport["contentY"] = 500;
+        scene.object->setProperty("viewport", viewport);
+        QTRY_COMPARE(home.watches_.size(), 1);
+        QVERIFY(home.houses_["studio"].readings.contains("switch.gate"));
+        QCoreApplication::processEvents();
+        QCOMPARE(extent(), height);
+        deliver("desktop_states","off");
+        QTRY_COMPARE(extent(), 0);
+        deliver("desktop_states","on");
+        QTRY_COMPARE(extent(), height);
+        viewport["contentY"] = 0;
+        scene.object->setProperty("viewport", viewport);
+        QTRY_COMPARE(home.watches_.size(), 2);
+        QCOMPARE(extent(), height);
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
     void yamlCoversWidgetCatalogue() {
         QTemporaryDir dir;
         DesktopBackend backend(nullptr, dir.path());
@@ -758,7 +1698,8 @@ private slots:
             QVERIFY2(error.isEmpty(), qPrintable(kind + ": " + error));
             const auto settings = doc["settings"].toObject();
             QVERIFY2(settings.contains("icon") && settings.contains("iconColor"), qPrintable(kind));
-            QCOMPARE(settings.contains("display"), def.contains("filter"));
+            QCOMPARE(settings.contains("display"), def.contains("filter") || kind == "HaLovelace");
+            QCOMPARE(settings.contains("lovelaceYaml"), kind == "HaLovelace");
             QCOMPARE(settings.contains("action"), kind == "HaPage" ||
                 (def["control"].toBool() && kind != "HaEntity" && kind != "HaLight"));
             QCOMPARE(settings.contains("gaugeMin"), kind == "HaGauge");

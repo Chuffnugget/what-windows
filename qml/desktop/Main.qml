@@ -2,6 +2,7 @@
 import QtQuick
 import QtQuick.Controls.Basic
 import "controls"
+import "lovelace"
 
 ApplicationWindow {
     id: root
@@ -19,7 +20,12 @@ ApplicationWindow {
     onActiveChanged: if (!active) board.stopInteraction()
 
     signal closeRequested()
+    signal dismissRequested()
     ProfileImportReview {}
+    LovelaceEditor {
+        id: lovelaceEditor
+        board: root.workspaceBoard
+    }
     function flushForClose() {
         return board.flushAutoSave() && backendManager.flushPendingWrites();
     }
@@ -65,6 +71,11 @@ ApplicationWindow {
 
     Item {
         id: workspace
+        // Let focused controls and popups consume Escape before the canvas.
+        Keys.onEscapePressed: event => {
+            if (!event.isAutoRepeat && event.modifiers === Qt.NoModifier)
+                root.dismissRequested()
+        }
         visible: root.visible && root.visibility !== Window.Minimized
         anchors.fill: parent
         enabled: !root.quitting && !root.introRunning
@@ -93,6 +104,7 @@ ApplicationWindow {
             anchors.bottom: parent.bottom
             WidgetBoard {
                 id: board
+                onLovelaceRequested: (mode, id, path) => lovelaceEditor.begin(mode, id, path)
                 onWidgetLimitReached: (message) => root.saveError = message
                 anchors.fill: parent
                 deferInitialLoad: true
@@ -103,7 +115,7 @@ ApplicationWindow {
                 anchors.centerIn: parent
                 width: Math.min(360, parent.width - 48)
                 spacing: 16
-                visible: board.widgetCount === 0 && board._loadedAfterSplash && !board.exiting
+                visible: !board.isDashboard && board.widgetCount === 0 && board._loadedAfterSplash && !board.exiting
                 Text {
                     font.family: Theme.fontFamily
                     width: parent.width
@@ -131,6 +143,11 @@ ApplicationWindow {
                     primary: true
                     onClicked: board.profileReady ? sidebar.showAddMenu() : sidebar.togglePanel("profiles")
                 }
+                QuietButton {
+                    visible: board.profileReady
+                    text: qsTr("Import Lovelace YAML")
+                    onClicked: board.openLovelace("import")
+                }
             }
         }
         Item {
@@ -147,17 +164,18 @@ ApplicationWindow {
         }
         Shortcut {
             sequence: "Ctrl+Shift+A"
-            enabled: board.profileReady
+            enabled: board.profileReady && !lovelaceEditor.visible
             onActivated: sidebar.showAddMenu()
         }
         Shortcut {
             sequence: "Ctrl+0"
+            enabled: !board.isDashboard && !lovelaceEditor.visible
             onActivated: board.fitToWidgets()
         }
         Shortcut {
             sequence: "Ctrl+I"
-            enabled: board.profileReady
-            onActivated: sidebar.togglePanel("widget")
+            enabled: board.profileReady && !lovelaceEditor.visible
+            onActivated: board.isDashboard ? board.openLovelace("dashboard") : sidebar.togglePanel("widget")
         }
         Shortcut {
             sequence: "Escape"

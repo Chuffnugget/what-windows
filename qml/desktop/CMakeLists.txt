@@ -42,6 +42,17 @@ qt_add_qml_module(what_desktop
         controls/ThemedMenuItem.qml
         Main.qml
         WidgetBoard.qml
+        lovelace/LovelaceDashboard.qml
+        lovelace/LovelaceCard.qml
+        lovelace/LovelaceLeaf.qml
+        lovelace/LayoutGroup.qml
+        lovelace/LovelaceFilter.qml
+        lovelace/LovelaceLayout.js
+        lovelace/LeafCards.js
+        lovelace/LovelaceWidget.qml
+        lovelace/LovelaceInspector.qml
+        lovelace/LovelaceEditor.qml
+        lovelace/Editor.js
         WidgetCard.qml
         widgets/MissingWidget.qml
         widgets/homeassistant/ActionFields.qml
@@ -103,6 +114,8 @@ target_sources(what_desktop PRIVATE
     ../../src/modules/desktop/DesktopArchive.cpp
     ../../src/modules/desktop/DesktopLayoutYaml.h
     ../../src/modules/desktop/DesktopLayoutYaml.cpp
+    ../../src/modules/desktop/DesktopLovelace.h
+    ../../src/modules/desktop/DesktopLovelace.cpp
     ../../src/modules/desktop/DesktopBackend.h
     ../../src/modules/desktop/DesktopBackend.cpp
     ../../src/modules/desktop/DesktopIconLibrary.h
@@ -116,7 +129,7 @@ target_include_directories(what_desktop PUBLIC ../../src)
 target_compile_definitions(what_desktop PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(what_desktop PUBLIC Qt6::Quick PRIVATE Qt6::QuickControls2 Qt6::Widgets Qt6::Concurrent what_settings yaml-cpp::yaml-cpp)
 if(WIN32)
-    target_link_libraries(what_desktop PRIVATE dwmapi)
+    target_link_libraries(what_desktop PRIVATE dwmapi comctl32)
 endif()
 qt_add_shaders(what_desktop desktop_shaders
     PREFIX /what/desktop BATCHABLE

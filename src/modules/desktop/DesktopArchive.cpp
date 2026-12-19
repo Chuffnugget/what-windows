@@ -113,7 +113,7 @@ QJsonObject portableBindings(QJsonObject profile) {
     for (qsizetype index = 0; index < widgets.size(); ++index) {
         auto widget = widgets[index].toObject();
         const auto kind = widget["kind"].toString();
-        const bool displayCanControl = kind == "HaLight" || kind == "HaEntity";
+        const bool displayCanControl = kind == "HaLight" || kind == "HaEntity" || kind == "HaLovelace";
         auto settings = widget["settings"].toObject();
         bool changed = false;
         for (const auto *role : {"display", "action", "templateHome"}) {

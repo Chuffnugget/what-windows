@@ -3,6 +3,7 @@
 #include "DesktopSettingsStore.h"
 #include "DesktopArchive.h"
 #include "DesktopLayoutYaml.h"
+#include "DesktopLovelace.h"
 #include <QFileDialog>
 #include <QFutureWatcher>
 #include <QJsonArray>
@@ -60,6 +61,17 @@ QVariantMap DesktopBackend::parseWidgetYaml(const QString &text) const {
 
 QString DesktopBackend::entityDataYaml(const QVariantMap &data) const {
     return QString::fromUtf8(DesktopLayoutYaml::encode(QJsonObject::fromVariantMap(data)));
+}
+
+QVariantMap DesktopBackend::parseLovelaceYaml(const QString &text) const {
+    QString error;
+    const auto document = DesktopLovelace::parse(text.toUtf8(), error);
+    return {{"error", error}, {"document", document.toVariantMap()},
+            {"warnings", error.isEmpty() ? DesktopLovelace::warnings(document) : QStringList{}}};
+}
+
+QString DesktopBackend::lovelaceYaml(const QJsonObject &document) const {
+    return QString::fromUtf8(DesktopLovelace::encode(document));
 }
 
 bool DesktopBackend::saveSetting(const QString& key, const QVariant& value)

@@ -25,6 +25,7 @@ Item {
             tidy: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
             profiles: "M3 7l9-4 9 4-9 4zM3 12l9 4 9-4M3 17l9 4 9-4",
             inspector: "M3 4h18v16H3zM15 4v16",
+            dashboard: "M3 3h7v10H3zM14 3h7v6h-7zM3 17h7v4H3zM14 13h7v8h-7z",
             settings: "M4 6h4m4 0h8M4 12h10m4 0h2M4 18h2m4 0h10M8 3v6M14 9v6M6 15v6",
             zoomIn: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14M16 16l5 5M8 11h6M11 8v6",
             zoomOut: "M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14M16 16l5 5M8 11h6",

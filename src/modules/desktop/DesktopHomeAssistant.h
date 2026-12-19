@@ -58,6 +58,7 @@ signals:
     void localOriginsChanged();
     void defaultInstallationIdChanged();
     void watchCapacityAvailable(QString installation);
+    void watchCapacityNeeded(QString installation);
     void result(QString requestId, bool ok, QVariantMap payload);
     void request(QString installation, QString route, QJsonObject message);
 private:

@@ -19,14 +19,17 @@ public:
     void setMainWindow(QWindow* win);
 
     // Re-apply your “desktop sticky + fullscreen minus taskbar” chrome
-    Q_INVOKABLE void applyStartupChrome(bool activate = true);
+    Q_INVOKABLE void applyStartupChrome(bool activate = false);
 
     // Convenience ops used by tray:
     Q_INVOKABLE void showNormal(bool activate = true);
     void showCanvas(bool activate);
+    void restorePinned();
     void bringToFront();
+    bool raised() const;
+    void dismiss();
     Q_INVOKABLE void minimize();
-    Q_INVOKABLE void stickyFullscreen(bool activate = true); // same as applyStartupChrome()
+    Q_INVOKABLE void stickyFullscreen(bool activate = false); // same as applyStartupChrome()
 
 private:
     void sizeToAvailableGeometry(); // fills the screen minus taskbar

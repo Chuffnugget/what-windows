@@ -1,5 +1,6 @@
 #include "DesktopLayoutYaml.h"
 #include "DesktopArchive.h"
+#include "DesktopLovelace.h"
 #include "app/ConfigurationFile.h"
 #include "app/SettingsStore.h"
 #include <QFile>
@@ -106,6 +107,9 @@ QJsonObject settingDefaults(const QString &kind) {
                                                        "registryId", "service", "variant", "field", "data"});
             } else if (kind == "HaPage") {
                 options["action"] = bindingFields({"installationId", "installationName", "service"});
+            } else if (kind == "HaLovelace") {
+                options["display"] = bindingFields({"installationId", "installationName"});
+                options["lovelaceYaml"] = "";
             }
             result.insert(kind, options);
         }
@@ -174,6 +178,20 @@ QJsonObject DesktopLayoutYaml::decodeWidget(const QJsonObject &doc, QString &err
     if (!doc["settings"].isObject()) return fail("Widget settings must be a mapping.");
     const auto defaults = settingDefaults(kind);
     const auto settings = projectSettings(doc["settings"].toObject(), defaults, false);
+    if (kind == "HaLovelace") {
+        if (settings.contains("lovelaceYaml") && !settings["lovelaceYaml"].isString())
+            return fail("Lovelace YAML must be text.");
+        if (!allowOmittedGeometry) {
+            if (settings.contains("dashboard"))
+                return fail("Use Import Lovelace YAML to create a dashboard profile.");
+            const auto yaml = settings["lovelaceYaml"].toString();
+            if (!yaml.isEmpty()) {
+                const auto config = DesktopLovelace::parse(yaml.toUtf8(), error);
+                if (!error.isEmpty()) return {};
+                if (config.contains("views")) return fail("A freeform widget takes one Lovelace card.");
+            }
+        }
+    }
     if (!allowOmittedGeometry) {
         static const QRegularExpression expression(QStringLiteral("\\{[\\{%#]"));
         const auto data = settings["action"].toObject()["data"].toObject();
@@ -184,6 +202,8 @@ QJsonObject DesktopLayoutYaml::decodeWidget(const QJsonObject &doc, QString &err
         for (auto it = defaults.begin(); it != defaults.end(); ++it) {
             const auto value = settings.value(it.key());
             if (value.isUndefined()) continue;
+            // Lovelace source is opaque here, even if a Markdown card contains Jinja.
+            if (kind == "HaLovelace" && it.key() == "lovelaceYaml") continue;
             const QStringList templateFields{"visible", "caption", "icon", "iconColor", "label", "decimals",
                                               "gaugeMin", "gaugeMax", "warningThreshold"};
             if (value.isString() && expression.match(value.toString()).hasMatch()) {

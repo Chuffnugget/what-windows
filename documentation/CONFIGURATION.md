@@ -25,7 +25,15 @@ their existing Windows account protection; changing the file format does not dec
 
 WHAT saves discovered sensor names and metadata in `settings.yaml.catalog.jsonl` beside the profile. Live readings are collected again after startup. Older profiles move their embedded catalogue into this file after the first successful cache write. A missing or damaged cache is rebuilt from the sensors as they report.
 
-When a network adapter disappears, WHAT can remove its unused readings from the browser. A reading you set to unshared stays unshared if the adapter returns. Favourites, icon and widget bindings, and custom precision or fast-update settings keep the reading in the catalogue.
+When a network adapter is missing from two complete Windows scans in a row, WHAT
+retires its shared readings from the browser and stops publishing them. A disconnected
+adapter still counts as present. Favourites and readings used by icons or Desktop
+widgets stay in the catalogue. Failed scans do not count towards retirement.
+
+The profile remembers each retired reading's selection and publishing settings.
+If the same adapter returns, its readings resume with their previous Local and
+Cloud permissions. Readings you unshared stay unshared. To remove old registrations
+from Home Assistant, [review unshared entities](USER-GUIDE.md#review-unshared-entities).
 
 The local file contains private identity and cached data. Use **Export Configuration**
 for a portable backup that omits those values. A complete profile backup should also

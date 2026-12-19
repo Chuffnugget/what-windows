@@ -165,7 +165,7 @@ bool valid(const QString &key, const QJsonValue &value) {
         return number(value, ranges[key].first, ranges[key].second, key != "sample_seconds");
     if (key == "modules/haweb/mode")
         return value == "windowed" || value == "fullscreen" || value == "desktop" || value == "pip";
-    if (key == "modules/haweb/hotkey")
+    if (key == "modules/haweb/hotkey" || key == "modules/desktop/hotkey")
         return value.isString() && WebOptions::validHotkey(value.toString());
     if (key == "modules/haweb/url") {
         if (!string(value, 2048)) return false;
@@ -306,7 +306,8 @@ static QJsonObject snapshotForDesktop(QSettings &settings, const QString &deskto
     for (const auto &key : settings.allKeys()) {
         // Allowlist before reading: never serialize identities, tokens, private keys or sensor caches.
         if (!booleanKeys.contains(key) && !ranges.contains(key) && key != "license" && key != "publishingPreset" &&
-            key != "modules/haweb/url" && key != "modules/haweb/mode" && key != "modules/haweb/hotkey" && key != "modules/haweb/options" &&
+            key != "modules/desktop/hotkey" && key != "modules/haweb/url" && key != "modules/haweb/mode" &&
+            key != "modules/haweb/hotkey" && key != "modules/haweb/options" &&
             key != "ui/window_mode" && key != "ui/theme" && key != "ui/transition_style" && key != "ui/module_order" && key != "browser/source" &&
             key != "remote/url" && key != "selected" && key != "favourites" && key != "colours/recent" &&
             key != "colours/favourites" && key != "mqtt/options" && key != "tray/sensors" && key != "tray/main" && key != "taskbar/icons" &&

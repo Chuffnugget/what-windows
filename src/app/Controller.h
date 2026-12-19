@@ -884,8 +884,12 @@ private:
     // Cached rows have no live status until their own collector delivers its first sample.
     QHash<QString, QMap<int, QSet<QString>>> unconfirmedReadingIds;
     QSet<QString> historicalReadingIds, missingNetworkReadings;
-    bool networkPrunePending = false;
-    QSet<QString> configuredReadingIds() const;
+    // Only complete adapter scans can confirm a disappearance. Keep the user's
+    // sharing choice separate from the active selection while an adapter is gone.
+    QSet<QString> networkRetirementCandidates, dormantNetworkSelection;
+    bool networkPrunePending = false, networkSelectionChecked = false;
+    QSet<QString> configuredReadingIds(bool includeSelection = true) const;
+    void saveReadingSelection();
     void pruneMissingNetworkReadings();
     void scheduleCatalogPersistence();
     qsizetype catalogSourceIndexSize = -1;

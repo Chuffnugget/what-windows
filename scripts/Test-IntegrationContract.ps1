@@ -38,8 +38,8 @@ if (!$python) { throw 'Native Windows Python 3.12+ is required on PATH for the i
 $venv = Join-Path $ProjectRoot 'build/contract-python-win32'
 if (!(Test-Path "$venv/Scripts/python.exe")) { Invoke-Checked $python @('-m','venv',$venv) }
 $python = "$venv/Scripts/python.exe"
-$dependencies = @('pytest','aiohttp','voluptuous','PyYAML')
-$imports = @('pytest','aiohttp','voluptuous','yaml')
+$dependencies = @('pytest','aiohttp','voluptuous','PyYAML','Pillow')
+$imports = @('pytest','aiohttp','voluptuous','yaml','PIL.Image')
 if ($MqttFixture) {
     $MqttFixture = (Resolve-Path -LiteralPath $MqttFixture -ErrorAction Stop).Path
     $dependencies += @('amqtt==0.11.4','paho-mqtt>=2,<3','cryptography')

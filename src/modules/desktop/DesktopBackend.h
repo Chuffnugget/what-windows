@@ -38,6 +38,8 @@ public:
     Q_INVOKABLE QString widgetYaml(const QVariantMap &widget) const;
     Q_INVOKABLE QString entityDataYaml(const QVariantMap &data) const;
     Q_INVOKABLE QVariantMap parseWidgetYaml(const QString &text) const;
+    Q_INVOKABLE QVariantMap parseLovelaceYaml(const QString &text) const;
+    Q_INVOKABLE QString lovelaceYaml(const QJsonObject &document) const;
     QVariantList importSources() const { return importSources_; }
     QColor accentColor() const;
 

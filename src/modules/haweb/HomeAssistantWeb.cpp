@@ -1,4 +1,5 @@
 #include "HomeAssistantWebState.h"
+#include "GlobalHotkey.h"
 #include <QCoreApplication>
 #include <QCursor>
 #include <QDir>
@@ -14,8 +15,8 @@
 #include <commctrl.h>
 
 namespace {
-constexpr int overlayHotkeyId = 0x5748;
-constexpr int pipHotkeyId = 0x5749;
+constexpr int overlayHotkeyId = GlobalHotkey::webOverlay;
+constexpr int pipHotkeyId = GlobalHotkey::webPip;
 constexpr int pipTitleHeight = 44; // 28-pixel toolbar plus the two 8-pixel resize margins.
 
 // Qt 6.11 excludes sent WM_MOVING/WM_SIZING messages from application-wide
@@ -37,39 +38,6 @@ LRESULT CALLBACK pipWindowProcedure(HWND hwnd, UINT message, WPARAM wParam, LPAR
         RemoveWindowSubclass(hwnd, pipWindowProcedure, hookId);
     }
     return DefSubclassProc(hwnd, message, wParam, lParam);
-}
-
-bool hotkeyParts(const QString &text, UINT &modifiers, UINT &key) {
-    if (text.isEmpty()) {
-        modifiers = key = 0;
-        return true;
-    }
-    const QKeySequence sequence(text, QKeySequence::PortableText);
-    if (sequence.count() != 1 || sequence[0].key() == Qt::Key_unknown)
-        return false;
-    const auto combination = sequence[0];
-    const auto flags = combination.keyboardModifiers();
-    modifiers = MOD_NOREPEAT;
-    if (flags & Qt::ControlModifier)
-        modifiers |= MOD_CONTROL;
-    if (flags & Qt::AltModifier)
-        modifiers |= MOD_ALT;
-    if (flags & Qt::ShiftModifier)
-        modifiers |= MOD_SHIFT;
-    if (flags & Qt::MetaModifier)
-        modifiers |= MOD_WIN;
-    if (!(modifiers & (MOD_CONTROL | MOD_ALT | MOD_WIN)))
-        return false;
-    const int qtKey = combination.key();
-    if ((qtKey >= Qt::Key_A && qtKey <= Qt::Key_Z) || (qtKey >= Qt::Key_0 && qtKey <= Qt::Key_9))
-        key = UINT(qtKey);
-    else if (qtKey >= Qt::Key_F1 && qtKey <= Qt::Key_F24)
-        key = VK_F1 + qtKey - Qt::Key_F1;
-    else if (qtKey == Qt::Key_Space)
-        key = VK_SPACE;
-    else
-        return false;
-    return true;
 }
 
 } // namespace
@@ -328,7 +296,7 @@ void HomeAssistantWeb::registerHotkey() {
         if (d->testing || !d->active || shortcut.isEmpty())
             return;
         UINT modifiers = 0, key = 0;
-        if (hotkeyParts(shortcut, modifiers, key))
+        if (GlobalHotkey::parts(shortcut, modifiers, key))
             registered = RegisterHotKey(nullptr, id, modifiers, key);
         if (!registered)
             error = label + " hotkey is unavailable or already used by another app. Choose a different combination.";

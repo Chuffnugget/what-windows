@@ -17,6 +17,27 @@ This is the ChuffHUD canvas integrated into WHAT. It uses WHAT's existing progra
 icon, startup registration and tray menu. Closing the canvas leaves WHAT running.
 Disabling the module closes the canvas and retains its saved profiles.
 
+## Desktop hotkey
+
+Press **Ctrl+Alt+D** from any app to bring WHAT Desktop forward on the selected
+monitor. The hotkey works while WHAT is running and the module is enabled,
+including when WHAT is in the system tray.
+
+- **Pinned canvas** opens behind your apps and stays there when you click a widget.
+  The hotkey or **WHAT Desktop > Bring Desktop to Front** in the tray menu
+  temporarily raises the same canvas.
+  Press the hotkey again or **Escape** to return to your previous app. Switching
+  apps also sends the canvas back behind your windows.
+- **Open in a Normal Window** gives you a resizable window. The hotkey brings it
+  forward or minimises it if it already has focus.
+
+To change the shortcut, type a combination such as `Ctrl+Shift+F8` in
+**Modules > WHAT Desktop > Desktop hotkey**. Press **Enter** or select **Apply**.
+Use **Ctrl**, **Alt** or **Meta** (the Windows key) with a letter, digit,
+**F1** through **F24** or **Space**. You can add **Shift**. If WHAT rejects a
+combination, it shows the error and keeps the previous setting. To disable the
+hotkey, select **Clear** and then **Apply**.
+
 ## Canvas and widgets
 
 - Right-click the canvas or use **+** to add a widget. Expand a category to
@@ -52,6 +73,7 @@ Disabling the module closes the canvas and retains its saved profiles.
 
 | Shortcut | Action |
 | --- | --- |
+| Ctrl+Alt+D (default) | Bring Desktop forward or send it back |
 | Edit / Done button | Unlock / lock layout |
 | Hold Control | Temporarily unlock layout |
 | Shift-drag / middle-drag | Pan |
@@ -59,7 +81,64 @@ Disabling the module closes the canvas and retains its saved profiles.
 | Ctrl+Shift+A | Add a widget |
 | Ctrl+0 | Fit the board |
 | Ctrl+I | Toggle the widget inspector |
-| Escape | Cancel link selection |
+| Escape | Cancel link selection or return a raised canvas to the desktop |
+
+## Lovelace dashboards and cards
+
+1. In Home Assistant, edit the dashboard and copy the YAML from its **Raw configuration editor**. To copy one card, open its editor and choose **Show code editor**.
+2. In WHAT Desktop, open **Profiles → Import Lovelace YAML**. You can also use the dashboard icon below **+** on the right sidebar.
+3. Paste the YAML and pick a paired home. If you haven't paired a home yet, you can save, edit and export a draft. The preview sends no commands and subscribes to no entities.
+4. For a dashboard, check the new profile name and choose **Create profile**. Your previous profile stays in **Profiles**. For one card, choose **Add card** on a freeform grid.
+
+Try this dashboard with your own entity IDs.
+
+```yaml
+title: Downstairs
+views:
+  - title: Kitchen
+    type: sections
+    sections:
+      - type: grid
+        cards:
+          - type: heading
+            heading: Kitchen
+          - type: tile
+            entity: light.kitchen
+            features:
+              - type: light-brightness
+          - type: gauge
+            entity: sensor.kitchen_humidity
+            min: 0
+            max: 100
+```
+
+**Edit or share a dashboard.** Use **+** to add a card to the current view. Choose **Edit** and the pencil on a card to change its common fields or edit its YAML. Use the dashboard icon or **Ctrl+I** for the whole dashboard. Choose **Copy YAML** to copy the local version back to Home Assistant. WHAT does not update the original dashboard automatically.
+
+To activate an offline draft, open the whole dashboard, choose a home, review the YAML and save. Editing an individual card leaves the dashboard's approval unchanged. When you add a section to a view that previously held cards directly, WHAT keeps those cards in the first section.
+
+**Link views.** For links such as `/dashboard-home/kitchen`, enter `/dashboard-home` in **Dashboard path**. WHAT saves this setting with the profile. If left blank, it uses the dashboard's `url_path` or `/lovelace`. A view hidden from the tabs can still be opened by a local link. Links to other dashboards stay blocked. Back follows the views you visited unless a subview supplies its own `back_path`.
+
+**Combine cards from several homes.** A dashboard uses one paired installation. On a freeform grid, each Lovelace card can use a different home. Select the card in Edit mode and choose **Edit or copy Lovelace card** in the inspector. The separate **Selected widget → YAML** tab also includes WHAT's grid coordinates and settings.
+
+**Add from Sensor Browser.** On a dashboard, **Add to WHAT Desktop** creates a tile in the current view, in the last section if the view has sections. Select an entity from the dashboard's home. A panel view can contain only one card.
+
+### Compatibility
+
+WHAT renders supported cards with its native controls. Layouts adapt to the available width, so spacing and controls can differ from the web dashboard.
+
+| Feature | Desktop behaviour |
+| --- | --- |
+| Views | Sections, masonry, sidebar, panel, tabs, subviews and navigation between imported views. Views restricted to named HA users stay hidden. |
+| Layout | Grids, horizontal and vertical stacks, headings with entity or button badges, conditional cards and common entity filters. State and numeric conditions support entity lists and comparisons against another entity in the same home. Unsupported visibility rules stay hidden outside Edit mode. |
+| Controls | Tiles, buttons, lights, climate, media and other entity controls use the actions granted to this PC. Tap, hold and double-tap can open details, navigate, toggle or call a supported action for one entity. |
+| Readings | Entities, glance, sensors, gauges, weather, camera snapshots, calendar and to-do cards. History and statistics graphs use WHAT's one-hour history and show each series separately. |
+| Web content | Markdown displays as plain text. Third-party cards keep their YAML and show a placeholder. WHAT does not run dashboard JavaScript, load external images or open arbitrary links. Use Home Assistant Web for the original frontend. |
+
+**Large entity filters.** Use the arrows to check the next or previous group of entities. The range counts the rows being checked, including rows that don't match. Only the current page is evaluated. Each home can stream up to 128 distinct subscriptions at once. A filter can shrink its page to make room for a visible control. If results are partial, choose **Smaller pages** or free up subscriptions. A paused filter can be restarted with **Retry**.
+
+Paste one expanded YAML document, up to 2 MiB and 512 cards, badges and entity rows combined. Expand includes, anchors and aliases first. Keep secrets out of the YAML. WHAT retains the pasted source until a visual or individual card edit rewrites it. That rewrite keeps other options but can change formatting and remove comments.
+
+Lovelace YAML is included in profile and full configuration exports, including any URLs and action parameters you pasted. Check it before sharing. When you import a shared `.whatdesktop` profile, select a home and review the YAML before enabling controls.
 
 ## Editing widget YAML
 
@@ -222,8 +301,8 @@ sign in as usual. [Home Assistant permission and action setup](https://github.co
 When importing a shared desktop profile, choose which local installation corresponds
 to each home, or leave it unassigned. Select each action again in the widget editor
 before using it. For an automatic entity widget or a Light widget, selecting the entity again confirms the control target.
-Shared profiles omit saved action arguments and installation-specific
-registry IDs. A full WHAT configuration backup keeps the original bindings.
+Shared profiles omit saved WHAT action arguments and installation-specific
+registry IDs. Embedded Lovelace YAML remains intact. A full WHAT configuration backup keeps the original bindings.
 
 ### Adding a widget type
 
@@ -243,9 +322,9 @@ receives its data through the selected installation's existing connection.
 ## Window and storage
 
 The default view fills the screen's work area behind other applications. Click
-**Desktop** in WHAT's sidebar to bring the canvas forward. Switching to another
-app returns the canvas to the desktop. Choose **Open in a Normal Window** for a
-resizable window. Both views share WHAT's taskbar presence. You can add a
+**Desktop** in WHAT's sidebar to open or restore the canvas. To bring it over
+other apps, use the [Desktop hotkey](#desktop-hotkey).
+Both views share WHAT's taskbar presence. You can add a
 dedicated Desktop shortcut on WHAT's **Taskbar** page. The tray menu also
 provides windowed, minimise and close actions.
 

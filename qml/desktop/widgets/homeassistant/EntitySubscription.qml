@@ -7,6 +7,7 @@ Item {
     property var bridge: null
     property var binding: ({})
     property bool watching: false
+    property bool filterWatch: false
     readonly property string identity: binding.template ? JSON.stringify([binding.installationId, binding.template]) : JSON.stringify([Bindings.key(binding), !!binding.attribute])
     property var activeReference: ({})
     property string activeInstallation: ""
@@ -56,6 +57,7 @@ Item {
         activeInstallation = binding.installationId;
         activeReference = binding.template ? {template: binding.template} : Bindings.wire(binding);
         if (binding.attribute) activeReference.remote_attributes = true;
+        if (filterWatch) activeReference.filter_watch = true;
         const attempt = bridge.watch(activeInstallation, activeReference);
         limitReached = attempt.atCapacity === true;
         if (!attempt.handle) {

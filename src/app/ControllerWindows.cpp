@@ -61,9 +61,8 @@ bool sameReadingMetadata(const QJsonObject &before, const QJsonObject &after) {
 // Readings that reveal what is being listened to. All of them are gated by
 // sources/media_titles, so new metadata readings join the list here instead of
 // multiplying the same condition across every filter.
-bool gatedByMediaTitles(const QString &id) {
-    return id == "win_media_title" || id == "win_media_artist" || id == "win_media_album_art";
-}
+const QStringList mediaMetadataIds{"win_media_title", "win_media_artist", "win_media_album_art"};
+
 QString searchText(const QVariantMap &row) {
     const auto name = row.value("name").toString();
     QString text = row.value("source").toString() + " / " + row.value("group").toString() + " " + name;
@@ -245,7 +244,7 @@ bool Controller::readingBrowserEnabled(const QJsonObject &row) const {
         return false;
     if (id.startsWith("win_media_") && !options["media"].toBool())
         return false;
-    if (gatedByMediaTitles(id) && !options["media_titles"].toBool())
+    if (mediaMetadataIds.contains(id) && !options["media_titles"].toBool())
         return false;
     if (id.startsWith("win_notifications_") && !options["notifications"].toBool())
         return false;
@@ -468,6 +467,16 @@ void Controller::saveSources(const QVariantMap &options) {
     const auto valid = sourceOptions();
     if (options.contains("media") && !options.value("media").toBool())
         ++*commandEpoch;
+    if ((options.contains("media") && !options.value("media").toBool()) ||
+        (options.contains("media_titles") && !options.value("media_titles").toBool())) {
+        // If access is restored before the next poll, wait for new values.
+        for (const auto &id : mediaMetadataIds) {
+            if (!catalog.contains(id))
+                continue;
+            catalog[id]["available"] = false;
+            catalog[id]["value"] = QJsonValue::Null;
+        }
+    }
     for (auto it = options.cbegin(); it != options.cend(); ++it)
         if (valid.contains(it.key()))
             settings.setValue("sources/" + it.key(), it.value().toBool());
@@ -686,6 +695,8 @@ Controller::prepareReadingsUpdate(const QString &source, int scope) {
         unconfirmedReadingIds.clear();
         historicalReadingIds.clear();
         missingNetworkReadings.clear();
+        networkRetirementCandidates.clear();
+        networkSelectionChecked = false;
         for (auto it = catalog.cbegin(); it != catalog.cend(); ++it) {
             const auto &row = it.value();
             const auto source = row.value("source").toString();
@@ -755,9 +766,15 @@ Controller::prepareReadingsUpdate(const QString &source, int scope) {
     };
 }
 
-QSet<QString> Controller::configuredReadingIds() const {
-    auto ids = selected | favourites;
+QSet<QString> Controller::configuredReadingIds(bool includeSelection) const {
+    auto ids = favourites;
+    if (includeSelection)
+        ids.unite(selected);
     for (auto it = publishingPolicies.constBegin(); it != publishingPolicies.constEnd(); ++it) {
+        // A saved sharing rule can be restored without keeping a dead adapter
+        // in the active catalogue. Local bindings below still take precedence.
+        if (!includeSelection && selected.contains(it.key()))
+            continue;
         const auto policy = it.value().toObject();
         // A disabled network reading keeps its sharing policy in settings even
         // after its adapter disappears and we retire its display metadata.
@@ -781,21 +798,45 @@ QSet<QString> Controller::configuredReadingIds() const {
 }
 
 void Controller::pruneMissingNetworkReadings() {
-    if (!networkPrunePending)
+    if (!networkSelectionChecked) {
+        // The index may have been built before settings were restored. An import
+        // or a previously retired adapter can have a selection but no cache row.
+        for (const auto &id : std::as_const(selected))
+            if (id.startsWith("win_net_") && !catalog.contains(id))
+                missingNetworkReadings.insert(id);
+        networkSelectionChecked = true;
+        networkPrunePending = !missingNetworkReadings.isEmpty();
+    }
+    if (!networkPrunePending && networkRetirementCandidates.isEmpty())
         return;
     networkPrunePending = false;
+    const auto previousCandidates = std::exchange(networkRetirementCandidates, {});
     if (missingNetworkReadings.isEmpty())
         return;
-    const auto pinned = configuredReadingIds();
+    const auto pinned = configuredReadingIds(false);
     const auto live = reportedReadingIds.value("windows");
     const bool indexValid = catalogSourceIndexSize == catalog.size();
     const auto previousSize = catalog.size();
+    const auto previousSelection = selected.size();
     for (auto it = missingNetworkReadings.begin(); it != missingNetworkReadings.end();) {
-        // Wi-Fi details can disappear while WLAN access is disabled on a live adapter.
+        // A disconnected interface still reports "connected = false". WLAN
+        // details can also disappear independently of the adapter itself.
         const auto adapter = it->section('_', 0, 2);
-        if (pinned.contains(*it) || live.contains(adapter + "_connected")) {
+        if (pinned.contains(*it) || live.contains(adapter + "_connected") ||
+            live.contains(adapter + "_ssid") || live.contains(adapter + "_wifi_signal")) {
             ++it;
             continue;
+        }
+        if (selected.contains(*it)) {
+            // Require two complete samples so a single transient omission
+            // cannot withdraw a shared reading from Home Assistant.
+            if (!previousCandidates.contains(*it)) {
+                networkRetirementCandidates.insert(*it);
+                ++it;
+                continue;
+            }
+            selected.remove(*it);
+            dormantNetworkSelection.insert(*it);
         }
         catalog.remove(*it);
         it = missingNetworkReadings.erase(it);
@@ -804,6 +845,11 @@ void Controller::pruneMissingNetworkReadings() {
         if (indexValid)
             catalogSourceIndexSize = catalog.size();
         scheduleCatalogPersistence();
+    }
+    if (selected.size() != previousSelection) {
+        log(QString("Retired %1 shared readings for missing network adapters")
+                .arg(previousSelection - selected.size()));
+        publishPolicy();
     }
 }
 
@@ -833,8 +879,15 @@ void Controller::applyReadingsUpdate(const QString &source, const ReadingsUpdate
             historicalReadingIds.insert(id);
     }
     historicalReadingIds.subtract(update.appeared);
-    if (source == "windows")
+    if (source == "windows") {
         missingNetworkReadings.subtract(update.appeared);
+        networkRetirementCandidates.subtract(update.appeared);
+        if (!dormantNetworkSelection.isEmpty()) {
+            for (const auto &id : update.appeared)
+                if (dormantNetworkSelection.remove(id))
+                    selected.insert(id);
+        }
+    }
     catalog.applyChanges(update.before, update.after);
     bool pruned = false;
     if (!disappeared.isEmpty() && historicalReadingIds.size() > historicalCacheSize) {
@@ -874,10 +927,10 @@ void Controller::applyReadingsUpdate(const QString &source, const ReadingsUpdate
     if (initialize && update.hasReadings) {
         selected.unite(update.recommended & sourceIds);
         settings.setValue(selectionKey, true);
-        settings.setValue("selected", QStringList(selected.begin(), selected.end()));
+        saveReadingSelection();
     }
     if (update.metadataChanged || !update.inserted.isEmpty() || pruned) {
-        settings.setValue("selected", QStringList(selected.begin(), selected.end()));
+        saveReadingSelection();
         scheduleCatalogPersistence();
     }
 }
@@ -1100,7 +1153,7 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
                     allowed = allowed && options["security"].toBool();
                 if (id.startsWith("win_media_"))
                     allowed = mediaReady && options["media"].toBool();
-                if (gatedByMediaTitles(id))
+                if (mediaMetadataIds.contains(id))
                     allowed = allowed && options["media_titles"].toBool();
                 if (id.startsWith("win_notifications_"))
                     allowed = allowed && options["notifications"].toBool();
@@ -1317,7 +1370,7 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
                 return false;
             if (id.startsWith("win_media_") && !options["media"].toBool())
                 return false;
-            if (gatedByMediaTitles(id) && !options["media_titles"].toBool())
+            if (mediaMetadataIds.contains(id) && !options["media_titles"].toBool())
                 return false;
             if (id.startsWith("win_notifications_") && !options["notifications"].toBool())
                 return false;

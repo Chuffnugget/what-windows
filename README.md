@@ -129,6 +129,8 @@ Check for updates automatically in the background and install them from within t
 
 Put Home Assistant readings and controls on your Windows desktop. Pick a home and an entity to get a widget that follows its capabilities, from a dimmable light to an air conditioner with temperature, mode and fan controls. A single canvas can show a temperature from one house and operate a device in another. Each home decides what the paired PC can view and control. [Set up WHAT Desktop](documentation/DESKTOP.md#home-assistant-widgets)
 
+Already have a dashboard? [Paste its Lovelace YAML](documentation/DESKTOP.md#lovelace-dashboards-and-cards) to create a Desktop profile, or add individual cards alongside your existing widgets. You can edit the local copy and copy its YAML back to Home Assistant.
+
 ## Planned features
 
 - Linux desktop app support, with **LHAT** as a tentative name.

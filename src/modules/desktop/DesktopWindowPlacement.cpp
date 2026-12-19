@@ -51,8 +51,7 @@ void DesktopWindowPlacement::sizeToAvailableGeometry()
 void DesktopWindowPlacement::showCanvas(bool activate)
 {
     if (!mainWindow_) return;
-    // Suppress activation only during the native show. A later click or Open
-    // Desktop must still be able to focus the canvas and its editors.
+    // Editors can still take keyboard focus once the canvas is visible.
     if (!activate) mainWindow_->setFlag(Qt::WindowDoesNotAcceptFocus, true);
     mainWindow_->setVisibility(QWindow::Windowed);
     if (!activate) mainWindow_->setFlag(Qt::WindowDoesNotAcceptFocus, false);
@@ -67,12 +66,29 @@ void DesktopWindowPlacement::applyStartupChrome(bool activate)
     desktop_.reset();
 #endif
     sizeToAvailableGeometry();
-    showCanvas(activate);
     sticky_ = true;
 #ifdef Q_OS_WIN
-    if (!desktop_) desktop_ = std::make_unique<DesktopPlacement>(nullptr, true);
+    // Pin the hidden HWND before its first frame, including the intro.
+    desktop_ = std::make_unique<DesktopPlacement>(nullptr, true);
     desktop_->attach(mainWindow_);
 #endif
+    showCanvas(false);
+    if (activate) bringToFront();
+}
+
+void DesktopWindowPlacement::restorePinned()
+{
+    if (!mainWindow_) return;
+    if (!mainWindow_->isVisible() || mainWindow_->visibility() == QWindow::Minimized) {
+#ifdef Q_OS_WIN
+        if (sticky_ && mainWindow_->handle()) {
+            // Qt's normal restore can activate the window synchronously.
+            ShowWindow(reinterpret_cast<HWND>(mainWindow_->winId()), SW_SHOWNOACTIVATE);
+        } else
+#endif
+            showCanvas(false);
+    }
+    dismiss();
 }
 
 void DesktopWindowPlacement::showNormal(bool activate)
@@ -92,16 +108,37 @@ void DesktopWindowPlacement::showNormal(bool activate)
 void DesktopWindowPlacement::bringToFront()
 {
     if (!mainWindow_) return;
+#ifdef Q_OS_WIN
+    // Restoring a minimised HWND can activate it synchronously, even if
+    // the Qt window was given WindowDoesNotAcceptFocus for the show.
+    const auto previous = DesktopPlacement::foregroundWindow();
+#endif
     if (!mainWindow_->isVisible() || mainWindow_->visibility() == QWindow::Minimized)
-        mainWindow_->showNormal();
+        showCanvas(false);
 #ifdef Q_OS_WIN
     if (desktop_) {
-        desktop_->bringToFront();
+        desktop_->bringToFront(previous);
         return;
     }
 #endif
     mainWindow_->requestActivate();
     mainWindow_->raise();
+}
+
+bool DesktopWindowPlacement::raised() const
+{
+#ifdef Q_OS_WIN
+    return desktop_ && desktop_->raised();
+#else
+    return false;
+#endif
+}
+
+void DesktopWindowPlacement::dismiss()
+{
+#ifdef Q_OS_WIN
+    if (desktop_) desktop_->dismiss();
+#endif
 }
 
 void DesktopWindowPlacement::minimize()
@@ -110,7 +147,12 @@ void DesktopWindowPlacement::minimize()
 
 #ifdef Q_OS_WIN
     desktop_.reset();
-    mainWindow_->showMinimized();
+    // Minimising an inactive canvas with Qt's activating show command can
+    // switch focus to a different app behind the one the user was using.
+    if (sticky_ && mainWindow_->handle() && !mainWindow_->isActive())
+        ShowWindow(reinterpret_cast<HWND>(mainWindow_->winId()), SW_SHOWMINNOACTIVE);
+    else
+        mainWindow_->showMinimized();
 #else
     mainWindow_->setVisibility(QWindow::Minimized);
 #endif

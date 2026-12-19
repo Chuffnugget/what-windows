@@ -63,7 +63,8 @@ Item {
 
         onStopped: root.progress = 0
         onFinished: Qt.callLater(function () {
-            if (root.repeatOnHover)
+            // The intro can be destroyed before this queued callback runs.
+            if (root && root.repeatOnHover)
                 root.playOnHover();
         })
     }

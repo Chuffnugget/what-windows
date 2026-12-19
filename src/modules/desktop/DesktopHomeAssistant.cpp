@@ -232,13 +232,16 @@ QVariantMap DesktopHomeAssistant::watch(const QString &installation, const QVari
     auto house = houses_.find(installation);
     if (house == houses_.end() || key.isEmpty()) return {};
     if (binding.contains("template") && !house->templates) return {};
-    if (!house->readings.contains(key) && house->readings.size() >= maximumWatches)
-        return {{"atCapacity", true}};
     if (!house->readings.contains(key)) {
         const auto ref = reference(binding);
         const auto bytes = QJsonDocument(QJsonObject::fromVariantMap(ref)).toJson(QJsonDocument::Compact).size() + 1;
-        if (house->bindingBytes + bytes > 60000)
+        if (house->readings.size() >= maximumWatches || house->bindingBytes + bytes > 60000) {
+            // A paged filter can give up part of its page for a visible control.
+            // The priority hint stays on this PC, outside the wire reference.
+            if (!binding.value("filter_watch").toBool())
+                emit watchCapacityNeeded(installation);
             return {{"atCapacity", true}};
+        }
         auto &reading = house->readings[key];
         reading.updates = new DesktopReadingUpdates(this);
         reading.binding = ref;

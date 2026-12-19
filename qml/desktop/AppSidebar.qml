@@ -12,7 +12,10 @@ Rectangle {
     radius: 0
     border.color: Theme.separator
     enabled: !board.exiting
-    function showAddMenu() { sidebar.board.editMode = true; sidebar.board.showWidgetMenu(addButton); }
+    function showAddMenu() {
+        if (!board.isDashboard) board.editMode = true;
+        board.showWidgetMenu(addButton);
+    }
     function togglePanel(page) {
         if (board.inspectorOpen && board.inspectorPage === page)
             board.inspectorOpen = false;
@@ -46,7 +49,8 @@ Rectangle {
             width: 40
             height: 36
             text: sidebar.board.editing ? qsTr("Done") : qsTr("Edit")
-            ToolTip.text: qsTr("Edit layout to move and resize widgets. Hold Control for temporary editing. Shift-drag or middle-drag to pan.")
+            ToolTip.text: sidebar.board.isDashboard ? qsTr("Edit individual Lovelace cards")
+                : qsTr("Edit layout to move and resize widgets. Hold Control for temporary editing. Shift-drag or middle-drag to pan.")
             onClicked: sidebar.board.editMode = !sidebar.board.editMode
         }
         RailButton {
@@ -54,13 +58,22 @@ Rectangle {
             id: addButton
             objectName: "addWidgetButton"
             glyph: "add"
-            text: qsTr("Add to board · Ctrl+Shift+A")
+            text: sidebar.board.isDashboard ? qsTr("Add card to this view · Ctrl+Shift+A") : qsTr("Add to board · Ctrl+Shift+A")
             checked: sidebar.board.widgetPickerOpen
             onClicked: sidebar.showAddMenu()
+        }
+        RailButton {
+            height: sidebar.height < 600 ? 30 : 36
+            visible: sidebar.height >= 600 || sidebar.board.isDashboard
+            objectName: "lovelaceButton"
+            glyph: "dashboard"
+            text: sidebar.board.isDashboard ? qsTr("Edit or copy dashboard YAML") : qsTr("Import Lovelace dashboard or card")
+            onClicked: sidebar.board.openLovelace()
         }
     }
     Column {
         id: navigationGroup
+        visible: !sidebar.board.isDashboard
         objectName: "sidebarNavigationGroup"
         anchors.horizontalCenter: parent.horizontalCenter
         y: Math.max(topGroup.y + topGroup.height + 12, Math.min((sidebar.height - height) / 2, settingsGroup.y - height - 12))
@@ -138,6 +151,7 @@ Rectangle {
         RailButton {
             height: sidebar.height < 600 ? 30 : 36
             objectName: "sidebarInspectorButton"
+            visible: !sidebar.board.isDashboard
             enabled: sidebar.board.profileReady
             glyph: "inspector"
             text: qsTr("Widget inspector · Ctrl+I")

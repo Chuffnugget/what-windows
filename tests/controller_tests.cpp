@@ -2020,6 +2020,67 @@ private slots:
         }
     }
 
+    void desktopHotkeyModuleControls() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.setAnimationsEnabled(false);
+        UpdateManager updater(dir.path(), true);
+        QQmlApplicationEngine engine;
+        engine.setInitialProperties({{"controller", QVariant::fromValue(&local)},
+                                     {"updater", QVariant::fromValue(&updater)}});
+        engine.load(QUrl("qrc:/qml/Main.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window);
+        window->show();
+        QVERIFY(QTest::qWaitForWindowExposed(window));
+        QVERIFY(QMetaObject::invokeMethod(window, "openModule", Q_ARG(QVariant, QString("desktop"))));
+        local.setModuleEnabled("desktop", true);
+        QTRY_VERIFY(visualItem(window->contentItem(), "desktopHotkey"));
+        auto *input = visualItem(window->contentItem(), "desktopHotkey");
+        auto *apply = visualItem(window->contentItem(), "desktopHotkeyApply");
+        auto *clear = visualItem(window->contentItem(), "desktopHotkeyClear");
+        auto *error = visualItem(window->contentItem(), "desktopHotkeyError");
+        QVERIFY(input->isEnabled() && apply && clear && error);
+        QCOMPARE(input->property("text").toString(), "Ctrl+Alt+D");
+        QVERIFY(!apply->isEnabled());
+        input->setProperty("text", "D");
+        QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        QVERIFY(!error->property("text").toString().isEmpty());
+        QCOMPARE(local.desktop->hotkey(), "Ctrl+Alt+D");
+        input->setProperty("text", "Ctrl+Shift+J");
+        local.desktop->setOpenOnStart(true);
+        QCOMPARE(input->property("text").toString(), "Ctrl+Shift+J");
+        QVERIFY(QMetaObject::invokeMethod(input, "accepted"));
+        QCOMPARE(local.desktop->hotkey(), "Ctrl+Shift+J");
+        QVERIFY(error->property("text").toString().isEmpty());
+        QVERIFY(!apply->isEnabled());
+        QVERIFY(QMetaObject::invokeMethod(clear, "clicked"));
+        QVERIFY(input->property("text").toString().isEmpty());
+        QCOMPARE(local.desktop->hotkey(), "Ctrl+Shift+J");
+        QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        QVERIFY(local.desktop->hotkey().isEmpty());
+        // Neither entry point is the temporary overlay shortcut. Exercise
+        // the actual QML handlers with a closed Desktop between opens.
+        for (const auto *name : {"desktopNavigation", "desktopOpen"}) {
+            local.desktop->shutdown();
+            QVERIFY(!local.desktop->running());
+            auto *button = visualItem(window->contentItem(), name);
+            QVERIFY2(button && button->isEnabled(), name);
+            window->requestActivate();
+            QTRY_VERIFY(window->isActive());
+            QVERIFY(QMetaObject::invokeMethod(button, "clicked"));
+            QVERIFY(local.desktop->running());
+            auto *canvas = local.desktop->window();
+            QTRY_VERIFY(canvas->isVisible());
+            if (QGuiApplication::platformName() == "windows") {
+                QCoreApplication::processEvents();
+                QVERIFY2(window->isActive() && !canvas->isActive(), name);
+            }
+        }
+        local.setModuleEnabled("desktop", false);
+    }
+
     void homeAssistantWebModuleControls() {
         QTemporaryDir dir;
         Controller local(dir.path(), true);
@@ -6181,6 +6242,7 @@ private slots:
         QTemporaryDir dir, imported;
         QSettings profile(dir.filePath("settings.yaml"), SettingsStore::format());
         profile.setValue("ui/animations", true);
+        profile.setValue("modules/desktop/hotkey", "Ctrl+Alt+J");
         {
             DesktopBackend desktop(nullptr, dir.filePath("desktop"));
             const QVariantMap document{{"profile", QVariantMap{{"name", "Work"}, {"version", 1}}},
@@ -6201,6 +6263,8 @@ private slots:
         const auto original = ConfigurationFile::snapshot(profile, &error);
         QVERIFY2(error.isEmpty(), qPrintable(error));
         QVERIFY(original.contains("desktop/profiles"));
+        QCOMPARE(original["modules/desktop/hotkey"].toString(), QString("Ctrl+Alt+J"));
+        QVERIFY(!ConfigurationFile::decode(ConfigurationFile::encode({{"modules/desktop/hotkey", "D"}})).error.isEmpty());
         QCOMPARE(original["desktop/profiles"].toObject()["profiles"].toArray().size(), profileCount);
         const auto decoded = ConfigurationFile::decode(ConfigurationFile::encode(original));
         QVERIFY2(decoded.error.isEmpty(), qPrintable(decoded.error));
@@ -6214,6 +6278,7 @@ private slots:
         QVERIFY2(result.startsWith("Configuration imported."), qPrintable(result));
         QCOMPARE(destination.value("device_id").toString(), QString("unchanged"));
         QVERIFY(!destination.contains("desktop/profiles"));
+        QCOMPARE(destination.value("modules/desktop/hotkey").toString(), QString("Ctrl+Alt+J"));
         QCOMPARE(DesktopArchive::capture(imported.filePath("desktop"), error), original["desktop/profiles"].toObject());
         QCOMPARE(QDir(imported.path()).entryList({"desktop.before-import-*"}, QDir::Dirs).size(), 1);
         auto invalid = original["desktop/profiles"].toObject();
@@ -6964,6 +7029,140 @@ private slots:
         local.pruneMissingNetworkReadings();
         QVERIFY(!local.catalog.contains("win_net_wifi_ssid"));
         QVERIFY(!local.catalog.contains("win_net_wifi_connected"));
+    }
+
+    void sharedNetworkReadingsRetireOnlyAfterConfirmedAbsence() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        ++local.collectionGeneration;
+        local.stopService();
+        local.sampleTimer.stop();
+        local.catalog.clear();
+        local.selected.clear();
+        local.publishingPolicies = {};
+        local.settings.setValue("windows_selection_initialized", true);
+        // A saved profile can contain many adapter generations, or no cache at all.
+        QJsonArray previous;
+        const QStringList metrics{"connected", "link", "download", "upload", "received", "sent", "ip"};
+        for (int n = 0; n < 138; ++n) {
+            for (const auto &metric : metrics) {
+                const auto id = QString("win_net_%1_%2").arg(n).arg(metric);
+                local.selected.insert(id);
+                if (n < 133)
+                    local.publishingPolicies.insert(id, QJsonObject{{"scope", 1}});
+                previous.append(row(id, 1));
+            }
+        }
+        const QString uncached = "win_net_uncached_upload";
+        const QString wifi = "win_net_wifi_ssid";
+        const QString pinned = "win_net_pinned_download";
+        const QString other = "win_disk_saved_percent";
+        local.selected.unite({uncached, wifi, pinned, other});
+        local.favourites.insert(pinned);
+        previous.append(row(pinned, 42));
+        previous.append(row(wifi, "Network", "text"));
+        previous.append(row(other, 40));
+        local.mergeReadings("windows", previous, 1);
+        const QJsonArray disconnected{row("win_net_wifi_connected", false, "binary")};
+        // A partial collection can invalidate values, but cannot retire a reading.
+        local.mergeReadings("windows", disconnected, 1);
+        local.mergeReadings("windows", disconnected, 1);
+        const auto before = local.selected;
+        QCOMPARE(before.size(), 970);
+        const auto completeScan = [&] {
+            local.mergeReadings("windows", disconnected, 1);
+            local.pruneMissingNetworkReadings();
+        };
+        completeScan();
+        QCOMPARE(local.selected, before);
+        // A return between complete scans cancels the pending retirement.
+        local.mergeReadings("windows", previous, 1);
+        local.pruneMissingNetworkReadings();
+        completeScan();
+        QVERIFY(local.selected.contains("win_net_1_link"));
+        QVERIFY(!local.selected.contains(uncached));
+        completeScan();
+        const QSet<QString> remaining{wifi, pinned, other};
+        QCOMPARE(local.selected, remaining);
+        QCOMPARE(local.dormantNetworkSelection.size(), 967);
+        QVERIFY(!local.catalog.contains("win_net_1_link"));
+        QVERIFY(local.catalog.contains(pinned));
+        QVERIFY(local.catalog.contains(wifi));
+        const auto frame = local.snapshot();
+        QCOMPARE(frame["selected_sensor_ids"].toArray().size(), remaining.size());
+        for (const auto &v : frame["sensors"].toArray())
+            QVERIFY(remaining.contains(v.toObject()["id"].toString()));
+        const auto revision = local.catalogMetadataRevision;
+        const auto epoch = local.snapshotEpoch;
+        completeScan();
+        QCOMPARE(local.catalogMetadataRevision, revision);
+        QCOMPARE(local.snapshotEpoch, epoch);
+        QVERIFY(local.networkRetirementCandidates.isEmpty());
+    }
+
+    void retiredNetworkSelectionSurvivesRestartAndRespectsUnsharing() {
+        QTemporaryDir dir;
+        const auto path = SettingsStore::profilePath(dir.path(), true);
+        const QString cloud = "win_net_vpn_upload";
+        const QString localOnly = "win_net_vpn_download";
+        const QString unshared = "win_net_vpn_ip";
+        const QJsonArray present{row("win_net_vpn_connected", true, "binary"), row(cloud, 12),
+                                 row(localOnly, 10), row(unshared, "fixture", "text")};
+        const QJsonArray absent{row("win_net_other_connected", false, "binary")};
+        {
+            QSettings profile(path, SettingsStore::format());
+            profile.setValue("modules/windows/enabled", false);
+            profile.setValue("sources/hwinfo", false);
+            profile.setValue("service_enabled", false);
+            profile.setValue("windows_selection_initialized", true);
+            profile.setValue("selected", QStringList{cloud, localOnly});
+            profile.setValue("publishing/" + cloud, QVariantMap{{"scope", 2}, {"high", true}});
+            profile.setValue("publishing/" + unshared, QVariantMap{{"scope", 3}});
+            profile.sync();
+        }
+        for (int run = 0; run < 2; ++run) {
+            Controller local(dir.path(), true);
+            local.sampleTimer.stop();
+            local.settings.setValue("modules/windows/enabled", true);
+            if (!run)
+                local.mergeReadings("windows", present, 1);
+            for (int n = 0; n < 2; ++n) {
+                local.mergeReadings("windows", absent, 1);
+                local.pruneMissingNetworkReadings();
+            }
+            const auto retired = local.snapshot();
+            QVERIFY(retired["selected_sensor_ids"].toArray().isEmpty());
+            QVERIFY(retired["sensors"].toArray().isEmpty());
+            if (!run) {
+                // A subsequent unrelated edit must neither erase nor widen saved scopes.
+                local.setSensorEnabled(cloud, true);
+                QVERIFY(!local.selected.contains(cloud));
+                local.setSensorEnabled("win_net_other_connected", true);
+                local.setSensorEnabled("win_net_other_connected", false);
+                QCOMPARE(local.settings.value("selected").toStringList().count(cloud), 1);
+                continue;
+            }
+            local.mergeReadings("windows", present, 1);
+            local.pruneMissingNetworkReadings();
+            const auto restored = local.snapshot();
+            PublishingPolicy api, mqtt;
+            const auto lanRows = api.apply(restored, false, 0)["sensors"].toArray();
+            const auto cloudRows = mqtt.apply(restored, true, 0)["sensors"].toArray();
+            QCOMPARE(lanRows.size(), 1);
+            QCOMPARE(lanRows.first().toObject()["id"].toString(), localOnly);
+            QCOMPARE(cloudRows.size(), 1);
+            QCOMPARE(cloudRows.first().toObject()["id"].toString(), cloud);
+            QVERIFY(local.publishingPolicies.value(cloud).toObject()["high"].toBool());
+            QVERIFY(!local.selected.contains(unshared));
+            for (int n = 0; n < 2; ++n) {
+                local.mergeReadings("windows", absent, 1);
+                local.pruneMissingNetworkReadings();
+            }
+            local.selectSensors("none");
+            local.mergeReadings("windows", present, 1);
+            QVERIFY(local.selected.isEmpty());
+            QVERIFY(local.settings.value("selected").toStringList().isEmpty());
+        }
     }
 
     void disabledNetworkReadingsKeepTheirPolicyAfterRetirement() {
@@ -19471,6 +19670,44 @@ private slots:
         const auto values = local.controlState()["values"].toObject();
         QVERIFY(!values.contains("win_media_album_art"));
         QCOMPARE(values.value("win_media_state").toString(), QString("Playing"));
+        const QSet<QString> art{"win_media_album_art"};
+        const auto reading = [&] { return local.allReadings(&art).first().toObject(); };
+        QVERIFY(reading()["available"].toBool());
+        local.saveSources({{"media_titles", false}});
+        QVERIFY(!reading()["available"].toBool());
+        QVERIFY(reading()["value"].isNull());
+        // Re-authorising before the worker completes must not revive old art.
+        local.saveSources({{"media_titles", true}});
+        QVERIFY(reading()["value"].isNull());
+    }
+
+    void albumArtTracksThumbnailChanges() {
+        const auto makeCover = [](Qt::GlobalColor colour) {
+            QImage image(64, 64, QImage::Format_RGB32);
+            image.fill(colour);
+            QBuffer buffer;
+            if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "BMP"))
+                return QByteArray{};
+            return buffer.data();
+        };
+        const auto red = makeCover(Qt::red);
+        const auto blue = makeCover(Qt::blue);
+        QVERIFY(!red.isEmpty());
+        QCOMPARE(red.size(), blue.size());
+
+        // A live stream may supply a different cover of exactly the same
+        // length while app, title and artist all stay constant.
+        AlbumArtCache cache;
+        const auto first = cache.update(red);
+        QVERIFY(!first.isEmpty());
+        QVERIFY(first.isSharedWith(cache.update(red)));
+        const auto next = cache.update(blue);
+        QVERIFY(!next.isEmpty());
+        QVERIFY(next != first);
+        QVERIFY(cache.update({}).isEmpty());
+        QCOMPARE(cache.update(blue), next);
+        QVERIFY(cache.update("bad thumbnail").isEmpty());
+        QCOMPARE(cache.update(red), first);
     }
 
     void encodeAlbumArtStaysWithinWireCaps() {

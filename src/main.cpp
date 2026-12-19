@@ -271,7 +271,8 @@ int main(int argc, char **argv) {
         QObject::connect(controller.trayManager(), &SensorTrayManager::openRequested, &app, openTrayManager);
         auto *desktop = controller.desktop;
         auto *desktopMenu = menu.addMenu("WHAT Desktop");
-        QObject::connect(desktopMenu->addAction("Open Desktop"), &QAction::triggered, desktop, &WhatDesktop::bringToFront);
+        QObject::connect(desktopMenu->addAction("Open Desktop"), &QAction::triggered, desktop, [desktop] { desktop->open(); });
+        QObject::connect(desktopMenu->addAction("Bring Desktop to Front"), &QAction::triggered, desktop, &WhatDesktop::bringToFront);
         QObject::connect(desktopMenu->addAction("Open Windowed"), &QAction::triggered, desktop, [desktop] { desktop->open(true); });
         QObject::connect(desktopMenu->addAction("Minimise"), &QAction::triggered, desktop, &WhatDesktop::minimise);
         QObject::connect(desktopMenu->addAction("Close Desktop"), &QAction::triggered, desktop, &WhatDesktop::close);

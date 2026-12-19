@@ -74,8 +74,12 @@ Once you have pressed **Remove**, closing the dialog cannot cancel the request.
 
 The default review includes enabled entities only. **Review disabled entities
 only** starts a separate review. Disabled entities use no enabled slots.
-An unavailable reading stays protected while it is selected. After removal,
-Home Assistant keeps Recorder history and reloads the integration for that PC.
+An unavailable reading stays protected while it is selected. If a network adapter
+disappears from two complete Windows scans, WHAT automatically stops sharing its
+readings unless they are favourites or used by an icon or Desktop widget. This
+makes the retired readings eligible for review. Leave their registrations in place
+if you expect to reconnect the adapter. After removal, Home Assistant keeps
+Recorder history and reloads the integration for that PC.
 
 To update existing pairing credentials, select the installation in **Pair This PC**
 and use **Replace Token**. Only its token changes. Copy its new pairing details,
@@ -583,8 +587,12 @@ all groups default to off. Disabling Windows also blocks its commands.
 - Monitor: a button requests display sleep; input or another app may wake it.
 
 Media permission shares playback and volume state even if those individual
-sensors are unchecked. Titles, artist information and album art still require the separate
-media-title privacy option. URL contents and pairing secrets are not logged.
+sensors are unchecked. For track details, enable **Include Track Title and Artist**
+under **Modules → Windows → Media**. To share the cover, also select **Album art**
+in **Sensors** for the intended Local or Cloud connection. WHAT checks the
+current media session for a new cover every 15 seconds. Home Assistant shows
+the cover as an image entity, and on the Windows media player if you enable
+playback control. URL contents and pairing secrets are not logged.
 
 Commands require the existing authenticated TLS connection. They run on a
 dedicated QThread worker and are never automatically retried. Sleep, hibernate,

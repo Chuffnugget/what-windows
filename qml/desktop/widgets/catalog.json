@@ -552,6 +552,19 @@
     "control": true
   },
   {
+    "kind": "HaLovelace",
+    "pickerCategory": "Desktop",
+    "title": "Lovelace card",
+    "icon": "mdi:view-dashboard-outline",
+    "group": "Home Assistant",
+    "description": "Paste Home Assistant card YAML on this grid",
+    "initialWidth": 400,
+    "initialHeight": 280,
+    "version": 1,
+    "view": "lovelace/LovelaceWidget.qml",
+    "editor": "lovelace/LovelaceInspector.qml"
+  },
+  {
     "kind": "HaPage",
     "pickerCategory": "Navigation",
     "title": "Open Home Assistant page",

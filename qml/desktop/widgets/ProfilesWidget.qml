@@ -269,6 +269,45 @@ Item {
         }
     }
 
+    GridPopup {
+        id: confirmLovelaceExport
+        property string profileName: ""
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(420, parent ? parent.width - 24 : 420)
+        padding: Theme.spaceL
+        modal: true
+        focus: true
+        closePolicy: Popup.CloseOnEscape
+        background: Rectangle {
+            color: Theme.surface
+            border.color: Theme.outline
+            radius: Theme.cornerRadius
+        }
+        contentItem: ColumnLayout {
+            spacing: Theme.spaceM
+            Label {
+                Layout.fillWidth: true
+                color: Theme.ink
+                font.family: Theme.fontFamily
+                textFormat: Text.PlainText
+                wrapMode: Text.Wrap
+                text: qsTr("Export “%1” with its complete Lovelace YAML? This includes any private URLs, text and action parameters you pasted. Review these before sharing the file.").arg(confirmLovelaceExport.profileName)
+            }
+            RowLayout {
+                Layout.alignment: Qt.AlignRight
+                QuietButton { text: qsTr("Cancel"); onClicked: confirmLovelaceExport.close() }
+                ActionButton {
+                    text: qsTr("Export with YAML")
+                    onClicked: {
+                        confirmLovelaceExport.close();
+                        backendManager.exportProfile(confirmLovelaceExport.profileName);
+                    }
+                }
+            }
+        }
+    }
+
     function makeDefault(name) {
         if (!backendManager || !name)
             return;
@@ -611,17 +650,26 @@ Item {
                     text: qsTr("Export Profile")
                     onClicked: {
                         if (board && !board.flushAutoSave()) return;
-                        backendManager.exportProfile(selectedProfile);
+                        const profile = backendManager.loadProfile(selectedProfile);
+                        if (profile.widgets?.some(w => w.settings?.lovelaceYaml)) {
+                            confirmLovelaceExport.profileName = selectedProfile;
+                            confirmLovelaceExport.open();
+                        } else backendManager.exportProfile(selectedProfile);
                     }
                 }
                 QuietButton {
                     text: qsTr("Import Profile")
                     onClicked: backendManager.importProfile()
                 }
+                QuietButton {
+                    visible: !!root.board?.profileReady
+                    text: qsTr("Import Lovelace YAML")
+                    onClicked: root.board.openLovelace("import")
+                }
             }
             Text {
                 width: parent.width
-                text: qsTr("For Rename or Duplicate, enter a new name above. Profile files contain only Desktop layouts. WHAT’s full configuration export includes every Desktop profile.")
+                text: qsTr("For Rename or Duplicate, enter a new name above. Exports include any pasted Lovelace YAML. Check it for private text, URLs and service data before sharing. WHAT’s full configuration export includes every Desktop profile.")
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontSmall
                 color: Theme.muted

@@ -21,6 +21,8 @@ class WhatDesktop final : public QObject, public QAbstractNativeEventFilter {
     Q_PROPERTY(bool enabled READ enabled WRITE setEnabled NOTIFY configurationChanged)
     Q_PROPERTY(bool openOnStart READ openOnStart WRITE setOpenOnStart NOTIFY configurationChanged)
     Q_PROPERTY(bool windowed READ windowed WRITE setWindowed NOTIFY configurationChanged)
+    Q_PROPERTY(QString hotkey READ hotkey NOTIFY configurationChanged)
+    Q_PROPERTY(QString hotkeyError READ hotkeyError NOTIFY configurationChanged)
     Q_PROPERTY(QVariantList monitors READ monitors NOTIFY monitorsChanged)
     Q_PROPERTY(QString monitor READ monitor WRITE setMonitor NOTIFY monitorsChanged)
     Q_PROPERTY(bool running READ running NOTIFY stateChanged)
@@ -34,6 +36,9 @@ public:
     bool enabled() const;
     bool openOnStart() const;
     bool windowed() const;
+    QString hotkey() const;
+    QString hotkeyError() const { return hotkeyError_; }
+    Q_INVOKABLE bool setHotkey(const QString &text);
     QVariantList monitors() const;
     QString monitor() const;
     void setMonitor(const QString &id);
@@ -65,11 +70,17 @@ signals:
     void monitorsChanged();
     void diagnostic(const QString &message);
 private slots:
+    void dismissOverlay();
     void finishClose() { shutdown(); }
     void reportError(const QString &message);
 private:
     bool eventFilter(QObject *watched, QEvent *event) override;
     bool nativeEventFilter(const QByteArray &type, void *message, qintptr *result) override;
+    bool registerHotkey(const QString &text);
+    void releaseHotkey();
+    void toggleDesktop();
+    QString hotkeyError_;
+    int hotkeyId_ = 0;
     bool glowUpdateQueued_ = false;
     void updateMainWindowGlow();
     void watchScreen(QScreen *screen);

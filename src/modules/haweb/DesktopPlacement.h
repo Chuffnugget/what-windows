@@ -8,6 +8,7 @@
 #include <QTimer>
 #include <QWindow>
 #include <windows.h>
+#include <commctrl.h>
 #include <dwmapi.h>
 
 // Keep a normal top-level window immediately above Explorer's desktop. This
@@ -15,8 +16,8 @@
 // Only WHAT's window is changed; Explorer and wallpaper settings stay intact.
 class DesktopPlacement final : public QObject, public QAbstractNativeEventFilter {
 public:
-    explicit DesktopPlacement(QObject *parent, bool allowForegroundActivation = false)
-        : QObject(parent), allowForegroundActivation(allowForegroundActivation) {
+    explicit DesktopPlacement(QObject *parent, bool supportsOverlay = false)
+        : QObject(parent), supportsOverlay(supportsOverlay) {
         pending.setSingleShot(true);
         connect(&pending, &QTimer::timeout, this, [this] { place(); });
     }
@@ -25,14 +26,45 @@ public:
         detach();
     }
 
-    void bringToFront() {
-        if (!window || !allowForegroundActivation)
+    static HWND foregroundWindow() {
+        // A private desktop may have an active window but no system foreground.
+        const auto foreground = GetForegroundWindow();
+        return GetAncestor(foreground ? foreground : GetActiveWindow(), GA_ROOT);
+    }
+
+    bool raised() const {
+        if (!overlay) return false;
+        const auto current = foregroundWindow();
+        return !current || belongsToCanvas(current);
+    }
+
+    void bringToFront(HWND current) {
+        if (!window || !supportsOverlay)
             return;
-        // The initial raise arrives while WHAT's main window still owns focus.
-        // Permit that z-order change for this explicit user action.
-        const QScopedValueRollback allowRaise(placing, true);
+        if (!belongsToCanvas(current)) {
+            previous = current;
+            previousThread = GetWindowThreadProcessId(previous, nullptr);
+        }
+        overlay = true;
         window->requestActivate();
         window->raise();
+        pending.start(0);
+    }
+
+    void dismiss() {
+        if (!overlay) return;
+        const auto target = previous;
+        const bool restore = belongsToCanvas(foregroundWindow()) && previousThread &&
+            GetWindowThreadProcessId(target, nullptr) == previousThread &&
+            IsWindowVisible(target) && !IsIconic(target) && IsWindowEnabled(target);
+        clearOverlay();
+        place();
+        if (restore && belongsToCanvas(foregroundWindow())) {
+            if (GetWindowThreadProcessId(target, nullptr) == GetCurrentThreadId())
+                SetActiveWindow(target);
+            else
+                SetForegroundWindow(target);
+        }
     }
 
     void attach(QWindow *target) {
@@ -44,11 +76,9 @@ public:
             return;
         // Create the HWND before installing the native filter. Calling winId()
         // from that filter can recursively create a window during WM_CREATE.
-        own = reinterpret_cast<HWND>(window->winId());
+        bindHandle();
         window->installEventFilter(this);
         QCoreApplication::instance()->installNativeEventFilter(this);
-        const BOOL exclude = TRUE;
-        DwmSetWindowAttribute(own, DWMWA_EXCLUDED_FROM_PEEK, &exclude, sizeof(exclude));
         for (const auto range : {qMakePair(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
                                  qMakePair(EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER)}) {
             const auto hook =
@@ -61,6 +91,9 @@ public:
 
     void detach() {
         pending.stop();
+        clearOverlay();
+        if (own && supportsOverlay)
+            RemoveWindowSubclass(own, canvasProcedure, reinterpret_cast<UINT_PTR>(this));
         for (auto it = hooks.begin(); it != hooks.end();) {
             if (it.value() == this) {
                 UnhookWinEvent(it.key());
@@ -81,9 +114,55 @@ private:
     QTimer pending;
     HWND shell = nullptr;
     HWND own = nullptr;
+    HWND previous = nullptr;
+    DWORD previousThread = 0;
+    bool overlay = false;
     bool placing = false;
     bool showingDesktop = false;
-    const bool allowForegroundActivation;
+    const bool supportsOverlay;
+
+    void clearOverlay() {
+        overlay = false;
+        previous = nullptr;
+        previousThread = 0;
+    }
+
+    bool belongsToCanvas(HWND hwnd) const {
+        return hwnd && (hwnd == own || GetAncestor(hwnd, GA_ROOTOWNER) == own);
+    }
+
+    void bindHandle() {
+        const auto hwnd = reinterpret_cast<HWND>(window->winId());
+        if (own == hwnd) return;
+        if (own && supportsOverlay)
+            RemoveWindowSubclass(own, canvasProcedure, reinterpret_cast<UINT_PTR>(this));
+        own = hwnd;
+        if (!own) return;
+        const BOOL exclude = TRUE;
+        DwmSetWindowAttribute(own, DWMWA_EXCLUDED_FROM_PEEK, &exclude, sizeof(exclude));
+        if (supportsOverlay)
+            SetWindowSubclass(own, canvasProcedure, reinterpret_cast<UINT_PTR>(this),
+                              reinterpret_cast<DWORD_PTR>(this));
+    }
+
+    // Qt's application-wide filter doesn't see all synchronous Win32 messages.
+    // Keep keyboard activation independent of z-order even on a direct mouse click.
+    static LRESULT CALLBACK canvasProcedure(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
+                                            UINT_PTR id, DWORD_PTR data) {
+        auto *self = reinterpret_cast<DesktopPlacement *>(data);
+        if (msg == WM_NCDESTROY) {
+            RemoveWindowSubclass(hwnd, canvasProcedure, id);
+            self->own = nullptr;
+        } else if (msg == WM_WINDOWPOSCHANGING && !self->placing && !self->overlay) {
+            reinterpret_cast<WINDOWPOS *>(lp)->flags |= SWP_NOZORDER;
+        } else if (msg == WM_ACTIVATE || (msg == WM_WINDOWPOSCHANGED && !self->placing &&
+                   !self->overlay && !(reinterpret_cast<WINDOWPOS *>(lp)->flags & SWP_NOZORDER))) {
+            self->pending.start(0);
+        } else if (msg == WM_SYSCOMMAND && (wp & 0xfff0) == SC_MINIMIZE) {
+            return 0;
+        }
+        return DefSubclassProc(hwnd, msg, wp, lp);
+    }
 
     static void CALLBACK changed(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG object, LONG, DWORD,
                                  DWORD) {
@@ -97,8 +176,15 @@ private:
     }
 
     void place() {
-        if (!window)
+        if (!window || !window->handle() || placing)
             return;
+        bindHandle();
+        const auto foreground = supportsOverlay ? foregroundWindow() : GetAncestor(GetForegroundWindow(), GA_ROOT);
+        if (overlay) {
+            if (!foreground || belongsToCanvas(foreground)) return;
+            // The user switched apps. Never activate the previous app here.
+            clearOverlay();
+        }
         // A private desktop or a restarting Explorer may have no local shell.
         // Only use an Explorer handle found on this window's own desktop.
         struct ShellSearch {
@@ -118,12 +204,6 @@ private:
             },
             reinterpret_cast<LPARAM>(&search));
         shell = search.local;
-        own = reinterpret_cast<HWND>(window->winId());
-        const auto foreground = GetAncestor(GetForegroundWindow(), GA_ROOT);
-        // Keep the canvas in front during interaction. The next foreground
-        // change returns it to its place above the wallpaper.
-        if (allowForegroundActivation && foreground == own)
-            return;
         if (!IsWindow(shell)) {
             showingDesktop = false;
             const QScopedValueRollback lower(placing, true);
@@ -133,10 +213,12 @@ private:
         }
         if (foreground && (foreground == shell || foreground == search.candidate))
             showingDesktop = true;
+        else if (supportsOverlay)
+            showingDesktop = false;
         else if (foreground && foreground != own && foreground != FindWindowW(L"Shell_TrayWnd", nullptr))
             showingDesktop = false;
         placing = true;
-        if (IsIconic(own) || !IsWindowVisible(own))
+        if ((!supportsOverlay || window->isVisible()) && (IsIconic(own) || !IsWindowVisible(own)))
             ShowWindow(own, SW_SHOWNOACTIVATE);
         // Explorer raises its desktop for Win+D. Follow that desktop without
         // activating WHAT or putting it above any of the remaining app windows.
@@ -145,10 +227,14 @@ private:
         // of the order. Inserting behind one would promote our desktop to topmost.
         while (above && (!IsWindowVisible(above) || IsIconic(above)))
             above = GetWindow(above, GW_HWNDPREV);
-        if (showingDesktop || above != own) {
+        // For the widget canvas, only follow Win+D up to the topmost band
+        // when no ordinary app is still visible above Explorer.
+        const bool followShell = showingDesktop && (!supportsOverlay || !above ||
+            (GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST));
+        if (followShell || above != own) {
             if (!above || (GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST))
                 above = HWND_TOP;
-            if (showingDesktop) {
+            if (followShell) {
                 // HWND_TOP requires foreground activation permission. Instead
                 // insert just below the topmost band, keeping the taskbar above
                 // us without activating WHAT or making the desktop topmost.
@@ -178,8 +264,7 @@ private:
         const auto message = static_cast<MSG *>(raw);
         if (!window || !own || message->hwnd != own)
             return false;
-        if (message->message == WM_WINDOWPOSCHANGING && !placing &&
-            !(allowForegroundActivation && GetForegroundWindow() == own))
+        if (message->message == WM_WINDOWPOSCHANGING && !placing && !overlay)
             reinterpret_cast<WINDOWPOS *>(message->lParam)->flags |= SWP_NOZORDER;
         if (message->message == WM_SYSCOMMAND && (message->wParam & 0xfff0) == SC_MINIMIZE) {
             if (result)

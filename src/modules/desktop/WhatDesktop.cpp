@@ -1,6 +1,7 @@
 #include "WhatDesktop.h"
 #include "DesktopBackend.h"
 #include "DesktopWindowPlacement.h"
+#include "../haweb/WebOptions.h"
 #include <QCoreApplication>
 #include <QDir>
 #include <QGuiApplication>
@@ -13,6 +14,7 @@
 #include <QKeyEvent>
 #include <QQuickItem>
 #ifdef Q_OS_WIN
+#include "../haweb/GlobalHotkey.h"
 #include <windows.h>
 #include <QtGui/qscreen_platform.h>
 #endif
@@ -22,6 +24,7 @@ WhatDesktop::WhatDesktop(QSettings &settings, const QString &directory, bool tes
       directory_(QDir(directory).filePath("desktop")), testing_(testing) {
     qApp->installEventFilter(this);
     qApp->installNativeEventFilter(this);
+    registerHotkey(hotkey());
     connect(qApp, &QCoreApplication::aboutToQuit, this, &WhatDesktop::shutdown);
     if (auto *app = qobject_cast<QGuiApplication *>(QCoreApplication::instance())) {
         for (auto *screen : app->screens())
@@ -44,12 +47,83 @@ WhatDesktop::WhatDesktop(QSettings &settings, const QString &directory, bool tes
         });
 }
 
-WhatDesktop::~WhatDesktop() { qApp->removeNativeEventFilter(this); shutdown(); }
+WhatDesktop::~WhatDesktop() {
+    releaseHotkey();
+    qApp->removeNativeEventFilter(this);
+    shutdown();
+}
 bool WhatDesktop::enabled() const { return settings_.value("modules/desktop/enabled", false).toBool(); }
 bool WhatDesktop::openOnStart() const { return settings_.value("modules/desktop/open_on_start", false).toBool(); }
 bool WhatDesktop::windowed() const { return settings_.value("modules/desktop/windowed", false).toBool(); }
 bool WhatDesktop::running() const { return !window_.isNull(); }
 QQuickWindow *WhatDesktop::window() const { return window_.data(); }
+
+QString WhatDesktop::hotkey() const {
+    return settings_.value("modules/desktop/hotkey", "Ctrl+Alt+D").toString();
+}
+
+void WhatDesktop::releaseHotkey() {
+#ifdef Q_OS_WIN
+    if (hotkeyId_) UnregisterHotKey(nullptr, hotkeyId_);
+#endif
+    hotkeyId_ = 0;
+}
+
+bool WhatDesktop::registerHotkey(const QString &text) {
+    hotkeyError_.clear();
+    if (!WebOptions::validHotkey(text)) {
+        hotkeyError_ = tr("Use Ctrl, Alt or Meta with a letter, number, function key or Space.");
+        return false;
+    }
+    if (!enabled() || text.isEmpty() || testing_) {
+        releaseHotkey();
+        return true;
+    }
+#ifdef Q_OS_WIN
+    if (hotkeyId_ && text == hotkey()) return true;
+    // Claim a new combination before releasing the last working shortcut.
+    const auto next = hotkeyId_ == GlobalHotkey::desktop ? GlobalHotkey::desktopAlternate : GlobalHotkey::desktop;
+    UINT modifiers = 0, key = 0;
+    if (!GlobalHotkey::parts(text, modifiers, key) || !RegisterHotKey(nullptr, next, modifiers, key)) {
+        hotkeyError_ = tr("%1 is unavailable or already in use. Choose a different shortcut.").arg(text);
+        return false;
+    }
+    releaseHotkey();
+    hotkeyId_ = next;
+#endif
+    return true;
+}
+
+bool WhatDesktop::setHotkey(const QString &text) {
+    const auto trimmed = text.trimmed();
+    const auto shortcut = WebOptions::validHotkey(trimmed)
+        ? QKeySequence(trimmed, QKeySequence::PortableText).toString(QKeySequence::PortableText) : trimmed;
+    const bool saved = registerHotkey(shortcut);
+    if (saved) settings_.setValue("modules/desktop/hotkey", shortcut);
+    emit configurationChanged();
+    return saved;
+}
+
+void WhatDesktop::dismissOverlay() {
+    if (!placement_ || !placement_->raised()) return;
+    placement_->dismiss();
+    // If the previous app closed, don't keep typing into an obscured editor.
+    if (window_ && window_->isActive()) {
+        if (auto *board = window_->property("workspaceBoard").value<QQuickItem *>())
+            board->forceActiveFocus();
+    }
+}
+
+void WhatDesktop::toggleDesktop() {
+    if (!enabled() || shuttingDown_) return;
+    if (placement_ && placement_->raised()) {
+        dismissOverlay();
+    } else if (window_ && windowed_ && window_->isActive() && window_->visibility() != QWindow::Minimized) {
+        minimise();
+    } else {
+        bringToFront();
+    }
+}
 
 void WhatDesktop::watchScreen(QScreen *screen) {
     connect(screen, &QScreen::availableGeometryChanged, this, &WhatDesktop::refreshMonitors);
@@ -198,6 +272,7 @@ void WhatDesktop::setEnabled(bool value) {
         shutdown();
     }
     settings_.setValue("modules/desktop/enabled", value);
+    registerHotkey(hotkey());
     emit configurationChanged();
     if (value) showCanvas(windowed(), false);
 }
@@ -218,13 +293,17 @@ void WhatDesktop::reportError(const QString &message) {
     if (!message.isEmpty()) emit diagnostic("WHAT Desktop: " + message);
 }
 
-bool WhatDesktop::open() { return open(windowed()); }
-bool WhatDesktop::open(bool asWindow) { return showCanvas(asWindow, true); }
+bool WhatDesktop::open() { return open(window_ ? windowed_ : windowed()); }
+
+bool WhatDesktop::open(bool asWindow) {
+    // Opening the pinned canvas must never imply a temporary overlay.
+    if (!showCanvas(asWindow, asWindow)) return false;
+    if (!asWindow) placement_->restorePinned();
+    return true;
+}
 
 bool WhatDesktop::bringToFront() {
-    // The canvas may have been opened windowed from the tray even when the
-    // default is pinned. Navigation restores the existing view in either mode.
-    return open(window_ ? windowed_ : windowed());
+    return showCanvas(window_ ? windowed_ : windowed(), true);
 }
 
 bool WhatDesktop::showCanvas(bool asWindow, bool activate) {
@@ -273,15 +352,18 @@ bool WhatDesktop::showCanvas(bool asWindow, bool activate) {
         // Queued: never destroy the QML engine inside its close animation callback.
         // The root signals closeRequested instead of Qt.quit(), which would quit WHAT.
         connect(window_, SIGNAL(closeRequested()), this, SLOT(finishClose()), Qt::QueuedConnection);
+        connect(window_, SIGNAL(dismissRequested()), this, SLOT(dismissOverlay()));
         if (auto *board = window_->property("workspaceBoard").value<QObject *>())
             connect(board, SIGNAL(widgetLimitReached(QString)), this, SLOT(reportError(QString)));
         reportError(backend_->lastError());
     }
-    if (windowed_ && !asWindow && window_->visibility() == QWindow::Windowed)
+    const bool switchingToPinned = windowed_ && !asWindow;
+    if (switchingToPinned && window_->visibility() == QWindow::Windowed)
         saveWindowGeometry();
     windowed_ = asWindow;
     const auto bounds = savedWindowGeometry();
-    placeOnMonitor(true, bounds);
+    // Remove the native title bar before filling the monitor's work area.
+    if (!switchingToPinned) placeOnMonitor(true, bounds);
     if (testing_) {
         window_->setFlags(asWindow ? Qt::WindowFlags(Qt::Tool | Qt::WindowTitleHint)
                                    : Qt::WindowFlags(Qt::Tool | Qt::FramelessWindowHint));
@@ -289,7 +371,7 @@ bool WhatDesktop::showCanvas(bool asWindow, bool activate) {
     } else if (asWindow) {
         placement_->showNormal(activate);
     } else {
-        placement_->stickyFullscreen(activate);
+        placement_->stickyFullscreen(false);
     }
     // Native frame margins become available after the decorated window is shown.
     placeOnMonitor(true, bounds);
@@ -302,11 +384,14 @@ void WhatDesktop::performIconAction(const QString &action) {
     if (!enabled()) return;
     if (action == "minimise") { minimise(); return; }
     if (action == "close") { close(); return; }
-    if (action == "toggle" && window_ && window_->isVisible() && window_->visibility() != QWindow::Minimized) {
-        minimise();
+    if (action == "toggle") {
+        if (window_ && window_->isVisible() && window_->visibility() != QWindow::Minimized)
+            minimise();
+        else
+            open();
         return;
     }
-    if (action != "front" && action != "toggle" && action != "edit") return;
+    if (action != "front" && action != "edit") return;
     if (bringToFront() && action == "edit") QMetaObject::invokeMethod(window_, "editLayout");
 }
 
@@ -423,10 +508,16 @@ bool WhatDesktop::eventFilter(QObject *watched, QEvent *event) {
     return false;
 }
 
-bool WhatDesktop::nativeEventFilter(const QByteArray &, void *message, qintptr *) {
+bool WhatDesktop::nativeEventFilter(const QByteArray &, void *message, qintptr *result) {
 #ifdef Q_OS_WIN
-    if (!window_ || !mainWindow_ || glowUpdateQueued_) return false;
     const auto *event = static_cast<MSG *>(message);
+    if (event->message == WM_HOTKEY && hotkeyId_ && event->wParam == WPARAM(hotkeyId_)) {
+        if (result) *result = 0;
+        // Opening a closed canvas loads QML. Let the native dispatcher unwind first.
+        QTimer::singleShot(0, this, &WhatDesktop::toggleDesktop);
+        return true;
+    }
+    if (!window_ || !mainWindow_ || glowUpdateQueued_) return false;
     if (event->message != WM_WINDOWPOSCHANGED && event->message != WM_SHOWWINDOW && event->message != WM_DPICHANGED) return false;
     // Never ask for winId() from inside window creation messages: Qt may not
     // have installed its platform window yet, and winId() would create it again.
@@ -437,6 +528,7 @@ bool WhatDesktop::nativeEventFilter(const QByteArray &, void *message, qintptr *
     QTimer::singleShot(0, this, [this] { glowUpdateQueued_ = false; updateMainWindowGlow(); });
 #else
     Q_UNUSED(message);
+    Q_UNUSED(result);
 #endif
     return false;
 }

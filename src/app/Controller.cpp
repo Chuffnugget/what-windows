@@ -1083,6 +1083,7 @@ void Controller::sampleHwinfo() {
 
 void Controller::unshareReading(const QString &id) {
     selected.remove(id);
+    dormantNetworkSelection.remove(id);
     // The discovery cache is not part of a backup. Record an explicit opt-out
     // for drive readings that would otherwise be treated as newly attached.
     if (!id.startsWith("win_disk_") || !(id.endsWith("_connected") || id.endsWith("_percent")))
@@ -1115,10 +1116,17 @@ QJsonObject Controller::sensorPolicyForEdit(const QString &id) const {
     return policy;
 }
 
+void Controller::saveReadingSelection() {
+    // The profile records user intent, including temporarily unplugged adapters.
+    auto ids = selected.values();
+    ids.append(dormantNetworkSelection.values());
+    settings.setValue("selected", ids);
+}
+
 void Controller::persistSelection(bool sharingChanged) {
     networkPrunePending = !missingNetworkReadings.isEmpty();
     if (sharingChanged) {
-        settings.setValue("selected", QStringList(selected.begin(), selected.end()));
+        saveReadingSelection();
         settings.setValue("selection_initialized", true);
         settings.setValue("windows_selection_initialized", true);
         log(QString("Sensor sharing selection saved: %1 readings selected").arg(selected.size()));
@@ -1234,6 +1242,9 @@ void Controller::setSensorEnabled(const QString &id, bool enabled) {
     if (id.isEmpty() || id.size() > 512)
         return;
     if (enabled) {
+        // Ignore a click from an old browser row after its adapter was retired.
+        if (id.startsWith("win_net_") && !catalog.contains(id))
+            return;
         restoreSharingScope(id);
         selected.insert(id);
     } else
@@ -1243,6 +1254,8 @@ void Controller::setSensorEnabled(const QString &id, bool enabled) {
 
 void Controller::selectSensors(const QString &mode) {
     const auto previous = selected;
+    if (mode != "all")
+        dormantNetworkSelection.clear();
     selected.clear();
     for (const auto &value : allReadings()) {
         const auto r = value.toObject();
