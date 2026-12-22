@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import QtQuick.Controls.Basic
 import ".."
 import "../../../controls"
 import "EntityPresentation.js" as Presentation
@@ -59,9 +60,14 @@ WidgetScroll {
                 readonly property var descriptor: pane.byKey.get(modelData)
                 objectName: "desktopAction-" + (descriptor?.id || "")
                 compact: true
-                width: Math.min(implicitWidth, group.width)
+                readonly property bool transport: !!descriptor && ["media_player.media_play", "media_player.media_pause",
+                    "media_player.media_previous_track", "media_player.media_next_track", "media_player.media_stop"].includes(descriptor.id) && !!glyph
+                primary: transport && descriptor.id === (pane.row.state === "playing" ? "media_player.media_pause" : "media_player.media_play")
+                width: Math.min(transport ? 54 : implicitWidth, group.width)
+                Accessible.name: [descriptor?.label, pane.tile?.actionTargetName || pane.row.name].filter(Boolean).join(" · ")
+                ToolTip.text: Accessible.name
                 enabled: !!pane.tile && pane.tile.canAct && !!descriptor && !!pane.tile.grantedEntityAction(descriptor)
-                text: descriptor?.label || ""
+                text: transport ? "" : descriptor?.label || ""
                 glyph: Presentation.actionIcon(descriptor?.id)
                 onClicked: if (enabled) pane.tile.runEntityAction(descriptor, {}, !!descriptor.fields?.length)
             }

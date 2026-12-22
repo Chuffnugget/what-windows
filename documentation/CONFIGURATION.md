@@ -65,6 +65,13 @@ Other defaults that have never been explicitly saved may be absent. Sensor IDs r
 
 ## What stays private or local
 
+Wizard review history, the OBS password and one-time network check results
+stay local. Module enablement, the OBS port and monitoring intervals can be
+included in an export. Desktop document viewers keep their positions but
+require a new file selection after import. Their local file references and
+document contents are excluded. A linked document's title resets to
+**Document** in the shared copy.
+
 The file excludes passwords, pairing tokens, device identity, TLS keys, signing identities, certificate/key paths, executable paths, live readings and diagnostic caches. Windows sign-in registration, saved display layouts and iCUE LED-group definitions are not migrated. This is a portable settings export, not a complete profile clone.
 
 Imported Home Assistant installations start disabled. For each imported MQTT installation, enter the broker password and select any local certificates it needs before enabling it. Existing installations with matching IDs keep their WHAT pairing tokens. A new PC needs its own pairing.

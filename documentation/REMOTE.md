@@ -11,6 +11,19 @@ waits for an authenticated connection; it does not need to reach the PC locally.
 An existing locally paired entry can also enable outbound API access from WHAT.
 Reconfigure the existing entry when changing its pairing details to keep entity IDs.
 
+### Switching a paired home to cloud only
+
+If the home already uses LAN, save **LAN and cloud** while connected and
+verify that the WHAT entry in Home Assistant has remote access enabled.
+Then choose **Cloud only**. This disconnects the direct session immediately.
+If you want to disable LAN without an intermediate step, confirm the warning
+and choose **Reconfigure** on the existing WHAT entry in Home Assistant.
+Choose WHAT API, keep the same PC ID, pairing token and fingerprint, and
+leave the PC address empty. To return to LAN from a blank address, reconfigure
+the same entry with this PC's address and port.
+
+### Connection behaviour
+
 The PC opens an outbound TLS WebSocket to `/api/what/connect`. Do not forward the
 PC's listening port through your router. Custom proxies must forward WebSocket
 upgrades and present a certificate trusted by the PC. Extra proxy login pages,

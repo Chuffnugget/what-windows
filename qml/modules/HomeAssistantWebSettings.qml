@@ -8,11 +8,12 @@ ModuleCard {
 
     readonly property var web: controller.homeAssistantWeb
     readonly property var modes: ["windowed", "fullscreen", "desktop", "pip"]
-    property bool settingsReady: false
-    readonly property bool dirty: settingsReady && (address.text.trim() !== web.url
-        || modes[viewMode.currentIndex] !== web.mode || renderScale.value !== web.scale
-        || shortcut.text.trim() !== web.hotkey
+    property var savedFields: null
+    dirty: savedFields !== null && (address.text.trim() !== savedFields.url
+        || modes[viewMode.currentIndex] !== savedFields.mode || renderScale.value !== savedFields.scale
+        || shortcut.text.trim() !== savedFields.hotkey
         || Object.keys(advanced.draft).some(key => advanced.draft[key] !== advanced.saved[key]))
+    onDiscardRequested: readSettings()
     signal clearDataRequested
     moduleKey: "haweb"
     heading: "Home Assistant Web"
@@ -20,23 +21,31 @@ ModuleCard {
     keywords: "home assistant web dashboard browser overlay fullscreen window desktop picture pip hotkey scale zoom cache login"
     toggleHelp: "Enable the embedded dashboard, global hotkeys and Web tray actions. Disabling closes the browser but keeps your saved login."
 
+    // Modules and the Wizard can have separate editors open for the same dashboard.
+    // Follow changes from the other editor and the toolbar only in untouched fields.
+    function syncFields(previous) {
+        if (!previous || address.text.trim() === previous.url)
+            address.text = web.url;
+        if (!previous || modes[viewMode.currentIndex] === previous.mode)
+            viewMode.currentIndex = modes.indexOf(web.mode);
+        if (!previous || renderScale.value === previous.scale)
+            renderScale.value = web.scale;
+        if (!previous || shortcut.text.trim() === previous.hotkey)
+            shortcut.text = web.hotkey;
+        savedFields = { url: web.url, mode: web.mode, scale: web.scale, hotkey: web.hotkey };
+    }
+
     function readSettings() {
-        address.text = web.url;
-        viewMode.currentIndex = modes.indexOf(web.mode);
-        renderScale.value = web.scale;
-        shortcut.text = web.hotkey;
+        syncFields(null);
         advanced.readSettings();
-        settingsReady = true;
     }
 
     Component.onCompleted: readSettings()
 
     Connections {
         target: card.web
-        function onScaleChanged() {
-            // Refresh only zoom; keep any unsaved address and option edits.
-            renderScale.value = card.web.scale;
-        }
+        function onConfigurationChanged() { card.syncFields(card.savedFields); }
+        function onScaleChanged() { card.syncFields(card.savedFields); }
     }
 
     HintLabel {

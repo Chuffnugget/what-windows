@@ -36,6 +36,7 @@ GridPopup {
     property bool visual: false
     property var edits: ({})
     property bool removing: false
+    property string saveTicket: ""
     property bool reviewing: false
     readonly property bool inView: mode === "append" || mode === "edit"
     readonly property bool isDashboard: !!parsed?.document?.views
@@ -59,7 +60,7 @@ GridPopup {
         original = settings?.lovelaceYaml || "";
         reviewing = !!settings?.display?.reviewRequired;
         home = settings?.display ? settings.display.installationId || "" : backendManager.homeAssistant.defaultInstallationId;
-        dashboard = inView && board.dashboardData ? Editor.copy(board.dashboardData.document) : null;
+        dashboard = inView && board.dashboardData ? board.dashboardData.document : null;
         sectionChoice.currentIndex = 0;
         nameInput.text = "";
         pathInput.text = typeof settings?.dashboardPath === "string" ? settings.dashboardPath : "";
@@ -75,10 +76,8 @@ GridPopup {
     function check() {
         debounce.stop();
         const yaml = textInput.text;
-        if (yaml !== lastChecked || !parsed) {
-            parsed = yaml.trim() ? backendManager.parseLovelaceYaml(yaml) : null;
-            lastChecked = yaml;
-        }
+        validation.source = yaml.trim() ? yaml : "";
+        parsed = validation.result;
         error = parsed?.error || "";
         if (!parsed || error) return false;
         if (mode !== "import" && (mode === "dashboard") !== isDashboard)
@@ -123,24 +122,52 @@ GridPopup {
         return true;
     }
     function apply(remove) {
+        if (saveTicket) return false;
         if (!remove && (!showYaml() || !check())) return false;
         let yaml = textInput.text;
         if (inView) {
             const next = Editor.change(dashboard, path, remove ? null : parsed.document,
                                        viewIndex, Math.max(0, sectionChoice.currentIndex));
+            if (next && (original.length > 8192 || yaml.length > 8192)) {
+                // Revalidate the encoded text on the worker before handing it
+                // to the board. The board still checks profile and source.
+                saveTicket = backendManager.encodeLovelaceAsync(next);
+                return true;
+            }
             yaml = next ? backendManager.lovelaceYaml(next) : "";
             if (!yaml) {
                 error = qsTr("Cannot apply that card here. Check the view and its layout in dashboard YAML.");
                 return false;
             }
         }
+        return finishSave(yaml);
+    }
+    Connections {
+        target: backendManager
+        function onLovelaceParsed(id, result) {
+            if (!dialog.saveTicket || dialog.saveTicket !== id) return;
+            dialog.saveTicket = "";
+            if (!dialog.visible) return;
+            if (result.error || !result.yaml) {
+                dialog.error = result.error || qsTr("Cannot save this dashboard. Check the card layout.");
+                return;
+            }
+            dialog.finishSave(result.yaml);
+        }
+    }
+    function finishSave(yaml) {
         error = board.saveLovelace(profile, mode, widgetId, original, yaml, home, nameInput.text, pathInput.text);
         if (error) return false;
         close();
         return true;
     }
     property bool copied: false
-    property string lastChecked: ""
+    LovelaceSource {
+        id: validation
+        onSettled: {
+            if (dialog.visible && source === textInput.text) dialog.check();
+        }
+    }
     function copyYaml() {
         if (!showYaml()) return;
         textInput.selectAll();
@@ -148,13 +175,20 @@ GridPopup {
         textInput.deselect();
         copied = true;
     }
+    function cancelSave() {
+        if (saveTicket && typeof backendManager !== "undefined" && backendManager)
+            backendManager.cancelLovelaceYaml(saveTicket);
+        saveTicket = "";
+    }
+    onAboutToHide: cancelSave()
+    Component.onDestruction: cancelSave()
     onClosed: {
         debounce.stop();
         visual = false;
         parsed = null;
         dashboard = null;
         original = "";
-        lastChecked = "";
+        validation.source = "";
         textInput.clear();
         edits = {};
     }
@@ -176,6 +210,7 @@ GridPopup {
         }
     }
     contentItem: ColumnLayout {
+        enabled: !dialog.saveTicket
         spacing: Theme.spaceM
         RowLayout {
             Glyph { name: "dashboard"; ink: Theme.accent }
@@ -191,7 +226,7 @@ GridPopup {
             QuietButton {
                 objectName: "lovelaceToggleEditor"
                 text: dialog.visual ? qsTr("YAML") : qsTr("Visual editor")
-                enabled: dialog.visual || !!textInput.text.trim()
+                enabled: dialog.visual || (!validation.busy && !!textInput.text.trim())
                 onClicked: dialog.visual ? dialog.showYaml() : dialog.showForm()
             }
             QuietButton {
@@ -291,7 +326,14 @@ GridPopup {
                     onTextChanged: {
                         dialog.copied = false;
                         dialog.removing = false;
-                        if (dialog.visible && !dialog.visual) debounce.restart();
+                        if (dialog.visible && !dialog.visual) {
+                            if (validation.source !== text && (validation.busy || text.length > 8192)) {
+                                validation.source = "";
+                                dialog.parsed = null;
+                                dialog.error = "";
+                            }
+                            debounce.restart();
+                        }
                     }
                 }
             }
@@ -369,6 +411,7 @@ GridPopup {
                     id: dashboardPreview
                     LovelaceDashboard {
                         document: preview.config
+                        expandedViews: dialog.parsed?.expandedViews || null
                         dashboardPath: pathInput.text
                         board: null
                         installationId: dialog.home
@@ -398,7 +441,7 @@ GridPopup {
             color: dialog.error ? Theme.error : Theme.warning
             maximumLineCount: 3
             elide: Text.ElideRight
-            text: dialog.error || dialog.parsed?.warnings?.join(" ") || ""
+            text: dialog.saveTicket ? qsTr("Saving dashboard…") : validation.busy ? qsTr("Checking dashboard…") : dialog.error || dialog.parsed?.warnings?.join(" ") || ""
         }
         RowLayout {
             QuietButton {
@@ -419,7 +462,8 @@ GridPopup {
             ActionButton {
                 objectName: "lovelaceApply"
                 primary: true
-                enabled: !!textInput.text.trim() && (!dialog.home || site.currentIndex >= 0)
+                enabled: !validation.busy && (textInput.text.length <= 8192 || !!dialog.parsed)
+                    && !!textInput.text.trim() && (!dialog.home || site.currentIndex >= 0)
                 text: dialog.newProfile ? qsTr("Create profile")
                     : dialog.mode === "import" || dialog.mode === "append" ? qsTr("Add card")
                     : !dialog.home || (dialog.reviewing && dialog.inView) ? qsTr("Save draft")

@@ -75,12 +75,16 @@ QMap<QString, QJsonObject> savedMonitorModes() {
     return result;
 }
 
-Configuration read(bool includeSpecifications = false) {
+enum class Inventory { Layout, Specifications, ActiveSources };
+
+Configuration read(Inventory inventory = Inventory::Layout) {
     Configuration c;
+    const bool activeOnly = inventory == Inventory::ActiveSources;
+    const UINT32 flags = activeOnly ? QDC_ONLY_ACTIVE_PATHS : QDC_ALL_PATHS;
     LONG rc = ERROR_INSUFFICIENT_BUFFER;
     for (int retry = 0; retry < 4 && rc == ERROR_INSUFFICIENT_BUFFER; ++retry) {
         UINT32 paths = 0, modes = 0;
-        rc = GetDisplayConfigBufferSizes(QDC_ALL_PATHS, &paths, &modes);
+        rc = GetDisplayConfigBufferSizes(flags, &paths, &modes);
         if (rc != ERROR_SUCCESS)
             break;
         if (paths > 16384 || modes > 32768) {
@@ -89,7 +93,7 @@ Configuration read(bool includeSpecifications = false) {
         }
         c.paths.resize(paths);
         c.modes.resize(modes);
-        rc = QueryDisplayConfig(QDC_ALL_PATHS, &paths, c.paths.data(), &modes, c.modes.data(), nullptr);
+        rc = QueryDisplayConfig(flags, &paths, c.paths.data(), &modes, c.modes.data(), nullptr);
         if (rc == ERROR_SUCCESS) {
             c.paths.resize(paths);
             c.modes.resize(modes);
@@ -99,7 +103,7 @@ Configuration read(bool includeSpecifications = false) {
         c.error = failure("Reading displays", rc);
         return c;
     }
-    const auto savedModes = savedMonitorModes();
+    const auto savedModes = activeOnly ? QMap<QString, QJsonObject>{} : savedMonitorModes();
     QMap<QString, QJsonObject> monitors;
     QMap<QString, QString> groups;
     for (size_t i = 0; i < c.paths.size(); ++i) {
@@ -183,7 +187,7 @@ Configuration read(bool includeSpecifications = false) {
                              p.sourceInfo.adapterId, p.sourceInfo.id};
         if (DisplayConfigGetDeviceInfo(&sourceName.header) == ERROR_SUCCESS)
             c.sourceNames[id] = QString::fromWCharArray(sourceName.viewGdiDeviceName);
-        if (includeSpecifications)
+        if (inventory == Inventory::Specifications)
             SpecsDisplayDetails::append(row, p, c.sourceNames.value(id));
         monitors[id] = row;
     }
@@ -200,7 +204,7 @@ Configuration read(bool includeSpecifications = false) {
         QSet<QString> seen;
         const auto source = c.sourceNames.value(row["id"].toString());
         // Specs needs the current mode only, not thousands of selectable modes.
-        if (!includeSpecifications && !source.isEmpty())
+        if (inventory == Inventory::Layout && !source.isEmpty())
             for (DWORD index = 0; index < 2048 && supported.size() < 256; ++index) {
                 DEVMODEW mode{};
                 mode.dmSize = sizeof(mode);
@@ -227,10 +231,22 @@ Configuration read(bool includeSpecifications = false) {
 } // namespace
 
 QJsonObject Displays::query(bool includeSpecifications) {
-    auto c = read(includeSpecifications);
+    auto c = read(includeSpecifications ? Inventory::Specifications : Inventory::Layout);
     return {{"available", c.error.isEmpty()},
             {"status", c.error.isEmpty() ? QString("%1 connected displays").arg(c.monitors.size()) : c.error},
             {"monitors", c.monitors}};
+}
+
+QMap<QString, QString> Displays::activeSources(QJsonArray &monitors) {
+    const auto c = read(Inventory::ActiveSources);
+    // A missing target or duplicate physical identity prevents a safe one-to-one mapping.
+    if (!c.error.isEmpty() || size_t(c.monitors.size()) != c.paths.size() ||
+        c.sourceNames.size() != c.monitors.size()) {
+        monitors = {};
+        return {};
+    }
+    monitors = c.monitors;
+    return c.sourceNames;
 }
 
 QJsonArray Displays::layout(const QJsonObject &state) {

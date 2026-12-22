@@ -26,6 +26,7 @@ Item {
     property int renderedFrames: 0       // FrameAnimation ticks
 
     // ---- Rates ----
+    property bool hasInterval: false
     property real fpsPresented: 0
     property real fpsRendered: 0
 
@@ -69,6 +70,7 @@ Item {
 
             root.displayedPresentedFrames = root.presentedFrames;
             root.displayedRenderedFrames = root.renderedFrames;
+            root.hasInterval = true;
             lastMs = now;
             lastPresented = root.presentedFrames;
             lastRendered = root.renderedFrames;
@@ -76,6 +78,7 @@ Item {
     }
 
     function resetCounters() {
+        hasInterval = false;
         presentedFrames = 0;
         renderedFrames = 0;
         displayedPresentedFrames = 0;
@@ -88,6 +91,7 @@ Item {
     }
 
     onSamplingChanged: {
+        hasInterval = false;
         if (!sampling) benchmarking = false;
         fpsTimer.lastMs = Date.now();
         fpsTimer.lastPresented = root.presentedFrames;
@@ -105,13 +109,15 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 Text {
-                    text: (root.benchmarking ? root.fpsRendered : root.fpsPresented).toFixed(1)
+                    text: root.hasInterval ? (root.benchmarking ? root.fpsRendered : root.fpsPresented).toFixed(1) : "—"
+                    font.features: ({"tnum": 1})
+                    Accessible.name: qsTr("WHAT canvas · %1 FPS").arg(text)
                     color: Theme.ink
                     font.family: Theme.fontFamily
-                    font.pixelSize: 32
+                    font.pixelSize: root.width < 300 ? Theme.fontReading : Theme.fontMetric
                     font.weight: Font.DemiBold
                 }
-                Text { text: qsTr("FPS"); color: Theme.secondary; font.family: Theme.fontFamily; font.pixelSize: Theme.fontBody }
+                Text { text: qsTr("Canvas FPS"); color: Theme.secondary; font.family: Theme.fontFamily; font.pixelSize: Theme.fontBody }
                 Item { Layout.fillWidth: true }
                 Text {
                     text: root.benchmarking ? qsTr("Benchmark") : root.measuring ? qsTr("Passive") : qsTr("Paused")
@@ -123,26 +129,36 @@ Item {
             RowLayout {
                 Layout.fillWidth: true
                 spacing: Theme.spaceS
-                Metric { label: qsTr("Benchmark frame time"); value: root.benchmarking && root.fpsRendered > 0 ? qsTr("%1 ms").arg((1000 / root.fpsRendered).toFixed(1)) : "—" }
-                Metric { label: qsTr("Presented frames"); value: root.displayedPresentedFrames.toString() }
+                visible: root.height >= 138 || root.benchmarking
+                Metric { visible: root.benchmarking; label: qsTr("Frame time"); value: root.benchmarking && root.fpsRendered > 0 ? qsTr("%1 ms").arg((1000 / root.fpsRendered).toFixed(1)) : "—" }
+                Metric { label: qsTr("Presented frames"); value: root.hasInterval || root.displayedPresentedFrames > 0 ? root.displayedPresentedFrames.toString() : "—" }
             }
-            RowLayout {
+            GridLayout {
+                columns: root.width >= 268 ? 3 : 2
+                columnSpacing: Theme.spaceXs
+                rowSpacing: Theme.spaceXs
                 ActionButton {
                     objectName: "togglePerformanceMeasurement"
                     compact: true
                     text: root.measuring ? qsTr("Pause") : qsTr("Resume")
                     onClicked: if (root.board) root.board.patchWidgetSettings(root.widgetIdKey, {measuring: !root.measuring})
                 }
-                QuietButton { compact: true; text: qsTr("Reset"); onClicked: root.resetCounters() }
-            }
-            ActionButton {
-                objectName: "toggleFrameBenchmark"
-                compact: true
-                enabled: root.sampling
-                text: root.benchmarking ? qsTr("Stop benchmark") : qsTr("Start benchmark")
-                onClicked: {
-                    root.resetCounters()
-                    root.benchmarking = !root.benchmarking
+                QuietButton {
+                    compact: true
+                    text: qsTr("Reset")
+                    Accessible.name: qsTr("Reset canvas counters")
+                    onClicked: root.resetCounters()
+                }
+                ActionButton {
+                    objectName: "toggleFrameBenchmark"
+                    compact: true
+                    enabled: root.sampling
+                    Layout.columnSpan: root.width >= 268 ? 1 : 2
+                    text: root.benchmarking ? qsTr("Stop benchmark") : qsTr("Start benchmark")
+                    onClicked: {
+                        root.resetCounters()
+                        root.benchmarking = !root.benchmarking
+                    }
                 }
             }
         }

@@ -14,10 +14,12 @@ Item {
     property var definition: ({})
     property bool activeOnBoard: false
     property bool inCard: false
+    property bool showCameraPreview: true
     readonly property string entityName: displayRow.name || sourceBinding.entityName || ""
     readonly property string homeName: displayRow.local ? qsTr("WHAT Windows · This PC") : displayFeed.installation.displayName || sourceBinding.installationName || ""
     readonly property bool editsDisplayedState: !!sourceBinding.entityId && !sourceBinding.attribute
         && sourceBinding.entityId === actionBinding.entityId && sourceBinding.installationId === actionBinding.installationId
+    readonly property bool glanceBody: ["controls/ToggleTile.qml", "readings/ValueTile.qml"].includes(bodyPath)
     readonly property bool compactBody: ["controls/SliderTile.qml", "controls/SelectTile.qml", "controls/InputTile.qml",
         "controls/ButtonTile.qml", "controls/ToggleTile.qml", "readings/ValueTile.qml"].includes(bodyPath)
     property var bridge: typeof backendManager !== "undefined" ? backendManager.homeAssistant : null
@@ -51,7 +53,7 @@ Item {
     readonly property string detailBody: {
         if (!automaticEntity) return "";
         switch (displayRow.domain) {
-        case "image": case "camera": return "details/CameraTile.qml";
+        case "image": case "camera": return showCameraPreview ? "details/CameraTile.qml" : "";
         case "calendar": return "details/CalendarTile.qml";
         case "group": return "details/GroupTile.qml";
         case "weather": return "details/ForecastTile.qml";
@@ -73,7 +75,7 @@ Item {
     readonly property var value: Bindings.attributeValue(displayRow, sourceBinding)
     readonly property string valueText: {
         const digits = widgetSettings.decimals;
-        const numeric = value !== null && value !== undefined && String(value).trim() && Number.isFinite(Number(value));
+        const numeric = Presentation.validNumber(value);
         const reading = numeric && Number.isInteger(digits) && digits >= 0 && digits <= 6
             ? Number(value).toLocaleString(Qt.locale(), "f", digits) : Bindings.readable(value);
         return reading + (displayRow.unit && !sourceBinding.attribute ? " " + displayRow.unit : "");
@@ -115,7 +117,23 @@ Item {
         && actionRow.available !== false
     readonly property var descriptor: revisedAction || (actionRow.actions || []).find(action => Bindings.matchesAction(action, actionBinding)) || ({})
     readonly property var primaryField: controlledFieldChanged ? ({}) : (descriptor.fields || []).find(field => field.name === actionBinding.field) || Bindings.actionField(definition.filter, descriptor) || ({})
-    readonly property string actionContext: JSON.stringify([Bindings.key(actionBinding), actionBinding.service || "", actionBinding.variant || "", actionBinding.field || "", actionBinding.reviewRequired || false])
+    // Keep a draft while its own row is offscreen. If the same YAML name
+    // later belongs to another device, invalidate every pending interaction.
+    signal targetInvalidated()
+    readonly property string actionKey: Bindings.key(actionBinding)
+    property var observedActionTarget: null
+    // A missing offscreen row is a pause. Only a live update can tell us
+    // the home withdrew its controls, even for the same registry entry.
+    property bool actionsWithheld: false
+    readonly property var observedRegistry: observedActionTarget?.key === actionKey ? observedActionTarget.registry : null
+    readonly property string configuredAction: JSON.stringify([actionKey,
+        actionBinding.registryId || observedRegistry, actionBinding.service || "",
+        actionBinding.variant || "", actionBinding.field || "", actionBinding.reviewRequired || false])
+    // A grant change clears private edits without replacing the visible control.
+    readonly property string actionContext: actionsWithheld ? "" : configuredAction
+    // Retire the old controls before a release can activate the new target.
+    // Named controls also need to keep their instances through review changes.
+    readonly property string controlContext: automaticEntity ? configuredAction : JSON.stringify([actionKey, observedRegistry])
     property string renderedContext: ""
     property string pending: ""
     readonly property bool retainOffscreen: !!pending || reviewing || !!bodyLoader.item?.hasDraft
@@ -140,14 +158,23 @@ Item {
         }
         submittedInput = null;
     }
-    readonly property var sessionState: !pending && (actionFeedback || Object.keys(inputDrafts).length)
-        ? {context: actionContext, feedback: actionFeedback, failed: actionFailed, drafts: inputDrafts} : null
+    // A parked widget may be recreated before the new subscription replies.
+    // Do not show cached feedback or drafts until the same row is confirmed.
+    property var awaitingSession: null
+    readonly property var sessionState: awaitingSession || (!pending && (actionFeedback || Object.keys(inputDrafts).length)
+        ? {key: actionKey, context: actionContext, feedback: actionFeedback, failed: actionFailed, drafts: inputDrafts,
+           requireGrant: !!actionBinding.registryId || observedRegistry !== null} : null)
     function restoreSessionState(saved) {
-        if (saved?.context === actionContext && !pending) {
-            actionFeedback = saved.feedback;
-            actionFailed = saved.failed;
-            inputDrafts = saved.drafts || {};
+        if (!saved || pending || saved.key !== actionKey) return;
+        if (saved.requireGrant && !actionRow.actions?.length) {
+            if (!actionRow.entity_id && !actionRow.registry_id && actionRow.available !== false)
+                awaitingSession = saved;
+            return;
         }
+        if (saved.context !== actionContext) return;
+        actionFeedback = saved.feedback;
+        actionFailed = saved.failed;
+        inputDrafts = saved.drafts || {};
     }
     readonly property bool failed: actionFailed || confirmations.overdue
     readonly property string feedback: !actionFailed && confirmations.overdue
@@ -174,15 +201,49 @@ Item {
         return !Bindings.secret(field) && Templates.expression(value)
             && Bindings.actionValue(requested, field.name) === value && Bindings.actionValue(actionBinding.data, field.name) === value;
     }
-    function syncRenderedContext() { renderedContext = actionContext; }
+    function syncRenderedContext() { renderedContext = controlContext; }
     onActionContextChanged: {
+        awaitingSession = null;
         inputDrafts = {}; submittedInput = null;
         resetInput(); confirmations.clear(); pending = ""; actionFeedback = ""; actionFailed = false;
-        if (automaticEntity) Qt.callLater(syncRenderedContext);
     }
+    onControlContextChanged: Qt.callLater(syncRenderedContext)
     Component.onCompleted: syncRenderedContext()
     onCanActChanged: if (!canAct) resetInput()
     onActionRowChanged: {
+        const saved = awaitingSession;
+        if (actionRow.entity_id && actionRow.entity_id === actionBinding.entityId && !actionBinding.registryId) {
+            const previous = observedRegistry;
+            const registry = actionRow.registry_id || "";
+            if (previous !== registry) {
+                const interrupted = previous !== null
+                    && (!!pending || actionFailed || reviewing || !!bodyLoader.item?.hasDraft);
+                observedActionTarget = {key: actionKey, registry: registry};
+                // The first reading has no previous control to retire. Show it
+                // immediately, including on an already watched Lovelace target.
+                if (previous === null) syncRenderedContext();
+                else {
+                    if (interrupted && actionRow.available === true) {
+                        actionFailed = true;
+                        actionFeedback = qsTr("Device changed. Check the new target.");
+                    }
+                    targetInvalidated();
+                }
+            }
+        }
+        const revoked = actionRow.available === false && !actionRow.domain
+            && (singleEntity ? displayFeed.online : actionFeed.online);
+        if (definition.control && (actionRow.actions !== undefined || revoked)) {
+            const withheld = !actionRow.actions?.length;
+            if (actionsWithheld !== withheld) {
+                actionsWithheld = withheld;
+                if (withheld) targetInvalidated();
+            }
+        }
+        if (saved && (actionRow.entity_id || actionRow.registry_id || actionRow.available === false)) {
+            awaitingSession = null;
+            if (actionRow.domain && saved.context === actionContext) restoreSessionState(saved);
+        }
         if (!reviewing) return;
         const current = grantedEntityAction(shownAction);
         if (current && JSON.stringify(current) === JSON.stringify(shownAction)) return;
@@ -196,7 +257,7 @@ Item {
             && Bindings.variant(candidate) === Bindings.variant(action)) || null;
     }
     function runEntityAction(action, values, configure) {
-        if (!singleEntity || !canAct || (automaticEntity && renderedContext !== actionContext)) return false;
+        if (!singleEntity || !canAct || renderedContext !== controlContext) return false;
         const grant = grantedEntityAction(action);
         if (!grant) return false;
         const fields = grant.fields || [];
@@ -216,7 +277,7 @@ Item {
         return confirmations.value(action, field, reported);
     }
     function run(action, values, configure) {
-        if (!canAct || !action || !action.id || !(actionRow.actions || []).some(current => current.id === action.id)) return;
+        if (!canAct || renderedContext !== controlContext || !action || !action.id || !(actionRow.actions || []).some(current => current.id === action.id)) return;
         const defaults = revisedAction && action.id === revisedAction.id
             ? Bindings.actionDefaults(revisedAction, actionBinding, Templates.expression)
             : !singleEntity && Bindings.matchesAction(action, actionBinding) ? actionBinding.data || {} : {};
@@ -318,7 +379,7 @@ Item {
     }
     ColumnLayout {
         anchors.fill: parent
-        spacing: Theme.spaceS
+        spacing: height < 105 ? Theme.spaceXs : Theme.spaceS
         RowLayout {
             Layout.fillWidth: true
             visible: !tile.inCard && (!!nameLabel.text || !!homeLabel.text)
@@ -365,7 +426,7 @@ Item {
             objectName: "desktopEntityDetail"
             Layout.fillWidth: true
             Layout.fillHeight: true
-            active: !!tile.detailBody && !tile.reviewing && tile.renderedContext === tile.actionContext
+            active: !!tile.detailBody && !tile.reviewing && tile.renderedContext === tile.controlContext
             visible: active
             source: active ? Qt.resolvedUrl(tile.detailBody) : ""
             onLoaded: item.tile = tile
@@ -374,12 +435,13 @@ Item {
             id: bodyLoader
             objectName: "desktopEntityBody"
             Layout.fillWidth: true
-            Layout.fillHeight: !tile.compactBody
-            Layout.alignment: Qt.AlignTop
+            Layout.fillHeight: !tile.compactBody || tile.glanceBody
+            Layout.minimumHeight: 0
+            Layout.alignment: Qt.AlignVCenter
             // Keep a named input's draft through review and rejection. Secret
             // fields must still be discarded when leaving the input form.
             active: !!tile.bodyPath && (!tile.reviewing || (tile.bodyPath === "controls/InputTile.qml" && !Bindings.secret(tile.primaryField)))
-                && (!tile.automaticEntity || tile.renderedContext === tile.actionContext)
+                && tile.renderedContext === tile.controlContext
             visible: active && !tile.reviewing && !!tile.sourceBinding.entityId
             source: active ? Qt.resolvedUrl(tile.bodyPath) : ""
             onLoaded: item.tile = tile
@@ -389,7 +451,7 @@ Item {
             text: qsTr("Configure widget")
             onClicked: tile.board.openInspector("widget", tile.widgetIdKey)
         }
-        Item { Layout.fillHeight: true; visible: !tile.sourceBinding.entityId || (tile.compactBody && !tile.reviewing) }
+        Item { Layout.fillHeight: true; visible: !tile.sourceBinding.entityId }
         ScrollView {
             visible: tile.reviewing
             Layout.fillWidth: true
@@ -425,8 +487,10 @@ Item {
         PanelLabel {
             objectName: "desktopEntityActionStatus"
             Layout.fillWidth: true
-            text: tile.actionStatus || tile.feedback
-            visible: !!text
+            text: tile.actionStatus || tile.feedback || (tile.pending ? qsTr("Sending…") : "")
+            Accessible.name: text
+            // One unavailable entity may be both the display and the control.
+            visible: !!text && (tile.separateTarget || text !== tile.statusText)
             color: tile.failed || tile.actionBinding.reviewRequired ? Theme.warning : Theme.secondary
         }
     }

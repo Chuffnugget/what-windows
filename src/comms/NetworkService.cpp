@@ -529,7 +529,8 @@ void NetworkWorker::attachPeer(WirePeer *s) {
             [s] { s->close(QWebSocketProtocol::CloseCodeDatatypeNotSupported); });
     connect(s, &WirePeer::textMessageReceived, this, [this, s](QString message) {
         if (installationAlive && !installationAlive->load()) {
-            s->abort();
+            // A queued settings edit will either stop this worker or issue
+            // new command sessions. Discard traffic in the meantime.
             return;
         }
         const auto bytes = message.toUtf8();
@@ -647,6 +648,14 @@ void NetworkWorker::attachPeer(WirePeer *s) {
                 replyCommand(client.session, id, false, "Controls are disabled for this installation");
                 return;
             }
+            if (object["action"] == "display" && object["args"].toObject()["operation"] == "ddc") {
+                const auto displays = latest.value("displays").toObject();
+                object["_ddc_cloud"] = s->cloud;
+                if (!displays["ddc_control_enabled"].toBool() || (s->cloud && !displays["ddc_cloud"].toBool())) {
+                    replyCommand(client.session, id, false, "Monitor control is disabled for this connection");
+                    return;
+                }
+            }
             if (object["action"] == "dynamic_lighting" && s->cloud &&
                 !latest["dynamic_lighting"].toObject()["cloud"].toBool()) {
                 replyCommand(client.session, id, false, "Dynamic Lighting cloud control is disabled.");
@@ -713,6 +722,8 @@ void NetworkWorker::attachPeer(WirePeer *s) {
         if (!s->cloud && !s->mqtt && outbound && isActiveInstallationPeer(s))
             outbound->abort();
         authenticated.insert(s);
+        if (isActiveInstallationPeer(s))
+            recordVerifiedTransport();
         if (object["desktop_v1"].toBool() && !installationId.isEmpty())
             desktopPeers.insert(s);
         if (object["ui_feedback_v1"].toBool())

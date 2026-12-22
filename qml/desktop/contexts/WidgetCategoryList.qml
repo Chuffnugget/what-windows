@@ -101,7 +101,8 @@ ListView {
         readonly property bool header: !entry
         readonly property string glyphName: header ? "chevronDown" : entry.icon
         objectName: header ? "pickerCategory-" + modelData.category : "pickerItem-" + entry.kind
-        width: list.width - (bar.visible && bar.size < 1 ? bar.width + Theme.spaceXs : 0)
+        // The scrollbar fades and resizes when groups open. Keep the count column fixed.
+        width: Math.max(0, list.width - bar.implicitWidth - Theme.spaceXs)
         height: header ? 40 : 52
         hoverEnabled: true
         leftPadding: header ? Theme.spaceM : Theme.spaceXl
@@ -157,6 +158,9 @@ ListView {
             }
             Text {
                 visible: item.header
+                objectName: item.header ? "pickerCount-" + item.modelData.category : ""
+                Layout.preferredWidth: 32
+                horizontalAlignment: Text.AlignRight
                 text: item.header ? String(item.modelData.count) : ""
                 color: Theme.muted
                 font.family: Theme.fontFamily

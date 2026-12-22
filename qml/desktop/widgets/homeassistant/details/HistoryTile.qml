@@ -40,6 +40,13 @@ DetailView {
         }
         return {segments, extents};
     }
+    readonly property string rangeLabel: {
+        if (history.extents.size !== 1) return "";
+        const [unit, range] = history.extents.entries().next().value;
+        const minimum = Number(range.min.toFixed(2)).toLocaleString(Qt.locale(), "g", 6);
+        const maximum = Number(range.max.toFixed(2)).toLocaleString(Qt.locale(), "g", 6);
+        return (minimum === maximum ? minimum : minimum + " – " + maximum) + (unit ? " " + unit : "");
+    }
     onHistoryChanged: plot.requestPaint()
     onWindowStartChanged: plot.requestPaint()
     onWindowEndChanged: plot.requestPaint()
@@ -47,11 +54,19 @@ DetailView {
         Layout.fillWidth: true
         visible: chart.showReading
         ReadingLabel { Layout.fillWidth: true; text: chart.tile?.hasReading ? chart.tile.valueText : "—" }
-        PanelLabel { text: qsTr("Last hour"); font.pixelSize: Theme.fontSmall }
+        PanelLabel {
+            text: chart.width >= 300 && chart.rangeLabel ? chart.rangeLabel + "   ·   " + qsTr("Last hour") : qsTr("Last hour")
+            font.pixelSize: Theme.fontCaption
+            Layout.maximumWidth: chart.width * 0.53
+            maximumLineCount: 1
+            elide: Text.ElideRight
+        }
     }
     Canvas {
         id: plot
         objectName: "historyPlot"
+        Accessible.role: Accessible.Graphic
+        Accessible.name: qsTr("Last hour · %1").arg(chart.rangeLabel)
         Layout.fillWidth: true
         Layout.fillHeight: true
         implicitHeight: 46

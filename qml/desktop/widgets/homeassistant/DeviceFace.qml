@@ -6,6 +6,8 @@ import "controls/EntityPresentation.js" as Presentation
 RowLayout {
     id: face
     property var tile: null
+    property bool compact: false
+    property bool spacious: false
     property string stateObjectName: ""
     property bool showThermostatTarget: true
     property bool showDeviceLevel: true
@@ -88,8 +90,63 @@ RowLayout {
     }
     visible: available
     spacing: Theme.spaceM
+    Loader {
+        // Artwork is an independently authorised HA image, never an external URL.
+        // One cancellable read per revision. Destruction drops the bytes on revoke.
+        id: cover
+        active: face.domain === "media_player" && face.available && !!face.tile?.activeOnBoard
+                && !!face.row.artwork?.registry_id && !!face.row.artwork?.revision
+                && !!face.tile?.sourceBinding?.installationId && !!face.tile?.bridge
+        visible: active && status === Loader.Ready && item?.ready === true
+        Layout.preferredWidth: face.compact ? 36 : face.spacious ? 62 : 46
+        Layout.preferredHeight: Layout.preferredWidth
+        sourceComponent: Image {
+            id: art
+            objectName: "desktopMediaArtwork"
+            readonly property bool ready: status === Image.Ready
+            readonly property var bridge: face.tile?.bridge
+            readonly property string installation: face.tile?.sourceBinding?.installationId || ""
+            readonly property string identity: JSON.stringify([installation, face.row.entity_id, face.row.artwork])
+            property string requestId: ""
+            property string requested: ""
+            asynchronous: true
+            cache: false
+            retainWhileLoading: false
+            fillMode: Image.PreserveAspectCrop
+            sourceSize: Qt.size(144, 144)
+            Accessible.name: qsTr("Album cover")
+            function discard() {
+                if (requestId && bridge) bridge.cancel(requestId);
+                requestId = "";
+                source = "";
+            }
+            function fetch() {
+                if (!cover.active || !bridge || !installation || !face.row.artwork || requested === identity) return;
+                const picture = face.row.artwork;
+                requested = identity;
+                requestId = bridge.detail(installation, {entity_id: picture.entity_id, registry_id: picture.registry_id}, "image", {});
+            }
+            onIdentityChanged: {
+                discard();
+                requested = "";
+                Qt.callLater(fetch);
+            }
+            Component.onCompleted: Qt.callLater(fetch)
+            Component.onDestruction: discard()
+            Connections {
+                target: art.bridge ?? null
+                function onResult(id, ok, payload) {
+                    if (!art.requestId || id !== art.requestId || art.requested !== art.identity) return;
+                    art.requestId = "";
+                    const image = payload.data?.image;
+                    if (ok && typeof image === "string" && /^data:image\/(jpeg|png|webp);base64,/.test(image))
+                        art.source = image;
+                }
+            }
+        }
+    }
     Rectangle {
-        visible: !!face.glyph && !face.tile?.inCard
+        visible: !!face.glyph && !face.tile?.inCard && !cover.visible
         implicitWidth: 44
         implicitHeight: 44
         radius: 12
@@ -132,15 +189,17 @@ RowLayout {
             objectName: face.stateObjectName
             Layout.fillWidth: true
             text: face.headline
-            color: face.tile?.inCard && ["lock", "alarm_control_panel", "timer"].includes(face.domain) ? face.tint : Theme.ink
-            font.pixelSize: face.domain === "media_player" ? Theme.fontSection : Theme.fontReading
+            font.features: ({"tnum": 1})
+            color: face.tile?.inCard && (face.thermostat || ["lock", "alarm_control_panel", "timer"].includes(face.domain)) ? face.tint : Theme.ink
+            font.pixelSize: face.domain === "media_player" ? (face.spacious ? Theme.fontHeading : Theme.fontSection)
+                : face.compact ? Theme.fontHeading : face.spacious ? Theme.fontMetric : Theme.fontReading
             font.weight: Font.DemiBold
             maximumLineCount: 1
             elide: Text.ElideRight
         }
         PanelLabel {
             Layout.fillWidth: true
-            visible: !!text
+            visible: !!text && !(face.compact && face.domain === "fan" && !face.showDeviceLevel)
             text: face.caption
             maximumLineCount: 1
             elide: Text.ElideRight

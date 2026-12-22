@@ -76,6 +76,32 @@ window.chrome.webview.addEventListener('message', async event => {
         } else {
             checkWidth(350, 'replacement forgot saved width');
             assert(main.shadowRoot.querySelectorAll('#what-sidebar-grip').length === 1, 'duplicate grips');
+            // Hold the shell still while a busy dashboard updates and WHAT
+            // resends an unchanged setting. No grip replacements, style writes
+            // or resize events should reach the dashboard.
+            const board = document.createElement('div');
+            main.shadowRoot.append(board);
+            const cards = Array.from({length: 180}, () => board.appendChild(document.createElement('button')));
+            let mutations = 0, resizes = 0;
+            const watcher = new MutationObserver(changes => mutations += changes.length);
+            watcher.observe(main, {attributes: true, attributeFilter: ['style']});
+            watcher.observe(grip, {attributes: true, attributeFilter: ['aria-valuenow']});
+            watcher.observe(main.shadowRoot, {childList: true});
+            addEventListener('resize', () => ++resizes);
+            for (let tick = 0; tick < 24; ++tick) {
+                for (let i = 0; i < cards.length; ++i) cards[i].textContent = String(i + tick);
+                if (tick % 4 === 0) window.chrome.webview.postMessage('what:sidebar-ready');
+                await frame();
+                checkWidth(350, 'sensor update changed sidebar');
+            }
+            dispatchEvent(new PageTransitionEvent('pagehide', {persisted: true}));
+            dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}));
+            await frame();
+            assert(grip.isConnected, 'restored dashboard lost its sidebar');
+            checkWidth(350, 'restored dashboard lost width');
+            assert(mutations === 0, 'redundant sidebar writes ' + mutations);
+            assert(resizes === 0, 'unexpected viewport resize ' + resizes);
+            watcher.disconnect();
             fetch('/result?ok=1');
         }
     } catch (error) {

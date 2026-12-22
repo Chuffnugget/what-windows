@@ -19,7 +19,7 @@ custom bridge. The current transport is not a generic sensor-export interface.
 
 Each installation has its own token, client, session, retry state and stream baseline. Multiple installations can use different brokers or share one broker. A stopped or failing installation does not stop the others. Start and Stop in WHAT control all installations; each row's enable switch controls just that installation.
 
-Save both connection configurations in the same installation, then choose **Active Connection** in WHAT. The integration handles the switch without re-pairing or reloading. WHAT verifies the replacement before releasing the existing route. If verification fails within 30 seconds, it retains the previous connection and shows the reason. Other installations continue streaming. WHAT does not modify Home Assistant's broker credentials or install a broker.
+For a connected installation, save both connection configurations in the same installation, then choose **Active Connection** in WHAT. The integration handles the switch without re-pairing or reloading. WHAT verifies the replacement before releasing the active route. If verification fails within 30 seconds, it retains the previous connection and shows the reason. With no active session, the selected transport takes effect directly and stays selected while you finish pairing. Other installations continue streaming. WHAT does not modify Home Assistant's broker credentials or install a broker.
 
 ## Sensor permissions and precision
 

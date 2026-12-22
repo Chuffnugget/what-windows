@@ -16,7 +16,8 @@ ScrollView {
         parent: scroll
         x: scroll.width - width
         // Only the track needs to clear the corner grip. Keep the content at full height.
-        height: Math.max(0, scroll.availableHeight - (scroll.reserveResizeHandle ? 16 : 0))
+        height: Math.max(0, scroll.availableHeight - (scroll.reserveResizeHandle
+            ? Theme.resizeGrip - Theme.cardBottom + Theme.spaceXs : 0))
         implicitWidth: 10
         padding: 2
         contentItem: Rectangle {

@@ -21,6 +21,7 @@
 #include "modules/icue/IcueSdk.h"
 #include "modules/nvidia/NvmlReader.h"
 #include "modules/coretemp/CoreTempReader.h"
+#include "modules/obs/ObsMonitor.h"
 #include "modules/flux/FluxReceiver.h"
 #include "modules/voicemeeter/VoicemeeterRemote.h"
 #include "modules/windows/lighting/DynamicLighting.h"
@@ -51,6 +52,7 @@ class Controller : public QObject, public QAbstractNativeEventFilter {
     Q_PROPERTY(int sidebarWidth READ sidebarWidth NOTIFY sidebarChanged)
     Q_PROPERTY(bool sidebarCollapsed READ sidebarCollapsed NOTIFY sidebarChanged)
     Q_PROPERTY(QStringList moduleOrder READ moduleOrder NOTIFY moduleOrderChanged)
+    Q_PROPERTY(QVariantMap wizardState READ wizardState NOTIFY wizardStateChanged)
     Q_PROPERTY(qint64 lastHaCommunication READ lastHaCommunication NOTIFY haCommunicationChanged)
     Q_PROPERTY(bool haFeedbackSupported READ haFeedbackSupported NOTIFY haCommunicationChanged)
     Q_PROPERTY(QVariantMap haEntity READ haEntity NOTIFY haEntityChanged)
@@ -107,7 +109,9 @@ public:
     QTimer customRefreshTimer;
     BackgroundWorker customCatalogJob{"Custom catalogue"};
     quint64 customGeneration = 0;
-    Controller(const QString &directory, bool testMode, QObject *parent = nullptr);
+    enum class ProfileMode { Standard, Isolated };
+    Controller(const QString &directory, bool testMode, QObject *parent = nullptr,
+               ProfileMode profile = ProfileMode::Standard);
     ~Controller() override;
     QVariantMap dynamicLightingState() const;
     QJsonObject lightingShared() const;
@@ -190,6 +194,8 @@ public:
     Q_INVOKABLE void setFluxCloudControl(bool enabled);
     Q_INVOKABLE void refreshFluxControls();
     Q_INVOKABLE void requestFluxControl(const QString &operation);
+    Q_INVOKABLE bool saveObs(int port, const QString &password, bool clear);
+    Q_INVOKABLE bool checkNetwork(const QString &target, bool ping);
     Q_INVOKABLE void setPollingInterval(const QString &module, int milliseconds);
     bool moduleEnabled(const QString &module) const;
     bool readingModuleEnabled(const QJsonObject &row) const;
@@ -206,11 +212,20 @@ public:
 
     Q_INVOKABLE void setDisplaysEnabled(bool enabled);
     Q_INVOKABLE void setDisplayControl(bool enabled);
+    Q_INVOKABLE void setDdcEnabled(bool enabled);
+    Q_INVOKABLE void setDdcControl(bool enabled);
+    Q_INVOKABLE void setDdcCloud(bool enabled);
     Q_INVOKABLE void localDisplayCommand(const QVariantMap &arguments);
 
     Q_INVOKABLE void refreshDisplays() {
+        invalidateDdc();
         displaySchedule.invalidate();
         pollDisplays();
+        if (ddcEnabled()) {
+            emit changed();
+            emit sensorsChanged();
+            publish();
+        }
     }
 
     Q_INVOKABLE void setLicense(const QString &license);
@@ -359,6 +374,10 @@ public:
     bool sidebarCollapsed() const;
     Q_INVOKABLE void setSidebarLayout(int width, bool collapsed);
     Q_SIGNAL void sidebarChanged();
+    QVariantMap wizardState() const;
+    Q_SIGNAL void wizardStateChanged();
+    Q_INVOKABLE void finishWizard();
+    Q_INVOKABLE QString routeChangeNotice(const QString &id, bool allowLan, const QString &url) const;
     QStringList moduleOrder() const;
     Q_INVOKABLE void setModuleOrder(const QStringList &order);
     Q_SIGNAL void moduleOrderChanged();
@@ -489,6 +508,13 @@ private:
     QVariantMap moduleIssues() const;
     BackgroundWorker selectionCountJob{"Selection counts"};
     QSet<QString> countedSelection;
+    struct CoreReading {
+        QString id, group, name, kind, unit, module;
+        QJsonValue (*read)(const Controller &);
+    };
+    static const QList<CoreReading> &coreRegistry();
+    static bool coreReading(const QString &id);
+    void appendCoreReadings(QJsonArray &rows, const QSet<QString> *ids) const;
     struct SelectionCounts {
         QHash<QString, int> byModule;
         int fluxTargets = 0;
@@ -585,10 +611,11 @@ private:
         QHash<QString, QStringList> categoryReadings;
         QSet<QString> selected, favourites;
         QJsonObject options;
-        quint64 policyGeneration, metadataRevision, permissionsRevision;
+        quint64 policyGeneration, metadataRevision, permissionsRevision, publishingRevision;
     };
 
     std::shared_ptr<const CachedBrowserInput> browserInputCache;
+    quint64 browserPublishingRevision = 0;
     // Capture source data and permissions together so formatting sees a consistent policy.
     std::function<BrowserInput()> captureBrowserInput(bool readingsOnly = false) const;
     static QVariantList makeIcueBrowserRows(QVariantList rows, QJsonObject icueData, bool directEnabled,
@@ -632,6 +659,28 @@ private:
     QJsonObject appUpdate;
     bool displaysEnabled() const;
     bool displaysReady() const;
+    bool ddcEnabled() const;
+    bool ddcReady() const;
+    bool ddcBusy() const;
+    void invalidateDdc();
+    void pollDdc();
+    void refreshDisplayReadings();
+    void changeDdcSetting(const QString &key, bool enabled);
+    QJsonArray displayMonitors(bool includeDdc) const;
+    void runDdcCommand(const QString &session, const QJsonObject &args, const QString &id,
+                       QDeadlineTimer startBy, bool cloud);
+    void ddcUpdated();
+    std::unique_ptr<BackgroundWorker> ddcJob;
+    QJsonObject ddcValues;
+    mutable QJsonObject displayDdcCache[2];
+    QElapsedTimer ddcClock;
+    QTimer ddcExpiry;
+    QString ddcStatus;
+    bool ddcWriting = false, ddcRefresh = true;
+    std::function<void()> queuedDdcCommand;
+    std::shared_ptr<std::atomic_uint64_t> ddcGeneration = std::make_shared<std::atomic_uint64_t>(0);
+    std::function<QJsonObject()> testDdcScan;
+    std::function<QString(const QString &, const QString &, int, const std::function<bool()> &, QJsonObject &)> testDdcWrite;
     void acceptDisplaySample(const QJsonObject &state, QElapsedTimer started);
     QJsonObject displaysState(bool forSharing = false) const;
     void setupDisplays();
@@ -698,6 +747,25 @@ private:
     void expireDisconnectedCleanup();
     void sendEntityCleanup(const QString &operation, int page = 0);
     void handleEntityCleanupResult(const QString &session, const QJsonObject &command);
+    ObsMonitor obs;
+    QJsonObject obsData, networkData, probeData;
+    QElapsedTimer obsClock, networkClock;
+    QTimer networkPoll;
+    BackgroundWorker networkJob{"PC connectivity"};
+    BackgroundWorker probeJob{"Host check"};
+    std::function<QJsonObject()> testNetworkPoll;
+    quint64 networkGeneration = 0;
+    bool probeBusy = false;
+    void initMonitors();
+    void configureMonitor(const QString &source);
+    void acceptObs(bool connected, const QString &status, const QJsonArray &rows);
+    void resetNetworkPolling(bool suspended);
+    void pollNetwork();
+    bool networkSampleFresh() const;
+    bool networkHealthy() const;
+    void acceptProbe(const QJsonObject &data);
+    void refreshNetworkReadings();
+
     BackgroundWorker coretempJob{"Core Temp reader"};
     QTimer coretempTimer;
     QElapsedTimer coretempClock;
@@ -908,7 +976,11 @@ private:
     void applyInstallations();
     QHash<QString, QVariantMap> installationStates;
     QString installationFailure;
+    void initialiseWizard();
+    bool firstRunWizard = false;
+    QStringList wizardFeatures, newWizardFeatures;
     bool testMode;
+    const bool isolatedProfile;
     QSettings settings;
     ColourPalette *savedColours = nullptr;
     HwinfoReader reader;

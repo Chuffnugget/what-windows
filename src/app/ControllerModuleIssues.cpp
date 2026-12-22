@@ -21,6 +21,8 @@ QVariantMap Controller::moduleIssues() const {
 
     if (!healthy() && !latest.status.isEmpty())
         add("hwinfo", sourceStatus());
+    reader("obs", obsData, obsClock, obsData["connected"].toBool());
+    reader("network", networkData, networkClock, networkHealthy());
     reader("coretemp", coretempData, coretempClock, coretempHealthy());
     if (fluxFeedIssue())
         add("flux", fluxStatus());
@@ -70,6 +72,7 @@ QVariantMap Controller::moduleIssues() const {
     };
     worker("hwinfo", "HWiNFO reader");
     worker("coretemp", "Core Temp reader");
+    worker("network", "PC connectivity");
     worker("nvidia", "NVIDIA NVML");
     worker("windows", "Windows sensors");
     worker("windows", "Slow Windows sources");

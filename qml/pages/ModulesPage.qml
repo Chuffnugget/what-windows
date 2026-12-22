@@ -43,6 +43,8 @@ ColumnLayout {
         icueSettings,
         nvidiaSettings,
         coretempSettings,
+        obsSettings,
+        networkSettings,
         fluxSettings,
         hwinfoSettings,
         customSettings,
@@ -154,6 +156,22 @@ ColumnLayout {
 
             CoreTempSettings {
                 id: coretempSettings
+
+                controller: modulesPage.controller
+                reorderHost: moduleReorder
+                query: moduleSearch.text
+            }
+
+            ObsSettings {
+                id: obsSettings
+
+                controller: modulesPage.controller
+                reorderHost: moduleReorder
+                query: moduleSearch.text
+            }
+
+            NetworkSettings {
+                id: networkSettings
 
                 controller: modulesPage.controller
                 reorderHost: moduleReorder

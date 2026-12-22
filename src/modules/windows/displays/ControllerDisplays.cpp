@@ -27,6 +27,8 @@ bool Controller::displaysReady() const {
 }
 
 void Controller::acceptDisplaySample(const QJsonObject &state, QElapsedTimer started) {
+    if (displayInfo["monitors"] != state["monitors"] || !state["available"].toBool())
+        invalidateDdc();
     displayInfo = state;
     displayClock = started;
     displayExpiry.stop();
@@ -35,7 +37,8 @@ void Controller::acceptDisplaySample(const QJsonObject &state, QElapsedTimer sta
         if (remaining > 0)
             displayExpiry.start(int(remaining));
     }
-    mergeReadings("windows", Displays::readings(state), 6);
+    refreshDisplayReadings();
+    pollDdc();
 }
 
 QJsonObject Controller::displaysState(bool forSharing) const {
@@ -47,7 +50,12 @@ QJsonObject Controller::displaysState(bool forSharing) const {
                 {"monitors", QJsonArray{}},  {"layouts", QJsonArray{}},
                 {"active_layout", QString()}};
     const bool ready = displaysReady();
+    const bool ddc = ddcEnabled();
+    const bool control = ddc && settings.value("controls/ddc", false).toBool();
+    const bool cloud = ddc && settings.value("modules/windows/ddc_cloud", false).toBool();
+    const bool includeDdc = ddcReady() && (!forSharing || control);
     const QVariantList flags{forSharing,
+                             ddc, control, cloud, includeDdc, ddcBusy(), ddcStatus,
                              displaysEnabled(),
                              ready,
                              settings.value("controls/displays", false),
@@ -56,6 +64,7 @@ QJsonObject Controller::displaysState(bool forSharing) const {
                              !displayRollback.isEmpty(),
                              displayMessage};
     if (displayCacheInput[forSharing ? 1 : 0] == displayInfo &&
+        displayDdcCache[forSharing ? 1 : 0] == ddcValues &&
         displayCacheLayouts[forSharing ? 1 : 0] == displayLayouts &&
         displayCacheFlags[forSharing ? 1 : 0] == flags)
         return displayCacheResult[forSharing ? 1 : 0];
@@ -63,12 +72,18 @@ QJsonObject Controller::displaysState(bool forSharing) const {
     state["enabled"] = displaysEnabled();
     state["control_enabled"] = displaysEnabled() && settings.value("controls/displays", false).toBool();
     state["available"] = ready;
-    state["busy"] = (displayJob.isRunning() && !displayQuerying) || displayCommandQueued;
+    state["busy"] = (displayJob.isRunning() && !displayQuerying) || displayCommandQueued || ddcBusy();
     state["pending"] = !displayRollback.isEmpty();
     state["status"] = displayMessage.isEmpty() ? displayInfo["status"].toString() : displayMessage;
     if (!ready && displaysEnabled() && displayInfo["available"].toBool() && displayRollback.isEmpty())
         state["status"] = "Waiting for an updated display arrangement.";
-    state["monitors"] = ready ? displayInfo["monitors"].toArray() : QJsonArray{};
+    state["monitors"] = ready ? displayMonitors(includeDdc) : QJsonArray{};
+    state["ddc_enabled"] = ddc;
+    state["ddc_control_enabled"] = control;
+    state["ddc_cloud"] = cloud;
+    state["ddc_busy"] = ddcBusy();
+    if (!forSharing)
+        state["ddc_status"] = ddc ? ddcStatus : QString{};
     QJsonArray layouts;
     for (auto v : displayLayouts) {
         auto l = v.toObject();
@@ -85,6 +100,7 @@ QJsonObject Controller::displaysState(bool forSharing) const {
                 break;
             }
     displayCacheInput[forSharing ? 1 : 0] = displayInfo;
+    displayDdcCache[forSharing ? 1 : 0] = ddcValues;
     displayCacheLayouts[forSharing ? 1 : 0] = displayLayouts;
     displayCacheFlags[forSharing ? 1 : 0] = flags;
     displayCacheResult[forSharing ? 1 : 0] = state;
@@ -92,10 +108,24 @@ QJsonObject Controller::displaysState(bool forSharing) const {
 }
 
 void Controller::setupDisplays() {
+    // Desktop can be visible while the main window's batched uiChanged is paused.
+    connect(this, &Controller::changed, this, [this] {
+        if (desktop && desktop->running())
+            desktop->setDisplays(displays());
+    });
+    ddcExpiry.setSingleShot(true);
+    ddcExpiry.setTimerType(Qt::PreciseTimer);
+    connect(&ddcExpiry, &QTimer::timeout, this, [this] {
+        invalidateDdc();
+        ddcStatus = tr("Waiting for fresh monitor readings.");
+        ddcUpdated();
+    });
     // A stalled scan cannot notify the browser or Home Assistant when the last scan expires.
     displayExpiry.setSingleShot(true);
     displayExpiry.setTimerType(Qt::PreciseTimer);
     connect(&displayExpiry, &QTimer::timeout, this, [this] {
+        invalidateDdc();
+        emit changed();
         publish();
         emit sensorsChanged();
     });
@@ -138,6 +168,7 @@ void Controller::setupDisplays() {
 }
 
 void Controller::setDisplaysEnabled(bool enabled) {
+    invalidateDdc();
     ++*commandEpoch;
     ++collectionGeneration;
     settings.setValue("modules/windows/displays", enabled);
@@ -213,6 +244,11 @@ void Controller::localDisplayCommand(const QVariantMap &arguments) {
 }
 
 void Controller::handleDisplayCommand(const QString &session, const QJsonObject &command, QDeadlineTimer startBy) {
+    if (command["args"].toObject()["operation"] == "ddc") {
+        runDdcCommand(session, command["args"].toObject(), command["id"].toString(),
+                      startBy, command["_ddc_cloud"].toBool());
+        return;
+    }
     runDisplayCommand(session, command["args"].toObject(), command["id"].toString(), startBy);
 }
 
@@ -239,6 +275,10 @@ void Controller::drainDisplayCommand() {
 
 void Controller::runDisplayCommand(const QString &session, const QJsonObject &args,
                                    const QString &requestId, QDeadlineTimer startBy) {
+    if (args["operation"] == "ddc") {
+        runDdcCommand(session, args, requestId, startBy, false);
+        return;
+    }
     const bool local = session.isEmpty();
     const auto operation = args["operation"].toString();
     auto reply = [this, session, requestId, local](bool ok, QString message) {
@@ -278,7 +318,7 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
         publish();
         return;
     }
-    if (displayJob.isRunning() || displayCommandQueued) {
+    if (displayJob.isRunning() || displayCommandQueued || ddcBusy()) {
         reply(false, "A display operation is still running; try again shortly");
         return;
     }
@@ -398,6 +438,7 @@ void Controller::runDisplayCommand(const QString &session, const QJsonObject &ar
     const auto generation = epoch->load();
     const bool testing = testMode;
     const auto rollback = displayRollback;
+    invalidateDdc();
     displayMessage = "Reading and validating display arrangement…";
     emit changed();
     // Read/plan first; persist recovery on the GUI thread before any OS mutation.

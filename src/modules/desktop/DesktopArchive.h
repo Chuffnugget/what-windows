@@ -20,6 +20,7 @@ QVariantList importSources(const QJsonObject &profile);
 QJsonObject remapImportedProfile(QJsonObject profile, const QVariantMap &destinations,
                                  const QVariantList &installations, QString &error);
 bool valid(const QJsonObject &bundle);
+QJsonObject withoutDocumentLinks(QJsonObject bundle);
 QJsonObject captureProfile(const QString &directory, const QString &name, QString &error);
 QJsonObject capture(const QString &directory, QString &error);
 QString prepare(const QString &directory, const QJsonObject &bundle);

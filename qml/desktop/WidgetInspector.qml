@@ -99,6 +99,23 @@ Item {
                     item.widget = Qt.binding(() => panel.widget);
                 }
             }
+            Loader {
+                Layout.fillWidth: true
+                visible: active
+                active: (panel.widget?.kind === "HaEntity" || panel.widget?.kind === "HaCamera")
+                    && String(panel.settings.display?.entityId ?? "").startsWith("camera.")
+                sourceComponent: ChoiceBox {
+                    objectName: "cameraPreviewFps"
+                    readonly property var rates: [1, 5, 10, 15]
+                    model: rates.map(rate => qsTr("Camera preview · %1 FPS").arg(rate))
+                    currentIndex: rates.indexOf(panel.settings.cameraFps ?? 10)
+                    Accessible.name: qsTr("Camera preview frame rate")
+                    onActivated: index => {
+                        if (panel.widget && !panel.board.exiting)
+                            panel.board.patchWidgetSettings(panel.widget.idKey, {cameraFps: rates[index]})
+                    }
+                }
+            }
             WidgetIconEditor {
                 Layout.fillWidth: true
                 board: panel.board

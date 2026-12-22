@@ -14,8 +14,13 @@ ModuleCard {
                "flux colour color temperature kelvin relative brightness smart lights hue huect unit fade unitfade lan api post copy url heartbeat",
                extendedSection.title, extendedSection.detail, extendedSection.keywords].join(" ")
     readonly property var status: controller.info
-    readonly property int configuredPort: status.fluxPort
+    readonly property int storedPort: status.fluxPort
+    property int appliedPort: 0
+    onStoredPortChanged: appliedPort = 0
+    readonly property int configuredPort: appliedPort || storedPort
     readonly property bool portEdited: port.text !== String(configuredPort)
+    dirty: portEdited
+    onDiscardRequested: port.text = Qt.binding(() => String(card.configuredPort))
     readonly property bool validPort: /^[1-9][0-9]{3,4}$/.test(port.text) && Number(port.text) >= 1024 && Number(port.text) <= 65535
     readonly property bool extended: status.fluxExtended === true
     readonly property bool haAllowed: extended && status.fluxHaControl === true
@@ -103,7 +108,11 @@ ModuleCard {
                 objectName: "fluxApplyPort"
                 text: qsTr("Apply Port")
                 enabled: card.portEdited && card.validPort
-                onClicked: card.portError = card.controller.setFluxPort(Number(port.text))
+                onClicked: {
+                    const next = Number(port.text);
+                    card.portError = card.controller.setFluxPort(next);
+                    if (!card.portError) card.appliedPort = next;
+                }
             }
 
             ActionButton {

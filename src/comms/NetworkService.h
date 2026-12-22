@@ -36,6 +36,7 @@ struct NetworkControl {
     QHash<QString, std::shared_ptr<std::atomic_bool>> leases;
     QHash<QString, quint64> leaseIdentities;
     QHash<QString, std::shared_ptr<std::atomic_bool>> installationLeases;
+    QHash<QString, QString> verifiedTransports;
     std::atomic_uint64_t identityGeneration{0};
     std::atomic_uint64_t generation{0};
 };
@@ -109,6 +110,8 @@ private:
     void changeDesktopPeer(WirePeer *peer);
     bool receiveDesktopMessage(WirePeer *peer, const QJsonObject &message);
     void applyInstallationOptions(QJsonObject options);
+    void renewInstallationPermissions(std::shared_ptr<std::atomic_bool> guard);
+    void recordVerifiedTransport();
     void activateInstallationTransport(WirePeer *peer, const QJsonObject &request);
     bool isActiveInstallationPeer(WirePeer *peer) const;
     QJsonObject installationConnectionConfig(WirePeer *peer) const;
@@ -210,6 +213,7 @@ public:
     void setDirectHost(const QString &address);
     void sendDesktopRequest(QString installation, QString route, QJsonObject request);
     QString installationForSession(const QString &session) const;
+    QString verifiedTransport(const QString &id) const;
     std::shared_ptr<std::atomic_bool> installationLease(const QString &session) const;
 
     bool isListening() const {

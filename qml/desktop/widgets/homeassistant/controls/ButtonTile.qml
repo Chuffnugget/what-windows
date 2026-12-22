@@ -9,6 +9,7 @@ ColumnLayout {
     readonly property string kind: tile?.definition?.kind || ""
     readonly property bool timestamp: !!tile?.hasReading && ["scene","button","input_button"].includes(tile?.displayRow?.domain)
         && !tile?.sourceBinding?.attribute && Number.isFinite(Date.parse(tile.value))
+    spacing: Theme.spaceXs
     PanelLabel {
         Layout.fillWidth: true
         visible: !!root.tile?.displayBinding.entityId && !!root.tile?.hasReading
@@ -19,8 +20,10 @@ ColumnLayout {
         font.pixelSize: Theme.fontBody
     }
     ActionButton {
-        Layout.fillWidth: true
-        primary: true
+        Layout.alignment: Qt.AlignLeft
+        Layout.maximumWidth: root.width
+        compact: root.height < 70
+        primary: root.kind === "HaButton"
         glyph: root.kind === "HaAdministration" ? "mdi:shield-lock" : root.kind === "HaAdvanced" ? "mdi:code-braces" : "mdi:play"
         text: root.tile ? root.tile.descriptor.label || qsTr("Choose an action") : ""
         enabled: !!root.tile && root.tile.canAct

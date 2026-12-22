@@ -31,7 +31,9 @@ struct HomeAssistantWeb::State {
     bool registered = false, comInitialized = false, overlayVisible = false;
     Suspension suspension;
     QTimer suspensionRetry;
-    bool replacingSurface = false;
+    bool replacingSurface = false, retainFrame = false, hostRecoveryPending = false;
+    QTimer geometrySync;
+    QRect lastHostRect;
     quint64 generation = 0;
     UINT64 navigation = 0;
     UINT32 browserPid = 0;

@@ -13,10 +13,12 @@ bool activityKnown(bool observedActive, bool complete, int count, int limit) {
 
 QStringList keys() {
     return {"audio_activity",  "audio_levels", "camera_usage", "printers", "windows_updates",
-            "virtual_desktop", "location",     "bluetooth_le", "bluetooth"};
+            "virtual_desktop", "location",     "bluetooth_le", "bluetooth", "update_restart"};
 }
 
 QString featureForId(const QString &id) {
+    // Keep existing HA entity IDs while collecting restart state independently.
+    if (id == "win_opt_windows_updates_reboot") return "update_restart";
     if (!id.startsWith("win_opt_"))
         return {};
     for (const auto &key : keys())
@@ -243,6 +245,7 @@ void OptionalWindowsSources::tick() {
             continue;
         }
         const int period = feature == "windows_updates" ? 900000
+                           : feature == "update_restart" ? 60000
                            : feature == "printers"      ? 30000
                            : feature == "location"      ? 60000
                            : feature == "bluetooth"     ? 10000

@@ -1,4 +1,5 @@
 #include "DesktopArchive.h"
+#include <utility>
 #include "DesktopLayoutYaml.h"
 #include "app/ConfigurationFile.h"
 #include <QDir>
@@ -105,9 +106,35 @@ bool validProfile(const QJsonObject &p) {
     return true;
 }
 
+// Only the local board and local profile copies can retain document links.
+// A protected reference is reusable on the original account, and the card
+// title normally names the file. Keep the rest of the layout intact.
+QJsonObject unlinkDocuments(QJsonObject profile) {
+    auto widgets = profile["widgets"].toArray();
+    for (qsizetype index = 0; index < widgets.size(); ++index) {
+        auto widget = widgets.at(index).toObject();
+        auto settings = widget.value("settings").toObject();
+        if (!settings.contains("documentRef")) continue;
+        settings.remove("documentRef");
+        settings.remove("documentTitleTemplate");
+        if (widget.value("kind") != "Document") {
+            settings.remove("documentPage");
+            settings.remove("documentScale");
+            settings.remove("documentText");
+        }
+        widget["settings"] = settings;
+        // Older builds allowed a subtype edit to leave the original filename.
+        widget["title"] = "Document";
+        widgets[index] = widget;
+    }
+    profile["widgets"] = widgets;
+    return profile;
+}
+
 // Share layouts using file-local installation slots. Identically named houses still get
 // separate slots. Treat hand-authored files containing local IDs exactly like exports.
 QJsonObject portableBindings(QJsonObject profile) {
+    profile = unlinkDocuments(std::move(profile));
     QHash<QString, QString> slotsBySource;
     auto widgets = profile["widgets"].toArray();
     for (qsizetype index = 0; index < widgets.size(); ++index) {
@@ -321,6 +348,14 @@ bool DesktopArchive::valid(const QJsonObject &bundle) {
     }
     return names.contains(bundle["current"].toString().toLower()) && names.contains(bundle["default"].toString().toLower());
 }
+QJsonObject DesktopArchive::withoutDocumentLinks(QJsonObject bundle) {
+    auto profiles = bundle.value("profiles").toArray();
+    for (qsizetype i = 0; i < profiles.size(); ++i)
+        profiles[i] = unlinkDocuments(profiles.at(i).toObject());
+    bundle["profiles"] = profiles;
+    return bundle;
+}
+
 QJsonObject DesktopArchive::capture(const QString &directory, QString &error) {
     QDir profiles(QDir(directory).filePath("profiles"));
     if (!profiles.exists()) return {};
@@ -335,7 +370,7 @@ QJsonObject DesktopArchive::capture(const QString &directory, QString &error) {
     QJsonArray all;
     qint64 remaining = ConfigurationFile::maximumBytes;
     for (const auto &name : profiles.entryList({"*.yaml"}, QDir::Files, QDir::Name)) {
-        const auto profile = loadLayout(profiles, QFileInfo(name).completeBaseName(), state, error);
+        const auto profile = unlinkDocuments(loadLayout(profiles, QFileInfo(name).completeBaseName(), state, error));
         if (!error.isEmpty()) return {};
         // Stop retaining profiles as soon as the configuration cannot fit.
         // ConfigurationFile checks the complete encoded file, including other settings.
@@ -360,7 +395,7 @@ QString DesktopArchive::prepare(const QString &directory, const QJsonObject &bun
     if (QFileInfo::exists(directory)) return "Desktop staging directory already exists.";
     if (!QDir().mkpath(QDir(directory).filePath("profiles"))) return "Cannot stage Desktop profiles.";
     for (const auto &value : bundle["profiles"].toArray()) {
-        auto p = value.toObject();
+        const auto p = unlinkDocuments(value.toObject());
         const auto name = p["profile"].toObject()["name"].toString();
         const auto error = DesktopLayoutYaml::write(QDir(directory).filePath("profiles/" + name + ".yaml"), DesktopLayoutYaml::profileDocument(p));
         if (!error.isEmpty()) return error;

@@ -30,12 +30,14 @@ ComboBox {
     background: Rectangle {
         radius: Theme.cornerRadius
         color: control.hovered ? Theme.hover : Theme.field
-        border.color: control.visualFocus ? Theme.accent : Theme.outline
+        border.width: control.visualFocus ? Theme.focusStroke : 1
+        border.color: control.visualFocus ? Theme.focusRing : Theme.outline
     }
     delegate: ItemDelegate {
         id: row
         required property int index
-        width: control.width - Theme.spaceS
+        width: dropdown.availableWidth
+        Accessible.name: control.textAt(index)
         height: Theme.controlHeight
         highlighted: control.highlightedIndex === index
         contentItem: Text {

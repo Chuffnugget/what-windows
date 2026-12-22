@@ -41,6 +41,13 @@ QtObject {
     readonly property color secondary: "#b5c8d8"
     readonly property color brand: Qt.tint(theme.accent, Qt.rgba(0, 0, 0, 0.18))
     readonly property color accent: typeof backendManager !== "undefined" ? backendManager.accentColor : "#1eb9e8"
+    // Put the index first so two long or identical home names stay distinct.
+    function homeTag(label: string, index: int): string {
+        const standard = /^Home Assistant (\d+)$/.exec(label);
+        const name = standard ? qsTr("Home %1").arg(standard[1]) : label;
+        return index <= 0 || (standard && Number(standard[1]) === index) ? name
+            : qsTr("%1 · %2").arg(index).arg(name);
+    }
     function widgetIconColor(settings) {
         const value = settings && typeof settings.iconColor === "string" ? settings.iconColor : "";
         return /^#[0-9a-f]{6}$/i.test(value) ? value : theme.accent;
@@ -50,7 +57,27 @@ QtObject {
     readonly property color placement: "#f4f7fb"
     readonly property color mediaInk: "#c8adf4"
     readonly property color timeInk: "#96d5c5"
-    readonly property int fontReading: 25
+    // Size the reading independently of the compact inspector typography.
+    readonly property real textScale: Math.max(1, Math.min(1.5, Qt.application.font.pixelSize / 14))
+    readonly property int fontCard: Math.round(14 * textScale)
+    readonly property int fontReading: Math.round(25 * textScale)
+    readonly property int fontMetric: Math.round(32 * textScale)
+    readonly property int fontDisplay: Math.round(40 * textScale)
+    readonly property int cardInset: 14
+    readonly property int cardRadius: 12
+    readonly property int cardHeader: 38
+    readonly property int cardGlyph: 18
+    readonly property int focusStroke: 2
+    readonly property int resizeGrip: 26
+    readonly property int cardBottom: spaceS
+    readonly property color stateActive: "#7de6c2"
+    readonly property color lamp: "#ffcc76"
+    readonly property color cardEdge: Qt.tint(surface, Qt.rgba(ink.r, ink.g, ink.b, 0.10))
+    readonly property color focusRing: Qt.tint(accent, Qt.rgba(1, 1, 1, 0.45))
+    readonly property color editSurface: Qt.tint(surface, Qt.rgba(accent.r, accent.g, accent.b, 0.16))
+    function readingSize(height: real): int {
+        return height >= 128 ? fontDisplay : height >= 62 ? fontMetric : fontReading;
+    }
     function wash(ink: color): color { return Qt.tint(surface, Qt.rgba(ink.r, ink.g, ink.b, 0.15)); }
     readonly property color warning: "#e6b572"
     readonly property color error: "#ff8585"

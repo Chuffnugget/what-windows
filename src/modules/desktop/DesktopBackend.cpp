@@ -2,10 +2,14 @@
 
 #include "DesktopSettingsStore.h"
 #include "DesktopArchive.h"
+#include "DesktopDocuments.h"
+#include <QUuid>
+#include <QThreadPool>
 #include "DesktopLayoutYaml.h"
 #include "DesktopLovelace.h"
 #include <QFileDialog>
 #include <QFutureWatcher>
+#include <QPromise>
 #include <QJsonArray>
 #include <QtConcurrent>
 #include <QDebug>
@@ -47,6 +51,48 @@ QColor DesktopBackend::accentColor() const
 QVariantList DesktopBackend::widgetCatalogue() const { return DesktopArchive::widgetCatalogue(); }
 int DesktopBackend::maximumWidgets() const { return DesktopArchive::maximumWidgets; }
 
+bool DesktopBackend::acceptsDocument(const QUrl &url) const { return DesktopDocuments::supports(url); }
+
+QVariantMap DesktopBackend::linkDocument(const QUrl &url) const { return DesktopDocuments::link(url); }
+
+QVariantMap DesktopBackend::chooseDocument() const {
+    const auto file = QFileDialog::getOpenFileName(nullptr, "Choose a document", {}, DesktopDocuments::filters());
+    return file.isEmpty() ? QVariantMap{} : linkDocument(QUrl::fromLocalFile(file));
+}
+
+QString DesktopBackend::requestDocument(const QString &reference, int page) {
+    static QThreadPool readers;
+    static const auto configured = [] { readers.setMaxThreadCount(2); return true; }();
+    Q_UNUSED(configured);
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto *watcher = new QFutureWatcher<QVariantMap>(this);
+    watcher->setObjectName(id);
+    connect(watcher, &QFutureWatcher<QVariantMap>::finished, watcher, &QObject::deleteLater);
+    connect(watcher, &QFutureWatcher<QVariantMap>::finished, this, [this, watcher, id] {
+        if (!watcher->isCanceled()) emit documentReady(id, watcher->result());
+    });
+    // A fast pan or profile change can queue more work than is visible.
+    // Allow the pool to skip stale jobs before opening a PDF or a mapped file.
+    auto future = QtConcurrent::run(&readers, [reference, page](QPromise<QVariantMap> &promise) {
+        if (promise.isCanceled()) return;
+        auto result = DesktopDocuments::read(reference, page, [&promise] { return promise.isCanceled(); });
+        if (!promise.isCanceled()) promise.addResult(std::move(result));
+    });
+    connect(watcher, &QObject::destroyed, [future]() mutable {
+        if (!future.isFinished()) future.cancel();
+    });
+    watcher->setFuture(future);
+    return id;
+}
+void DesktopBackend::cancelDocument(const QString &request) {
+    if (request.isEmpty()) return;
+    if (auto *watcher = findChild<QFutureWatcherBase *>(request, Qt::FindDirectChildrenOnly)) {
+        // Even a completed future may still have an undelivered signal.
+        disconnect(watcher, nullptr, this, nullptr);
+        watcher->cancel();
+    }
+}
+
 QString DesktopBackend::widgetYaml(const QVariantMap &widget) const {
     return QString::fromUtf8(DesktopLayoutYaml::encode(DesktopLayoutYaml::widgetDocument(QJsonObject::fromVariantMap(widget))));
 }
@@ -63,11 +109,79 @@ QString DesktopBackend::entityDataYaml(const QVariantMap &data) const {
     return QString::fromUtf8(DesktopLayoutYaml::encode(QJsonObject::fromVariantMap(data)));
 }
 
-QVariantMap DesktopBackend::parseLovelaceYaml(const QString &text) const {
+namespace {
+QVariantMap parseDashboard(const QString &text) {
     QString error;
-    const auto document = DesktopLovelace::parse(text.toUtf8(), error);
-    return {{"error", error}, {"document", document.toVariantMap()},
-            {"warnings", error.isEmpty() ? DesktopLovelace::warnings(document) : QStringList{}}};
+    QStringList warnings;
+    const auto document = DesktopLovelace::parse(text.toUtf8(), error, &warnings);
+    QVariantMap parsed{{"error", error}, {"document", document.toVariantMap()}, {"warnings", warnings}};
+    if (error.isEmpty() && (document.contains("decluttering_templates") || document.contains("streamline_templates")))
+        parsed["expandedViews"] = DesktopLovelace::renderedViews(document).toVariantList();
+    return parsed;
+}
+constexpr qsizetype inlineLimit = 8192;
+}
+
+QVariantMap DesktopBackend::parseLovelaceYaml(const QString &text) const {
+    if (auto *hit = parsedYaml_.object(text)) return *hit;
+    return parseDashboard(text);
+}
+
+QVariantMap DesktopBackend::requestLovelaceYaml(const QString &text) {
+    if (auto *hit = parsedYaml_.object(text)) return *hit;
+    if (text.size() <= inlineLimit) return parseDashboard(text);
+    if (text.size() > 2 * 1024 * 1024) return {{"error", "Lovelace YAML exceeds 2 MiB."}};
+    return {{"ticket", startLovelaceJob(text, {}, false)}};
+}
+
+QString DesktopBackend::encodeLovelaceAsync(const QJsonObject &document) {
+    return startLovelaceJob({}, document, true);
+}
+
+QString DesktopBackend::startLovelaceJob(const QString &text, const QJsonObject &document, bool encode) {
+    // Keep the worker independent of the lifetime of the profile and GUI.
+    // A replaced request can drop both queued work and late delivery.
+    static QThreadPool pool;
+    static const auto configured = [] { pool.setMaxThreadCount(2); return true; }();
+    Q_UNUSED(configured);
+    const auto ticket = QStringLiteral("yaml-") + QUuid::createUuid().toString(QUuid::WithoutBraces);
+    auto *job = new QFutureWatcher<QVariantMap>(this);
+    job->setObjectName(ticket);
+    connect(job, &QFutureWatcherBase::finished, job, &QObject::deleteLater);
+    connect(job, &QFutureWatcherBase::finished, this, [this, job, text, ticket, encode] {
+        if (job->isCanceled()) return;
+        auto result = job->result();
+        const auto yaml = encode ? result.take("yaml").toString() : text;
+        if (!yaml.isEmpty())
+            parsedYaml_.insert(yaml, new QVariantMap(result), qMax(qsizetype(65536), yaml.size()));
+        if (encode) result.insert("yaml", yaml);
+        emit lovelaceParsed(ticket, result);
+    });
+    job->setFuture(QtConcurrent::run(&pool, [text, document, encode](QPromise<QVariantMap> &promise) {
+        if (promise.isCanceled()) return;
+        const auto source = encode ? QString::fromUtf8(DesktopLovelace::encode(document)) : text;
+        if (promise.isCanceled()) return;
+        auto parsed = parseDashboard(source);
+        if (encode) parsed.insert("yaml", source);
+        if (!promise.isCanceled()) promise.addResult(std::move(parsed));
+    }));
+    return ticket;
+}
+
+void DesktopBackend::cancelLovelaceYaml(const QString &ticket) {
+    if (!ticket.startsWith("yaml-")) return;
+    if (auto *job = findChild<QFutureWatcherBase *>(ticket, Qt::FindDirectChildrenOnly)) {
+        disconnect(job, nullptr, this, nullptr);
+        job->cancel();
+    }
+}
+
+QJsonArray DesktopBackend::lovelaceViews(const QJsonObject &document) const {
+    return DesktopLovelace::renderedViews(document);
+}
+
+QStringList DesktopBackend::lovelaceButtonReadings(const QJsonObject &fields) const {
+    return DesktopLovelace::buttonReadings(fields);
 }
 
 QString DesktopBackend::lovelaceYaml(const QJsonObject &document) const {

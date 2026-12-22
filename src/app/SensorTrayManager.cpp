@@ -129,7 +129,7 @@ QString SensorTrayManager::compact(const QVariantMap &reading) {
 QString SensorTrayManager::moduleName(const QString &source) {
     static const QMap<QString, QString> names{{"windows", "Windows"}, {"hwinfo", "HWiNFO"},
         {"icue", "iCUE"}, {"nvidia", "NVIDIA"}, {"beacn", "BEACN"}, {"voicemeeter", "Voicemeeter"},
-        {"coretemp", "Core Temp"}, {"flux", "f.lux"}, {"wallpaper", "Wallpaper Engine"}, {"custom", "Custom"}};
+        {"what", "WHAT"}, {"obs", "OBS Studio"}, {"network", "PC connectivity"}, {"coretemp", "Core Temp"}, {"flux", "f.lux"}, {"wallpaper", "Wallpaper Engine"}, {"custom", "Custom"}};
     return names.value(source, source);
 }
 

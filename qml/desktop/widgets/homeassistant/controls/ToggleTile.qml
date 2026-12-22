@@ -10,7 +10,13 @@ RowLayout {
     readonly property string targetState: tile ? String(tile.actionRow.state || "") : ""
     readonly property var action: tile?.descriptor || ({})
     readonly property bool directional: !!action.id && (action.id.endsWith(".turn_on") || action.id.endsWith(".turn_off"))
-    ReadingLabel { Layout.fillWidth: true; text: root.tile?.hasReading ? (root.tile.valueText === "on" ? qsTr("On") : root.tile.valueText === "off" ? qsTr("Off") : root.tile.valueText) : "—" }
+    ReadingLabel {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        font.pixelSize: Theme.readingSize(root.height)
+        color: root.tile?.hasReading && root.tile.valueText === "on" ? Theme.stateActive : Theme.ink
+        text: root.tile?.hasReading ? (root.tile.valueText === "on" ? qsTr("On") : root.tile.valueText === "off" ? qsTr("Off") : root.tile.valueText) : "—"
+    }
     ActionButton {
         objectName: "desktopDirectionalSwitch"
         compact: true
@@ -27,7 +33,7 @@ RowLayout {
         Accessible.role: Accessible.CheckBox
         Accessible.checked: reportedOn
         enabled: visible && !!root.tile?.canAct && !!root.action.id && root.action.id.endsWith(".toggle")
-        Accessible.name: root.action.label || qsTr("Toggle")
+        Accessible.name: root.tile?.actionTargetName || root.action.label || qsTr("Toggle")
         implicitWidth: 54
         implicitHeight: 36
         indicator: Rectangle {
@@ -35,7 +41,16 @@ RowLayout {
             width: 48; height: 26
             radius: height / 2
             color: power.reportedOn && power.enabled ? Theme.accent : Theme.button
-            border.color: power.visualFocus ? Theme.ink : power.reportedOn && power.enabled ? Theme.accent : Theme.outlineStrong
+            border.color: power.reportedOn && power.enabled ? Theme.accent : Theme.outlineStrong
+            Rectangle {
+                anchors.fill: parent
+                anchors.margins: -Theme.spaceXs
+                radius: height / 2
+                visible: power.visualFocus
+                color: "transparent"
+                border.width: Theme.focusStroke
+                border.color: Theme.focusRing
+            }
             Rectangle {
                 x: power.reportedOn ? 25 : 3
                 y: 3

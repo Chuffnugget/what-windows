@@ -1,5 +1,6 @@
 #include "app/UiMotion.h"
 #include "ConfigurationFile.h"
+#include "SettingsStore.h"
 #include "comms/SensorDelivery.h"
 #include "DesktopIconOptions.h"
 #include "modules/desktop/DesktopArchive.h"
@@ -52,11 +53,14 @@ const QSet<QString> booleanKeys = {"start_minimised",
                                    "sources/camera_usage",
                                    "sources/printers",
                                    "sources/windows_updates",
+                                   "sources/update_restart",
                                    "sources/virtual_desktop",
                                    "sources/location",
                                    "sources/bluetooth",
                                    "sources/bluetooth_le",
 
+                                   "modules/obs/enabled",
+                                   "modules/network/enabled",
                                    "modules/coretemp/enabled",
                                    "modules/flux/enabled",
                                    "modules/flux/heartbeat",
@@ -76,6 +80,8 @@ const QSet<QString> booleanKeys = {"start_minimised",
                                    "modules/icue/automationControl",
                                    "modules/icue/control",
                                    "modules/windows/displays",
+                                   "modules/windows/ddc",
+                                   "modules/windows/ddc_cloud",
                                    "modules/windows/lighting",
                                    "modules/windows/lighting_cloud",
                                    "modules/beacn/enabled",
@@ -99,6 +105,7 @@ const QSet<QString> booleanKeys = {"start_minimised",
                                    "controls/announcements",
                                    "controls/input",
                                    "controls/displays",
+                                   "controls/ddc",
                                    "controls/dynamic_lighting"};
 const QMap<QString, QPair<double, double>> ranges = {{"sources/audio_level_ms", {200, 2000}},{"sample_seconds", {0.5, 60}},
                                                      {"publish_seconds", {1, 300}},
@@ -106,6 +113,9 @@ const QMap<QString, QPair<double, double>> ranges = {{"sources/audio_level_ms", 
                                                      {"hwinfo_check_ms", {100, 10000}},
                                                      {"publishingNormalMs", {100, 60000}},
                                                      {"publishingHighMs", {50, 60000}},
+                                                     {"modules/obs/port", {1, 65535}},
+                                                     {"modules/obs/poll_ms", {500, 60000}},
+                                                     {"modules/network/poll_ms", {2000, 60000}},
                                                      {"modules/coretemp/poll_ms", {500, 60000}},
                                                      {"modules/flux/port", {1024, 65535}},
                                                      {"modules/nvidia/poll_ms", {500, 60000}},
@@ -429,9 +439,14 @@ Result decode(const QByteArray &data) {
             return fail(QString("Invalid, duplicate or unsupported setting at line %1: %2")
                             .arg(lineNumber)
                             .arg(key.left(100)));
-        // Older exports included machine-local MQTT certificate paths.
-        result.values[key] = key == "connections/installations"
-            ? QJsonValue(InstallationConfig::portableInstallations(valueArray[0].toArray())) : valueArray[0];
+        // Redact local paths and document links from old backups before the
+        // import preview, the pending file and the eventual restore.
+        if (key == "connections/installations")
+            result.values[key] = InstallationConfig::portableInstallations(valueArray[0].toArray());
+        else if (key == "desktop/profiles")
+            result.values[key] = DesktopArchive::withoutDocumentLinks(valueArray[0].toObject());
+        else
+            result.values[key] = valueArray[0];
     }
     if (!settings || result.values.isEmpty())
         return fail("No supported configuration settings found.");
@@ -570,6 +585,14 @@ QString applyPending(QSettings &settings) {
         merged.sync();
         if (merged.status() != QSettings::NoError)
             return "Could not prepare imported settings.";
+        // A Desktop-only import on the first launch leaves QSettings clean,
+        // so sync() can legitimately have nothing to write to the new file.
+        if (merged.format() == SettingsStore::format() && merged.allKeys().isEmpty()
+            && !QFileInfo::exists(temporaryPath)) {
+            QSaveFile empty(temporaryPath);
+            if (!empty.open(QIODevice::WriteOnly) || !SettingsStore::writeEmptySettings(empty) || !empty.commit())
+                return "Could not prepare the empty settings profile.";
+        }
     }
     const auto desktopPath = QFileInfo(settings.fileName()).absolutePath() + "/desktop";
     const auto stagedDesktop = temporary.filePath("desktop");

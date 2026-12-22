@@ -63,6 +63,10 @@ HomeAssistantWeb::HomeAssistantWeb(QSettings &settings, const QString &directory
     QQmlEngine::setObjectOwnership(d->window.get(), QQmlEngine::CppOwnership);
     d->window->installEventFilter(this);
     QCoreApplication::instance()->installNativeEventFilter(this);
+    // A single QML layout pass can deliver a move, a resize and a DPI change.
+    d->geometrySync.setSingleShot(true);
+    d->geometrySync.setInterval(0);
+    connect(&d->geometrySync, &QTimer::timeout, this, &HomeAssistantWeb::syncBrowser);
     d->saveGeometry.setSingleShot(true);
     d->saveGeometry.setInterval(400);
     connect(&d->saveGeometry, &QTimer::timeout, this, &HomeAssistantWeb::savePictureInPicture);
@@ -185,6 +189,10 @@ bool HomeAssistantWeb::loading() const {
 
 bool HomeAssistantWeb::ready() const {
     return d->loaded;
+}
+
+bool HomeAssistantWeb::hasFrame() const {
+    return d->loaded || (d->loading && d->retainFrame);
 }
 
 bool HomeAssistantWeb::cacheBusy() const {
@@ -943,14 +951,17 @@ bool HomeAssistantWeb::eventFilter(QObject *object, QEvent *event) {
                 // another Qt window. Park WebView2 first so Windows does not
                 // destroy its child windows along with the old host.
                 d->controller->put_IsVisible(FALSE);
-                d->controller->put_ParentWindow(d->parkingWindow);
-                d->browserParent = d->parkingWindow;
+                if (SUCCEEDED(d->controller->put_ParentWindow(d->parkingWindow)))
+                    d->browserParent = d->parkingWindow;
+                else
+                    hostAttachmentFailed();
+                d->lastHostRect = {};
             } else if (!d->replacingSurface) {
                 QTimer::singleShot(0, this, &HomeAssistantWeb::syncBrowser);
             }
         } else if (event->type() == QEvent::Resize || event->type() == QEvent::Move ||
                    event->type() == QEvent::DevicePixelRatioChange)
-            syncBrowser();
+            d->geometrySync.start();
         else if (event->type() == QEvent::FocusIn && d->controller)
             d->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
     }

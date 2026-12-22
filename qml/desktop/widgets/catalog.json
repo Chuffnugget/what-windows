@@ -13,6 +13,36 @@
     "cardTitle": "HUD Performance"
   },
   {
+    "kind": "Monitor",
+    "minimumHeight": 178,
+    "initialWidth": 320,
+    "initialHeight": 276,
+    "pickerCategory": "Desktop",
+    "title": "Monitor controls",
+    "icon": "mdi:monitor",
+    "description": "Adjust brightness, contrast and input source over DDC/CI on this PC.",
+    "group": "Desktop",
+    "version": 1,
+    "view": "widgets/MonitorWidget.qml",
+    "editor": "widgets/MonitorInspector.qml",
+    "cardTitle": "Monitor controls"
+  },
+  {
+    "kind": "Document",
+    "minimumHeight": 168,
+    "initialWidth": 448,
+    "initialHeight": 380,
+    "pickerCategory": "Desktop",
+    "title": "Document viewer",
+    "icon": "mdi:file-document-outline",
+    "description": "Drop a PDF, Word, PowerPoint, spreadsheet or text file onto the board.",
+    "group": "Desktop",
+    "version": 1,
+    "view": "widgets/DocumentWidget.qml",
+    "editor": "widgets/DocumentInspector.qml",
+    "cardTitle": "Document"
+  },
+  {
     "kind": "HomeMarker",
     "pickerCategory": "Navigation",
     "title": "Home",

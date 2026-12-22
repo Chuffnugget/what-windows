@@ -8,6 +8,85 @@
 4. WHAT opens its window on first launch. You can change startup, connection and update preferences in **Settings**. If WHAT starts minimised, click the tray icon to open it. Closing the window keeps WHAT running. **Quit WHAT** stops it. Enter confirms the quit prompt and Escape cancels.
 5. Keep the existing Windows profile and Home Assistant entry when updating. Choose releases through the installed WHAT app; the release picker supports explicit upgrades and downgrades. Back up your profile before downgrading.
 
+## Wizard
+
+Open **Wizard** in the sidebar to repeat setup. On a new profile it opens
+automatically. On an existing profile, **New in WHAT** shows new modules that
+have no saved choice. Use **Full setup** to include connection and Desktop
+settings. **Skip setup** acknowledges the current features and keeps changes
+you already saved. A fresh interactive profile waits for you to start sharing
+before it listens for Home Assistant or advertises this PC. For profiles
+launched with `--data-dir`, Windows sign-in registration is disabled so the
+isolated copy cannot replace your regular startup entry.
+
+1. Name the home and choose LAN, cloud or both. **WHAT API** is recommended.
+   For MQTT, use the broker connected to Home Assistant and select one route per
+   connection. Cloud MQTT requires TLS. On first launch, choose **Save and start
+   sharing** or **Set up offline** to leave pairing for later. On existing
+   profiles, **Save connection** respects a stopped service. Choose **Start
+   sharing** on the pairing step when ready. **Skip pairing** leaves any
+   existing connections running. Review [route changes](REMOTE.md) before
+   switching a paired installation from LAN only to cloud only.
+2. In Home Assistant, configure the discovered PC or add the WHAT integration.
+   Use the pairing details shown in the Wizard. Keep tokens and passwords private.
+3. Try the Desktop preview, choose whether to enable it and decide how to open
+   it at startup. You can pause the animated examples.
+4. Enable only the modules you want. Choose **Finish and choose sensors** to
+   review local and cloud sharing. Enabling a module and choosing which
+   readings to share are separate decisions.
+
+If you edit a connection, save it or choose **Discard edits** before switching
+homes or skipping setup. Visiting another page in WHAT keeps the draft while
+the app is running. Discarding clears any password you typed.
+
+Some module editors have their own **Save** or **Apply** button. If you try
+to leave the step with unsaved changes, the Wizard opens the first affected
+module. Save your changes there or choose **Discard edits** for that module,
+then continue. Repeat for any other modules with unsaved changes.
+
+If the connection changes while **Edit Home Assistant Installation** is
+open, **Reload** discards your draft and shows the current settings. Check
+the connection type before editing again. If the home was removed, close
+the editor and select another home.
+
+## Monitoring this PC
+
+- **WHAT** in the Sensor Browser includes app, connection, Desktop and module
+  status readings. Existing app health sensors keep their previous IDs.
+  Under **WHAT > Process**, CPU usage, memory usage and uptime are marked
+  **Always shared**. They remain visible with the Windows module off.
+  Every paired home receives these diagnostics, the logging setting, both
+  publishing intervals and version and update information in WHAT app status.
+  The Local, Cloud and Fast options for logging, intervals and version apply
+  only to additional sensor entities. They leave app status unchanged.
+- Sharing a WHAT status sensor for BEACN, Voicemeeter, Wallpaper Engine or
+  Custom over Cloud requires **Cloud** on the reading and cloud access in
+  the corresponding module. Command permissions are separate.
+- **Modules > OBS Studio** reads scenes, streaming, recording and performance
+  from OBS Studio on this PC. In OBS, open **Tools > WebSocket Server Settings**,
+  enable the server and enter the same port and password in WHAT. The default
+  port is 4455. WHAT uses [obs-websocket v5](https://github.com/obsproject/obs-websocket/blob/master/docs/generated/protocol.md)
+  for status only. It cannot start a stream or change scenes. Use **Forget
+  password** to remove the saved credential.
+- **Modules > PC connectivity** shows the current adapter, addresses, gateway
+  and DNS settings. Enter one host and use **Resolve** or **Ping** for a
+  one-time check. WHAT keeps the latest DNS and ping results separately until
+  you disable the module or close the app. A host can block echo requests
+  even when its services work.
+  Check the selected sensors before sharing network details or OBS scene names.
+- Under **Modules > Windows**, enable **Windows Update restart status** and
+  look for **Restart Required** in the Sensor Browser. The minute check works
+  separately from the update count and never initiates a restart. If you
+  previously enabled the Windows Update source, the upgrade preserves that
+  choice for this reading.
+
+## Monitor brightness
+
+Open **Modules → Windows → Displays** and turn on **Enable DDC/CI monitor
+controls**. Use the per-monitor sliders there, in **Sensors** or in the
+**Monitor controls** widget on WHAT Desktop. [Monitor settings](DISPLAYS.md)
+explains input switching, troubleshooting and optional Home Assistant access.
+
 ## Home Assistant Installations
 
 Open **Settings > Home Assistant Installations** to add, name, edit, enable,
@@ -388,7 +467,7 @@ Search text is cleared when WHAT starts. Use the **×** at the right of the sear
 | Events (optional) | System/Application critical/error counts over the last 24 hours, latest source/ID/time, optional message excerpt |
 | Media (optional) | Current system media session application/playback state, optional track title/artist and album art |
 | Notifications (optional) | Current toast count, latest app/time, separately enabled title/body excerpt; Windows package/permission required |
-| App health | App uptime, client count, repeat connections, last snapshot queued, per-source health and console display state |
+| App health | Client count, repeat connections, last snapshot queued, per-source health and console display state |
 
 Storage is rescanned continuously and after device-change notifications. New
 drives automatically share connected/used-% readings by default; turn this off
@@ -436,7 +515,8 @@ may finish in the background, but its result is discarded.
 | Live Audio Levels | Per-device peak signal and up to eight channels | 500 ms by default, configurable from 200 to 2000 ms; up to 30 samples/second for an expanded, visible meter |
 | Camera Usage | Windows-reported activity and application names | 1 second |
 | Printers | Installed count, status, queued jobs and offline flag | 30 seconds |
-| Windows Updates | Pending updates in the cached catalogue, restart requirement and catalogue-read time | 15 minutes |
+| Windows Updates | Pending updates in the cached catalogue and catalogue-read time | 15 minutes |
+| Windows Update restart status | Whether Windows Update requires a restart | 1 minute |
 | Virtual Desktop | Current desktop ID and, where exposed, name and number | 1 second |
 | Location | Latitude, longitude, accuracy, altitude where available, position timestamp | 1 minute |
 | Bluetooth Devices | Radio state, paired devices, connection state, battery where Windows exposes it | 10 seconds |

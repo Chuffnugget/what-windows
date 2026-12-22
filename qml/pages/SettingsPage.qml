@@ -424,7 +424,9 @@ DragScrollView {
                     id: startup
                     objectName: "windowsStartupSetting"
 
-                    ToolTip.text: settingsScroll.status.startupAvailable
+                    ToolTip.text: settingsScroll.status.isolatedProfile
+                        ? "Windows startup is unavailable when using a separate data directory."
+                        : settingsScroll.status.startupAvailable
                         ? "Launch WHAT automatically when you sign in to Windows."
                         : "Windows startup is disabled in Debug builds. Use a Release build."
                     checked: settingsScroll.status.startup
@@ -437,7 +439,9 @@ DragScrollView {
 
                 HintLabel {
                     visible: !settingsScroll.status.startupAvailable
-                    text: "Windows startup is disabled in Debug builds. Use an installed or portable Release build."
+                    text: settingsScroll.status.isolatedProfile
+                        ? "This profile uses a separate data directory. Windows sign-in settings are unchanged."
+                        : "Windows startup is disabled in Debug builds. Use an installed or portable Release build."
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
                 }

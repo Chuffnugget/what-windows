@@ -67,6 +67,10 @@ function connectionText(controller, key) {
             return "Disabled";
         return status.fluxConnected ? "Receiving" : status.fluxListening ? "Waiting for f.lux" : "Not listening";
     }
+    if (key === "network")
+        return status.networkEnabled ? status.networkStatus : "Disabled";
+    if (key === "obs")
+        return !status.obsEnabled ? "Disabled" : status.obsConnected ? "Connected" : "Not connected";
     if (key === "coretemp") {
         if (!status.coretempEnabled)
             return "Disabled";

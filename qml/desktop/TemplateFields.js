@@ -4,6 +4,13 @@ function expression(value) {
     return typeof value === "string" && /\{[{%#]/.test(value);
 }
 
+// Existing profiles have no title flag. Default to literal for every linked
+// file, including legacy widgets whose subtype changed after linking.
+function literalTitle(kind, settings) {
+    return settings?.documentRef !== undefined
+        && (kind !== "Document" || settings.documentTitleTemplate !== true);
+}
+
 function fields(kind) {
     const keys = ["name", "icon", "iconColor", "visible"];
     if (kind !== "HomeMarker" && kind !== "JumpLink") keys.push("caption");

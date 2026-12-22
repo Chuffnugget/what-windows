@@ -37,8 +37,10 @@ public:
     Q_INVOKABLE QVariantMap watch(const QString &installation, const QVariantMap &binding);
     Q_INVOKABLE void unwatch(const QString &handle);
     Q_INVOKABLE QVariantMap state(const QString &installation, const QVariantMap &binding) const;
+    Q_INVOKABLE QVariantList filterStates(const QString &installation, const QStringList &handles) const;
     Q_INVOKABLE QString search(const QString &installation, const QString &query, const QString &kind,
                                int offset, const QString &area = {}, const QString &domain = {});
+    Q_INVOKABLE QString searchDevice(const QString &installation, const QString &deviceId, int offset);
     Q_INVOKABLE QString act(const QString &installation, const QVariantMap &binding, const QString &action,
                             const QVariantMap &data);
     Q_INVOKABLE QString actWithTemplates(const QString &installation, const QVariantMap &binding,
@@ -58,6 +60,7 @@ signals:
     void localOriginsChanged();
     void defaultInstallationIdChanged();
     void watchCapacityAvailable(QString installation);
+    void readingsChanged(QString installation);
     void watchCapacityNeeded(QString installation);
     void result(QString requestId, bool ok, QVariantMap payload);
     void request(QString installation, QString route, QJsonObject message);
@@ -95,6 +98,7 @@ private:
         QUrl webBase;
         QHash<QString, Watched> readings;
     };
+    static QVariantMap currentRow(const House &house, const Watched &reading, bool remoteAttributes);
     struct Pending {
         QString installation;
         QString route;

@@ -1,4 +1,5 @@
 #include "app/Architecture.h"
+#include "app/AppRuntime.h"
 #include "app/SettingsStore.h"
 #include "modules/windows/media/MediaSessions.h"
 #include "app/Controller.h"
@@ -161,7 +162,7 @@ void Controller::selectFiltered(bool enabled) {
     for (const auto &value : allReadings()) {
         const auto row = value.toObject();
         const auto id = row["id"].toString();
-        if (!readingBrowserEnabled(row))
+        if (!readingBrowserEnabled(row) || AppUsage::automaticDiagnostic(id))
             continue;
         if (source != "all" && !source.split(',').contains(row["source"].toString()))
             continue;
@@ -183,6 +184,7 @@ void Controller::selectFiltered(bool enabled) {
 }
 
 bool Controller::moduleEnabled(const QString &module) const {
+    if (module == "what") return true;
     if (!Architecture::moduleAvailable(module))
         return false;
     if (module == "desktop")
@@ -195,6 +197,8 @@ bool Controller::moduleEnabled(const QString &module) const {
         return settings.value("modules/beacn/enabled", false).toBool();
     if (module == "wallpaper")
         return settings.value("modules/wallpaper/enabled", false).toBool();
+    if (module == "obs" || module == "network")
+        return settings.value("modules/" + module + "/enabled", false).toBool();
     if (module == "coretemp")
         return settings.value("modules/coretemp/enabled", false).toBool();
     if (module == "flux")
@@ -226,6 +230,8 @@ bool Controller::readingBrowserEnabled(const QJsonObject &row) const {
     if (!OptionalWindows::permitted(id, options))
         return false;
     if (id.startsWith("win_display_") && !displaysEnabled())
+        return false;
+    if (row.value("ddc").toBool() && !ddcEnabled())
         return false;
     if (id.startsWith("win_net_") && (id.endsWith("_wifi_signal") || id.endsWith("_ssid")) &&
         !options["wifi"].toBool())
@@ -296,6 +302,18 @@ void Controller::setModuleEnabled(const QString &module, bool enabled) {
         configureFlux();
         configureFluxExtended();
         publishPolicy();
+        return;
+    }
+    if (module == "obs" || module == "network") {
+        if (enabled == moduleEnabled(module)) return;
+        settings.setValue("modules/" + module + "/enabled", enabled);
+        scheduleSettingsFlush();
+        configureMonitor(module);
+        browserPending = true;
+        if (browserVisible && !browserInteracting) refreshBrowserAsync();
+        publishPolicy();
+        emit changed();
+        emit sensorsChanged();
         return;
     }
     if (module == "coretemp") {
@@ -381,6 +399,7 @@ void Controller::setModuleEnabled(const QString &module, bool enabled) {
         inventoryClock.invalidate();
         invalidatePowerState();
         displayClock.invalidate();
+        invalidateDdc();
         displaySchedule.invalidate();
         displayExpiry.stop();
         if (enabled && nativeWindow)
@@ -412,7 +431,12 @@ void Controller::setModuleEnabled(const QString &module, bool enabled) {
 }
 
 void Controller::setPollingInterval(const QString &module, int milliseconds) {
-    if (module == "coretemp") {
+    if (module == "obs" || module == "network") {
+        milliseconds = qBound(module == "obs" ? 500 : 2000, milliseconds, 60000);
+        settings.setValue("modules/" + module + "/poll_ms",milliseconds);
+        if (module == "obs") obs.setPollInterval(milliseconds);
+        else networkPoll.setInterval(milliseconds);
+    } else if (module == "coretemp") {
         milliseconds = qBound(500, milliseconds, 60000);
         settings.setValue("modules/coretemp/poll_ms", milliseconds);
         coretempTimer.setInterval(milliseconds);
@@ -914,6 +938,8 @@ void Controller::applyReadingsUpdate(const QString &source, const ReadingsUpdate
     const QString selectionKey = source == "beacn"      ? "beacn_selection_initialized"
                                  : source == "voicemeeter" ? "voicemeeter_selection_initialized"
                                  : source == "custom"   ? "custom_selection_initialized"
+                                 : source == "obs" ? "obs_selection_initialized"
+                                 : source == "network" ? "network_selection_initialized"
                                  : source == "coretemp" ? "coretemp_selection_initialized"
                                  : source == "flux"     ? "flux_selection_initialized"
                                  : source == "nvidia"   ? "nvidia_selection_initialized"
@@ -1050,6 +1076,11 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
                              icueClock.elapsed() < 15000;
     const bool beacnEnabled = moduleEnabled("beacn"), beacnReady = beacnData.value("ready").toBool();
     const bool beacnDriver = beacnData.value("connected").toBool();
+    const bool obsEnabled = moduleEnabled("obs");
+    const bool obsReady = obsEnabled && obsData["connected"].toBool() &&
+        fresh(obsClock, qMax(15000, settings.value("modules/obs/poll_ms",2000).toInt()*3));
+    const bool networkEnabled = moduleEnabled("network");
+    const bool networkReady = networkEnabled && networkSampleFresh();
     const bool coretempReady = coretempHealthy(), nvidiaReady = nvidiaHealthy();
     const bool fluxReady = fluxConnected(), fluxExtras = fluxExtended();
     const bool voicemeeterReady = voicemeeterHealthy();
@@ -1058,7 +1089,9 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
     const bool mediaReady = optionalEnabled && fresh(mediaClock, 45000);
     const bool slowReady = optionalEnabled && fresh(windowsSlowClock, 120000);
     const bool displaysReady = this->displaysReady();
+    const bool monitorFresh = ddcReady();
     QJsonArray appReadings;
+    appendCoreReadings(appReadings, ids);
     auto add = [&](QString id, QString name, QJsonValue value, QString kind, QString unit = "") {
         if (ids && !ids->contains("app_" + id))
             return;
@@ -1074,7 +1107,6 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
                                        {"recommended", false},
                                        {"state_class", kind == "number" ? "measurement" : ""}});
     };
-    add("uptime", "WHAT uptime", double(appClock.elapsed()) / 1000, "number", "s");
     add("clients", "Home Assistant connections", int(clientCount), "number");
     add("reconnections", "Repeat connections since app start", double(repeatConnections),
         "number");
@@ -1113,6 +1145,11 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
                                            (id == "beacn_sample_rate" ? beacnDriver : beacnReady));
             else if (source == "voicemeeter")
                 allowed = voicemeeterReady;
+            else if (source == "obs") {
+                if (id == "obs_connected" && obsEnabled) row["value"] = obsReady;
+                allowed = id == "obs_connected" ? obsEnabled : obsReady;
+            } else if (source == "network")
+                allowed = networkReady || (networkEnabled && row.value("group") == "Host check");
             else if (source == "coretemp")
                 allowed = coretempReady;
             else if (source == "flux") {
@@ -1136,7 +1173,7 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
                 if (id.startsWith("win_opt_"))
                     allowed = optionalEnabled && OptionalWindows::permitted(id, options);
                 if (id.startsWith("win_display_"))
-                    allowed = displaysReady;
+                    allowed = displaysReady && (!row.value("ddc").toBool() || monitorFresh);
                 if (id.startsWith("win_events_"))
                     allowed = allowed && options["events"].toBool();
                 if (id.startsWith("win_events_") && id.endsWith("_message"))
@@ -1221,14 +1258,18 @@ void Controller::refreshBrowserAsync() {
     const auto policyGeneration = collectionGeneration;
     const auto metadataRevision = catalogMetadataRevision;
     const auto permissionsRevision = snapshotEpoch;
+    const auto publishingRevision = browserPublishingRevision;
+    // Check on the GUI thread both before reuse and when queued results arrive.
+    const auto policyMatches = [this](const CachedBrowserInput &input, const QJsonObject &currentOptions) {
+        return input.publishingRevision == browserPublishingRevision &&
+               input.permissionsRevision == snapshotEpoch && input.policyGeneration == collectionGeneration &&
+               input.selected == selected && input.favourites == favourites && input.options == currentOptions;
+    };
     // Refilter the latest prepared catalogue immediately. A normal background
     // refresh follows to pick up newer values. Permissions and metadata must match.
     const bool reuseInput = !browserResultsReady && browserInputCache &&
-                            browserInputCache->selected == chosen && browserInputCache->favourites == stars &&
-                            browserInputCache->options == options &&
-                            browserInputCache->policyGeneration == policyGeneration &&
                             browserInputCache->metadataRevision == metadataRevision &&
-                            browserInputCache->permissionsRevision == permissionsRevision;
+                            policyMatches(*browserInputCache, options);
     // Interactive searches must never queue behind catalogue collection/formatting.
     auto &worker = reuseInput ? browserSearchJob : browserJob;
     if (worker.isRunning())
@@ -1252,13 +1293,14 @@ void Controller::refreshBrowserAsync() {
 
     worker.submit(
         [input, cached, filters, folding, previous, modelRevision, chosen, stars, options, policyGeneration,
-         metadataRevision, permissionsRevision] {
+         metadataRevision, permissionsRevision, publishingRevision] {
             auto prepared = cached;
             if (!prepared) {
                 const auto fresh = input();
                 prepared = std::make_shared<const CachedBrowserInput>(
                     CachedBrowserInput{indexBrowserRows(fresh.rows), fresh.categoryReadings, chosen, stars,
-                                       options, policyGeneration, metadataRevision, permissionsRevision});
+                                       options, policyGeneration, metadataRevision, permissionsRevision,
+                                       publishingRevision});
             }
             QSet<QString> categories;
             for (const auto &group : prepared->index.grouped.groups)
@@ -1272,11 +1314,9 @@ void Controller::refreshBrowserAsync() {
                 std::move(diff),   std::move(grouped),         std::move(visible), std::move(categories),
                 std::move(closed), prepared->categoryReadings, previous,           std::move(prepared)};
         },
-        [this, generation, usedCache = bool(cached), filters, folding, chosen, stars, options,
-         policyGeneration, metadataRevision, permissionsRevision](BrowserUpdate update) {
-            const bool inputCurrent =
-                chosen == selected && stars == favourites && options == sourceOptions() &&
-                policyGeneration == collectionGeneration && permissionsRevision == snapshotEpoch;
+        [this, generation, usedCache = bool(cached), filters, folding, policyMatches,
+         policyGeneration, metadataRevision](BrowserUpdate update) {
+            const bool inputCurrent = policyMatches(*update.input, sourceOptions());
             if (!usedCache && inputCurrent && metadataRevision == catalogMetadataRevision)
                 browserInputCache.swap(update.input);
             if (!browserVisible || browserInteracting || filters != browserFilters() ||
@@ -1321,7 +1361,7 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
     const bool fluxCloud = fluxHa && fluxPermitted("cloud_control");
     const auto options = sourceOptions();
     QSet<QString> sources;
-    for (auto source : {"windows", "hwinfo", "nvidia", "coretemp", "flux", "beacn", "voicemeeter", "wallpaper", "custom"})
+    for (auto source : {"what", "windows", "hwinfo", "nvidia", "obs", "network", "coretemp", "flux", "beacn", "voicemeeter", "wallpaper", "custom"})
         if (moduleEnabled(source))
             sources.insert(source);
     const auto wallpaper = wallpaperState();
@@ -1335,7 +1375,12 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
     const bool displaysEnabled = this->displaysEnabled();
     const bool displaysReady = this->displaysReady();
     const auto displayInfo = this->displayInfo;
-    const bool displayBusy = (displayJob.isRunning() && !displayQuerying) || displayCommandQueued,
+    const bool ddc = ddcEnabled();
+    const auto monitorValues = ddcReady() ? ddcValues : QJsonObject{};
+    const bool ddcAllowed = ddc && settings.value("controls/ddc", false).toBool();
+    const bool ddcCloud = ddcAllowed && settings.value("modules/windows/ddc_cloud", false).toBool();
+    const bool monitorBusy = ddcBusy();
+    const bool displayBusy = (displayJob.isRunning() && !displayQuerying) || displayCommandQueued || monitorBusy,
                displayPending = !displayRollback.isEmpty();
     return [=] {
         const auto readings = buildReadings();
@@ -1351,6 +1396,8 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
             if (!OptionalWindows::permitted(id, options))
                 return false;
             if (id.startsWith("win_display_") && !displaysEnabled)
+                return false;
+            if (row.value("ddc").toBool() && !ddc)
                 return false;
             if (id.startsWith("win_net_") && (id.endsWith("_wifi_signal") || id.endsWith("_ssid")) &&
                 !options["wifi"].toBool())
@@ -1394,9 +1441,11 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
             }
             const auto id = object["id"].toString();
             const auto policy = policies[id].toObject();
-            row["enabled"] = selected.contains(id);
-            row["shareScope"] = selected.contains(id) ? policy["scope"].toInt(1) : 0;
-            row["highFrequency"] = policy["high"].toBool();
+            const bool diagnostic = AppUsage::automaticDiagnostic(id);
+            if (diagnostic) row["automaticDiagnostic"] = true;
+            row["enabled"] = diagnostic || selected.contains(id);
+            row["shareScope"] = diagnostic ? 3 : selected.contains(id) ? policy["scope"].toInt(1) : 0;
+            row["highFrequency"] = !diagnostic && policy["high"].toBool();
             row["decimals"] = policy["decimals"].toInt(-1);
             row["favourite"] = favourites.contains(id);
             ordinary.append(row);
@@ -1470,6 +1519,17 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
         if (displaysEnabled)
             for (auto v : displayInfo["monitors"].toArray()) {
                 auto m = v.toObject();
+                const auto monitor = m.value("id").toString();
+                if (monitorValues.contains(monitor)) {
+                    const auto id = "ddc_control_" + monitor;
+                    browserRows.prepend(QVariantMap{
+                        {"id", id}, {"source", "windows"}, {"group", "Displays / " + m["name"].toString()},
+                        {"name", "Monitor settings"}, {"controlOnly", true}, {"control", "ddc"},
+                        {"monitor", monitor}, {"enabled", true}, {"favourite", favourites.contains(id)},
+                        {"available", displaysReady && !displayBusy && !displayPending},
+                        {"haAllowed", ddcAllowed}, {"cloudAllowed", ddcCloud},
+                        {"tooltip", "DDC/CI monitor brightness, contrast and input source, where supported."}});
+                }
                 QVariantList options{QVariantMap{{"id", "disconnect"}, {"name", "Disconnected"}},
                                      QVariantMap{{"id", "extend"}, {"name", "Extended"}}};
                 QString value = m["enabled"].toBool() ? "extend" : "disconnect";
@@ -1507,7 +1567,7 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
                 row.value("categoryKey", row["source"].toString() + " / " + row["group"].toString())
                     .toString();
             auto &ids = result.categoryReadings[category];
-            if (!row["controlOnly"].toBool())
+            if (!row["controlOnly"].toBool() && !row["automaticDiagnostic"].toBool())
                 ids.append(row["id"].toString());
             if (allowed(row))
                 result.rows.append(value);
@@ -1603,7 +1663,7 @@ QVariantList Controller::formatBrowser(QVariantList browserRows, QVariantMap fil
         auto key =
             row.value("categoryKey", row["source"].toString() + " / " + row["group"].toString()).toString();
         metadata[key] = row;
-        if (!row["controlOnly"].toBool()) {
+        if (!row["controlOnly"].toBool() && !row["automaticDiagnostic"].toBool()) {
             counts[key].first += row["enabled"].toBool() ? 1 : 0;
             ++counts[key].second;
             auto &n = sharingCounts[key];
@@ -1670,7 +1730,10 @@ QVariantList Controller::formatBrowser(QVariantList browserRows, QVariantMap fil
         const bool closed = collapsed.contains(it.key());
         QString title = meta["categoryName"].toString();
         if (title.isEmpty())
-            title = it.key().startsWith("coretemp")    ? "Core Temp" + it.key().mid(8)
+            title = it.key().startsWith("what") ? "WHAT" + it.key().mid(4)
+                    : it.key().startsWith("obs") ? "OBS Studio" + it.key().mid(3)
+                    : it.key().startsWith("network") ? "PC connectivity" + it.key().mid(7)
+                    : it.key().startsWith("coretemp")    ? "Core Temp" + it.key().mid(8)
                     : it.key().startsWith("flux")      ? "f.lux"
                     : it.key().startsWith("hwinfo")    ? "HWiNFO" + it.key().mid(6)
                     : it.key().startsWith("icue")      ? "iCUE" + it.key().mid(4)
@@ -1754,7 +1817,7 @@ QStringList Controller::categorySensorIds(const QString &category) const {
     QStringList ids;
     for (const auto &value : icueBrowserRows(sensors())) {
         const auto row = value.toMap();
-        if (row["controlOnly"].toBool() ||
+        if (row["controlOnly"].toBool() || row["automaticDiagnostic"].toBool() ||
             row.value("categoryKey", row["source"].toString() + " / " + row["group"].toString()).toString() !=
                 category)
             continue;
@@ -1793,6 +1856,7 @@ void Controller::updateSharingBit(const QString &id, int bit, bool enabled) {
 }
 
 void Controller::setSensorSharing(const QString &id, int bit, bool enabled) {
+    if (AppUsage::automaticDiagnostic(id)) return;
     const QSet<QString> requested{id};
     if ((bit != 1 && bit != 2 && bit != 4) ||
         (!catalog.contains(id) && allReadings(&requested).isEmpty()))
@@ -1885,12 +1949,49 @@ bool Controller::nativeEventFilter(const QByteArray &, void *message, qintptr *)
             }
         }
     }
+    // Each top-level window can receive the power broadcast. Only handle it
+    // on our registered window. Interactive resume follows automatic resume.
+    const bool powerTransition = msg->message == WM_POWERBROADCAST &&
+        msg->hwnd == reinterpret_cast<HWND>(nativeWindow) &&
+        (msg->wParam == PBT_APMSUSPEND || msg->wParam == PBT_APMRESUMEAUTOMATIC);
+    if (powerTransition) {
+        // A short sleep need not expire the normal sample deadline. Discard
+        // pending results before a late callback can revive a missing adapter.
+        const bool windowsEnabled = moduleEnabled("windows");
+        if (windowsEnabled) {
+            ++collectionGeneration;
+            windowsRefreshPending = false;
+            windowsClock.invalidate();
+            windowsSlowClock.invalidate();
+            inventoryClock.invalidate();
+            mediaClock.invalidate();
+        }
+        if (moduleEnabled("network")) {
+            resetNetworkPolling(msg->wParam == PBT_APMSUSPEND);
+            // Invalidate queued snapshots and tray updates from the old network.
+            publishPolicy();
+            emit sensorsChanged();
+        }
+        if (windowsEnabled && msg->wParam == PBT_APMRESUMEAUTOMATIC) {
+            refreshWindowsJobs();
+            sampleFastWindows(sourceOptions());
+            if (windowsJobsTimer.isActive())
+                windowsJobsTimer.start(0);
+        }
+        return false;
+    }
     if (!moduleEnabled("windows"))
         return false;
     if (msg->message == WM_DEVICECHANGE || msg->message == WM_WTSSESSION_CHANGE)
         ++collectionGeneration;
-    if (msg->message == WM_DISPLAYCHANGE || msg->message == WM_DEVICECHANGE)
+    if (msg->message == WM_DISPLAYCHANGE)
         refreshDisplays();
+    else if (msg->message == WM_DEVICECHANGE) {
+        // Unrelated USB activity should not drop live monitor controls. A changed
+        // topology invalidates the DDC samples when this read completes.
+        displaySchedule.invalidate();
+        pollDisplays();
+    }
     auto patch = [this](const QString &id, QJsonValue value) {
         if (!catalog.contains(id))
             return;

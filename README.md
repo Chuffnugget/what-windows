@@ -62,7 +62,12 @@ use the [beta installers on Windows releases](https://github.com/Chuffnugget/wha
    matching portable ZIP from [Windows releases](https://github.com/Chuffnugget/what-windows/releases),
    extract it completely and run `WHAT.exe`.
 2. Install the [Home Assistant integration](https://github.com/Chuffnugget/what-integration#readme).
-3. In WHAT, open **Overview > Pair This PC** or **Settings > Home Assistant
+3. Open **Wizard** to choose the connection, configure pairing and try the
+   animated Desktop preview. Reopening **Wizard** from the sidebar loads your
+   default home. Choose a different home at the top to review it without changing
+   the default. Saved passwords stay hidden. A blank MQTT password keeps the
+   existing one for the same broker account. To pair another home, use **Overview > Pair This
+   PC** or **Settings > Home Assistant
    Installations**. Add or select an installation, choose **WHAT API (Recommended)**
    or **MQTT**, and open its **Pairing** details.
 4. In Home Assistant, open **Settings > Devices & services** and configure the
@@ -148,7 +153,9 @@ PC access. See [remote API setup](documentation/REMOTE.md) and
 
 | Module | Readings and controls |
 | --- | --- |
-| WHAT Desktop | Home Assistant readings and controls, canvas widgets, profiles, Home markers and jump links |
+| OBS Studio | Read-only scene, streaming, recording and performance sensors from the local OBS WebSocket server |
+| PC connectivity | Adapter, network and connection status plus one-time DNS and ping checks |
+| WHAT Desktop | Home Assistant readings and controls, a fullscreen widget editor, local document previews, Lovelace import, profiles, Home markers and jump links |
 | Windows | System sensors, security status, audio, media, displays, notifications, Dynamic Lighting and optional PC actions |
 | HWiNFO | Hardware readings exposed through HWiNFO shared memory |
 | Core Temp | Per-core and highest core temperatures, per-core load, clocks and supported voltage/power readings |
@@ -210,7 +217,9 @@ after three minutes. If the feed later stops for three minutes, WHAT marks its r
 
 WHAT displays **Colour temperature** (`ct`) in kelvin and **Relative brightness**
 (`bri`) as a percentage. Brightness is the level f.lux sends to connected lights.
-A value of 100% can coexist with a dimmed monitor. [f.lux LAN API details](https://forum.justgetflux.com/topic/4093/api/8)
+A value of 100% can coexist with a dimmed monitor. To change the monitor's
+own brightness, open **Modules → Windows → Displays** and enable
+[DDC/CI monitor controls](documentation/DISPLAYS.md#brightness-contrast-and-input-source). [f.lux LAN API details](https://forum.justgetflux.com/topic/4093/api/8)
 
 Some versions, including f.lux 4.150, also send **Hue colour temperature** (`huect`)
 in kelvin and **Unit fade** (`unitfade`). WHAT preserves the raw fade value from

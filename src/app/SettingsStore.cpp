@@ -314,6 +314,10 @@ void fail(const QString &message, const QString &path) {
 }
 } // namespace
 
+bool SettingsStore::writeEmptySettings(QIODevice &device) {
+    return writeSettings(device, {});
+}
+
 QVariantMap SettingsStore::parseYamlMapping(const QByteArray &bytes, QString &error) {
     try {
         QStringDecoder utf8(QStringDecoder::Utf8, QStringConverter::Flag::Stateless);

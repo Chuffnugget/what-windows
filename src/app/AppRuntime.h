@@ -8,6 +8,12 @@
 class AppUsage {
 public:
     QJsonObject sample();
+    // These go to every paired installation in the app status envelope.
+    // They can also be displayed locally, but have no per-reading route.
+    static bool automaticDiagnostic(const QString &id) {
+        return id == QLatin1StringView("app_cpu") || id == QLatin1StringView("app_memory")
+               || id == QLatin1StringView("app_uptime");
+    }
     static double cpuPercent(quint64 cpuTicks, qint64 elapsedNs, unsigned processors);
 
 private:

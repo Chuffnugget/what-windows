@@ -102,6 +102,8 @@ ColumnLayout {
             ? "Add an installation to create its pairing token."
             : pairing.selectedInstallation.type === "mqtt"
                 ? "Choose MQTT in Home Assistant's WHAT setup. WHAT and Home Assistant's MQTT integration must use the same broker. Copy the PC device ID, PC name, token and fingerprint below. No PC address or port is needed."
+                : pairing.selectedInstallation.allowLan === false
+                ? "Choose WHAT API in Home Assistant and leave the PC address blank. This installation only accepts the outbound cloud connection."
                 : "Choose WHAT API in Home Assistant's WHAT setup. Copy the pairing details below. For local access, enter this PC's address and port and allow inbound TCP on that port for WHAT on your Private network in Windows Firewall. A Public network or a blocked port can prevent local pairing; do not open the port on your router. For remote access, leave the PC address blank and set this Home Assistant's HTTPS address using Edit."
     }
 
@@ -115,6 +117,7 @@ ColumnLayout {
 
     RowLayout {
         visible: pairing.selectedInstallation !== null && pairing.selectedInstallation.type === "api"
+            && pairing.selectedInstallation.allowLan !== false
         Layout.fillWidth: true
         spacing: Theme.spaceXl
 

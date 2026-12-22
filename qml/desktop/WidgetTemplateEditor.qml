@@ -13,7 +13,9 @@ ColumnLayout {
     readonly property string field: options[selector.currentIndex] || "name"
     readonly property var settings: widget?.settings || ({})
     readonly property var homes: bridge?.installations || []
-    readonly property var sourceValue: field === "name" ? widget?.title : settings[field]
+    // Never prefill the live template preview with a filename.
+    readonly property var sourceValue: field === "name"
+        ? (Templates.literalTitle(widget?.kind, settings) ? "" : widget?.title) : settings[field]
     property bool expanded: false
     property string draft: ""
     property string previewSource: ""

@@ -7,6 +7,8 @@ ModuleCard {
     id: card
     readonly property var desktop: controller.desktop
     moduleKey: "desktop"
+    dirty: hotkeyInput.text !== hotkeyInput.savedHotkey
+    onDiscardRequested: hotkeyInput.text = hotkeyInput.savedHotkey
     heading: "WHAT Desktop"
     summary: "Desktop widgets for your Home Assistant installations and local profiles"
     keywords: "what desktop chuffhud canvas widgets profiles home assistant entities actions sensors lights jump links grid colours icons zoom display screen monitor global hotkey keyboard shortcut"

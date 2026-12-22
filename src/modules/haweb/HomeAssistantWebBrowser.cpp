@@ -210,6 +210,10 @@ void HomeAssistantWeb::stopBrowser() {
     d->controller.Reset();
     d->environment.Reset();
     d->browserParent = nullptr;
+    d->lastHostRect = {};
+    d->geometrySync.stop();
+    d->retainFrame = false;
+    d->hostRecoveryPending = false;
     d->browserPid = 0;
     d->creating = d->loading = d->loaded = d->clearing = false;
     d->failed = false;
@@ -245,6 +249,10 @@ void HomeAssistantWeb::attachBrowser() {
         settings->put_AreDevToolsEnabled(FALSE);
         settings->put_IsZoomControlEnabled(FALSE);
     }
+    // Match the dashboard surround while Chromium swaps composited surfaces.
+    ComPtr<ICoreWebView2Controller2> view;
+    if (SUCCEEDED(d->controller.As(&view)))
+        view->put_DefaultBackgroundColor(COREWEBVIEW2_COLOR{255, 16, 21, 30});
     d->controller->put_ZoomFactor(d->zoom / 100.0);
     d->web->add_NavigationStarting(
         Callback<ICoreWebView2NavigationStartingEventHandler>(
@@ -254,6 +262,10 @@ void HomeAssistantWeb::attachBrowser() {
                 LPWSTR value = nullptr;
                 args->get_Uri(&value);
                 const auto url = takeWebString(value);
+                if (owner->d->clearing) {
+                    args->put_Cancel(TRUE);
+                    return S_OK;
+                }
                 // The dashboard can redirect for login, but cannot open local files
                 // or invoke Windows applications through a custom URI scheme.
                 if (!HomeAssistantWeb::validUrl(url) || url.isEmpty()) {
@@ -279,6 +291,11 @@ void HomeAssistantWeb::attachBrowser() {
                 if (owner->internalAddress(url))
                     owner->d->signingIn = QUrl(url).path().startsWith("/auth/");
                 owner->d->recovery.stop();
+                // The old frame remains valid during a same-origin navigation.
+                // Hiding WindowContainer here tears down the visible surface and
+                // can also resize HA twice when the toolbar is set to auto-hide.
+                owner->d->retainFrame = owner->hasFrame() &&
+                    WebOptions::origin(owner->d->source) == WebOptions::origin(url);
                 owner->d->source = url;
                 owner->d->suspensionRetry.stop();
                 owner->d->suspension.resume();
@@ -309,17 +326,27 @@ void HomeAssistantWeb::attachBrowser() {
                 if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&response))))
                     response->get_HttpStatusCode(&httpStatus);
                 owner->d->loading = false;
-                owner->d->loaded = success;
                 if (!success || httpStatus >= 400) {
-                    owner->d->loaded = false;
                     COREWEBVIEW2_WEB_ERROR_STATUS error{};
                     args->get_WebErrorStatus(&error);
-                    // Stop() and replacement navigations cancel the old request.
-                    // Their completion must not replace the new request's status.
-                    if (error == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED || owner->d->clearing)
+                    // Superseded IDs have already returned. A cancellation of
+                    // the current request may leave the last document visible.
+                    // Keep that document alive until its replacement starts.
+                    if (error == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED) {
+                        LPWSTR raw = nullptr;
+                        owner->d->web->get_Source(&raw);
+                        const auto source = takeWebString(raw);
+                        owner->d->loaded = owner->d->retainFrame &&
+                            WebOptions::origin(source) == WebOptions::origin(owner->d->source);
+                        if (owner->d->loaded && HomeAssistantWeb::validUrl(source))
+                            owner->d->source = source;
+                        emit owner->browserChanged();
                         return S_OK;
+                    }
+                    owner->d->loaded = false;
                     owner->navigationFailed(int(error), httpStatus);
                 } else {
+                    owner->d->loaded = true;
                     owner->d->recovery.stop();
                     owner->d->failed = false;
                     owner->d->stable.start();
@@ -386,13 +413,7 @@ void HomeAssistantWeb::attachBrowser() {
                 kind != COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE)
                 return S_OK;
             if (current())
-                QTimer::singleShot(0, owner, [owner, current] {
-                    if (!current())
-                        return;
-                    owner->stopBrowser();
-                    owner->fail("The browser process stopped.");
-                    owner->scheduleRecovery();
-                });
+                owner->queueBrowserFailure("The browser process stopped.");
             return S_OK;
         }).Get(),
         &token);
@@ -529,8 +550,30 @@ void HomeAssistantWeb::syncSidebar() {
     d->web->PostWebMessageAsJson(reinterpret_cast<LPCWSTR>(message.utf16()));
 }
 
+void HomeAssistantWeb::hostAttachmentFailed() {
+    queueBrowserFailure("The browser could not attach to its window. Select Reload to try again.");
+}
+
+void HomeAssistantWeb::queueBrowserFailure(const QString &message) {
+    if (d->hostRecoveryPending || d->shuttingDown || !d->controller) return;
+    d->hostRecoveryPending = true;
+    // The host can be in the middle of a native surface teardown. Close the
+    // broken controller on the next event turn, never a replacement session.
+    QTimer::singleShot(0, this, [this, message, generation = d->generation, clearing = d->clearing] {
+        if (d->generation != generation || d->shuttingDown) return;
+        const bool interruptedClear = clearing || d->clearing;
+        stopBrowser();
+        if (interruptedClear) {
+            fail("Browser disconnected. Could not confirm browser data was cleared. Please clear it again.");
+            return;
+        }
+        fail(message);
+        scheduleRecovery();
+    });
+}
+
 void HomeAssistantWeb::syncBrowser() {
-    if (!d->controller || d->replacingSurface)
+    if (!d->controller || d->replacingSurface || d->hostRecoveryPending)
         return;
     const double zoom = (d->overlayVisible && d->overlayMode == "pip" ? pipScale() : d->zoom) / 100.0;
     double currentZoom = 1;
@@ -538,18 +581,38 @@ void HomeAssistantWeb::syncBrowser() {
         d->controller->put_ZoomFactor(zoom);
     const auto parent = reinterpret_cast<HWND>(d->window->winId());
     if (parent != d->browserParent) {
-        d->controller->put_ParentWindow(parent);
+        if (FAILED(d->controller->put_ParentWindow(parent))) {
+            hostAttachmentFailed();
+            return;
+        }
         d->browserParent = parent;
+        d->lastHostRect = {};
+        const auto style = GetWindowLongPtrW(parent, GWL_STYLE);
+        if (!(style & WS_CLIPCHILDREN))
+            SetWindowLongPtrW(parent, GWL_STYLE, style | WS_CLIPCHILDREN);
     }
     RECT bounds{};
-    GetClientRect(parent, &bounds);
-    d->controller->put_Bounds(bounds);
-    d->controller->NotifyParentWindowPositionChanged();
-    d->controller->put_IsVisible(d->presented);
+    POINT origin{};
+    if (GetClientRect(parent, &bounds) && bounds.right > 0 && bounds.bottom > 0 &&
+        ClientToScreen(parent, &origin)) {
+        const QRect host(origin.x, origin.y, bounds.right, bounds.bottom);
+        if (d->lastHostRect.size() != host.size() && SUCCEEDED(d->controller->put_Bounds(bounds)))
+            d->lastHostRect.setSize(host.size());
+        if (d->lastHostRect.topLeft() != host.topLeft() &&
+            SUCCEEDED(d->controller->NotifyParentWindowPositionChanged()))
+            d->lastHostRect.moveTopLeft(host.topLeft());
+    }
+    BOOL visible = FALSE;
+    if (FAILED(d->controller->get_IsVisible(&visible)) || bool(visible) != d->presented)
+        d->controller->put_IsVisible(d->presented);
     const bool keepRunning = d->presented || d->options["keepAudio"].toBool();
     ComPtr<ICoreWebView2_8> audio;
-    if (SUCCEEDED(d->web.As(&audio)))
-        audio->put_IsMuted(d->options["muted"].toBool() || !keepRunning);
+    if (SUCCEEDED(d->web.As(&audio))) {
+        const bool muted = d->options["muted"].toBool() || !keepRunning;
+        BOOL current = FALSE;
+        if (FAILED(audio->get_IsMuted(&current)) || bool(current) != muted)
+            audio->put_IsMuted(muted);
+    }
     ComPtr<ICoreWebView2_3> suspend;
     if (SUCCEEDED(d->web.As(&suspend))) {
         if (keepRunning) {
@@ -666,6 +729,12 @@ void HomeAssistantWeb::clearCache(bool includeLogin) {
     d->navigationTimeout.stop();
     resetRecovery();
     d->clearLogin = includeLogin;
+    if (includeLogin) {
+        // Hide the previous authenticated page throughout clearing and the
+        // first subsequent navigation, including same-origin reloads.
+        d->navigation = 0;
+        d->loaded = d->loading = d->retainFrame = false;
+    }
     d->message.clear();
     if (d->web)
         clearBrowsingData();
@@ -700,13 +769,25 @@ void HomeAssistantWeb::clearBrowsingData() {
                                                                             HRESULT error) -> HRESULT {
                    if (!owner || owner->d->generation != generation)
                        return S_OK;
+                   if (SUCCEEDED(error) && owner->d->clearLogin) {
+                       // A cancelled navigation can leave the old DOM alive.
+                       // Start with a new controller and an empty history.
+                       QTimer::singleShot(0, owner, [owner, generation] {
+                           if (!owner || owner->d->generation != generation) return;
+                           owner->stopBrowser();
+                           owner->d->usingCloud = false;
+                           owner->d->clearLogin = false;
+                           if (owner->d->presented) owner->startBrowser();
+                           emit owner->notice("Browser login and site data cleared.");
+                           emit owner->browserChanged();
+                       });
+                       return S_OK;
+                   }
                    owner->d->clearing = false;
                    if (FAILED(error))
                        owner->fail("Browser data could not be cleared. Try again after reloading.");
                    else {
-                       emit owner->notice(owner->d->clearLogin
-                                              ? "Browser login and site data cleared."
-                                              : "Home Assistant Web cache cleared. Your login is kept.");
+                       emit owner->notice("Home Assistant Web cache cleared. Your login is kept.");
                        owner->goHome();
                        owner->refreshPermissions();
                        emit owner->browserChanged();

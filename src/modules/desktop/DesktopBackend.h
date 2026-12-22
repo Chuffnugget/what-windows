@@ -1,6 +1,8 @@
 #pragma once
 #include <QObject>
+#include <QCache>
 #include <QJsonObject>
+#include <QJsonArray>
 #include "DesktopIconLibrary.h"
 #include "DesktopHomeAssistant.h"
 #include <QColor>
@@ -17,6 +19,7 @@ class DesktopBackend : public QObject {
     Q_PROPERTY(DesktopIconLibrary* iconLibrary READ iconLibrary CONSTANT)
     Q_PROPERTY(DesktopHomeAssistant* homeAssistant READ homeAssistant CONSTANT)
     Q_PROPERTY(QVariantList widgetCatalogue READ widgetCatalogue CONSTANT)
+    Q_PROPERTY(QVariantMap displays READ displays NOTIFY displaysChanged)
     Q_PROPERTY(int maximumWidgets READ maximumWidgets CONSTANT)
     Q_PROPERTY(QVariantList importSources READ importSources NOTIFY importSourcesChanged)
     Q_PROPERTY(QColor accentColor READ accentColor NOTIFY accentColorChanged)
@@ -34,12 +37,32 @@ public:
 
     DesktopIconLibrary *iconLibrary() { return &iconLibrary_; }
     QVariantList widgetCatalogue() const;
+    QVariantMap displays() const { return displays_; }
+    void setDisplays(const QVariantMap &value) {
+        if (value == displays_) return;
+        displays_ = value;
+        emit displaysChanged();
+    }
+    Q_INVOKABLE void localDisplayCommand(const QVariantMap &arguments) {
+        if (arguments.value("operation") == QStringLiteral("ddc"))
+            emit monitorCommand(arguments);
+    }
     int maximumWidgets() const;
+    Q_INVOKABLE bool acceptsDocument(const QUrl &url) const;
+    Q_INVOKABLE QVariantMap linkDocument(const QUrl &url) const;
+    Q_INVOKABLE QVariantMap chooseDocument() const;
+    Q_INVOKABLE QString requestDocument(const QString &reference, int page);
+    Q_INVOKABLE void cancelDocument(const QString &request);
     Q_INVOKABLE QString widgetYaml(const QVariantMap &widget) const;
     Q_INVOKABLE QString entityDataYaml(const QVariantMap &data) const;
     Q_INVOKABLE QVariantMap parseWidgetYaml(const QString &text) const;
+    Q_INVOKABLE QVariantMap requestLovelaceYaml(const QString &text);
+    Q_INVOKABLE QString encodeLovelaceAsync(const QJsonObject &document);
+    Q_INVOKABLE void cancelLovelaceYaml(const QString &ticket);
     Q_INVOKABLE QVariantMap parseLovelaceYaml(const QString &text) const;
     Q_INVOKABLE QString lovelaceYaml(const QJsonObject &document) const;
+    Q_INVOKABLE QJsonArray lovelaceViews(const QJsonObject &document) const;
+    Q_INVOKABLE QStringList lovelaceButtonReadings(const QJsonObject &fields) const;
     QVariantList importSources() const { return importSources_; }
     QColor accentColor() const;
 
@@ -72,6 +95,10 @@ public:
     Q_INVOKABLE void finishProfileImport(const QVariantMap &destinations);
     Q_INVOKABLE void cancelProfileImport();
 signals:
+    void displaysChanged();
+    void monitorCommand(const QVariantMap &arguments);
+    void lovelaceParsed(const QString &ticket, const QVariantMap &result);
+    void documentReady(const QString &request, const QVariantMap &result);
     void importSourcesChanged();
     void profilesChanged();
     void transferBusyChanged();
@@ -86,6 +113,11 @@ signals:
     void settingsChanged(const QString& key, const QVariant& value);
 
 private:
+    QVariantMap displays_;
+    QString startLovelaceJob(const QString &text, const QJsonObject &document, bool encode);
+    // Only the owning GUI thread touches the cache. Limit both large
+    // dashboards and collections of small parsed card configurations.
+    mutable QCache<QString, QVariantMap> parsedYaml_{3 * 1024 * 1024};
     QJsonObject pendingImport_;
     QVariantList importSources_;
     bool transferBusy_ = false;

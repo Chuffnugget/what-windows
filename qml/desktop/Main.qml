@@ -95,6 +95,7 @@ ApplicationWindow {
             z: 40
             board: root.workspaceBoard
             onCloseDesktopRequested: root.beginGracefulQuit()
+            onStudioRequested: studio.begin()
         }
         Item {
             id: canvasPane
@@ -162,19 +163,23 @@ ApplicationWindow {
                 height: parent.height
             }
         }
+        WidgetStudio {
+            id: studio
+            board: root.workspaceBoard
+        }
         Shortcut {
             sequence: "Ctrl+Shift+A"
-            enabled: board.profileReady && !lovelaceEditor.visible
+            enabled: board.profileReady && !lovelaceEditor.visible && !studio.visible
             onActivated: sidebar.showAddMenu()
         }
         Shortcut {
             sequence: "Ctrl+0"
-            enabled: !board.isDashboard && !lovelaceEditor.visible
+            enabled: !board.isDashboard && !lovelaceEditor.visible && !studio.visible
             onActivated: board.fitToWidgets()
         }
         Shortcut {
             sequence: "Ctrl+I"
-            enabled: board.profileReady && !lovelaceEditor.visible
+            enabled: board.profileReady && !lovelaceEditor.visible && !studio.visible
             onActivated: board.isDashboard ? board.openLovelace("dashboard") : sidebar.togglePanel("widget")
         }
         Shortcut {

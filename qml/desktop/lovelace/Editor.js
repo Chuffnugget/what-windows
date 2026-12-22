@@ -32,19 +32,33 @@ function sectionNames(view) {
         section.cards?.find(item => item.type === "heading")?.heading || qsTr("Section %1").arg(i + 1));
 }
 
-// Modify a fresh copy. Paths always refer to original YAML, never flattened rows.
+// Only copy the branch being changed. Other cards and templates can be
+// large, and are immutable while the modal editor is open.
 function change(document, path, card, index, section) {
-    const next = copy(document);
+    const next = Object.assign({}, document);
     if (path.length) {
-        const parent = itemAt(next, path.slice(0, -1));
+        let parent = next;
+        for (const part of path.slice(0, -1)) {
+            if (!Object.prototype.hasOwnProperty.call(parent, part)) return null;
+            const value = parent[part];
+            if (!value || typeof value !== "object") return null;
+            // QML exposes QVariantList as an array-like sequence. It may
+            // pass instanceof Array while Array.isArray still returns false.
+            parent[part] = value instanceof Array || Array.isArray(value)
+                ? Array.from(value) : Object.assign({}, value);
+            parent = parent[part];
+        }
         const key = path[path.length - 1];
         if (!parent || !Object.prototype.hasOwnProperty.call(parent, key)) return null;
         if (!card && Array.isArray(parent)) parent.splice(key, 1);
         else if (card) parent[key] = card;
         else return null;
     } else {
+        next.views = Array.from(next.views);
         if (!next.views.length) next.views.push({title: qsTr("Home"), cards: []});
-        const target = view(next, index);
+        if (!view(next, index)) return null;
+        const target = Object.assign({}, view(next, index));
+        next.views[index] = target;
         if (!target || ((target.type === "panel" || target.panel === true) && target.cards?.length))
             return null;
         let group = target;
@@ -55,10 +69,12 @@ function change(document, path, card, index, section) {
                 target.sections = [{type: "grid", cards: target.cards || []}];
                 delete target.cards;
             }
-            group = target.sections[section];
+            if (!target.sections[section]) return null;
+            target.sections = Array.from(target.sections);
+            group = Object.assign({}, target.sections[section]);
+            target.sections[section] = group;
         }
-        if (!group) return null;
-        if (!group.cards) group.cards = [];
+        group.cards = Array.from(group.cards || []);
         group.cards.push(card);
     }
     return next;

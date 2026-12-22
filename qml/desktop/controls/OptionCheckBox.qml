@@ -3,6 +3,7 @@ import QtQuick.Controls.Basic
 
 CheckBox {
     id: c
+    Accessible.name: c.text
 
     ToolTip.delay: Theme.toolTipDelay
     ToolTip.timeout: Theme.toolTipTimeout

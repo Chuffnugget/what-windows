@@ -416,6 +416,8 @@ DragScrollView {
                     { key: "wallpaper", label: "Wallpaper Engine", detail: "Wallpapers, playlists and profiles" },
                     { key: "windows", label: "Windows", detail: "System readings and enabled Windows controls" },
                     { key: "custom", label: "Custom", detail: "Configured sensors and saved commands" },
+                    { key: "obs", label: "OBS Studio", detail: "Scenes, streams and recording status" },
+                    { key: "network", label: "PC connectivity", detail: "Network status and host checks" },
                     { key: "coretemp", label: "Core Temp", detail: "Processor temperatures and readings" },
                     { key: "flux", label: "f.lux", detail: qsTr("Colour temperature and relative brightness") },
                     { key: "hwinfo", label: "HWiNFO", detail: "Hardware readings from shared memory" },

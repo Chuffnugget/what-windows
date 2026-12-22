@@ -9,17 +9,28 @@ Dialog {
     required property var controller
     property Item backdropSource: null
     property string installationId: ""
+    property string savedConfig: ""
+    property bool stale: false
+    property bool removed: false
     property bool hasPassword: false
     readonly property bool blocksWebView: visible && modal
     property bool saving: false
+    readonly property string routeNotice: typeField.currentIndex === 1 ? "" :
+        controller.routeChangeNotice(installationId, localApi.checked, urlField.text)
+    onRouteNoticeChanged: routeConsent.checked = false
     signal saved(string id)
 
     Connections {
         target: editor.controller
-        enabled: editor.saving
+        enabled: editor.visible
 
         function onInstallationSaved(id) {
-            editor.saved(id);
+            if (editor.saving)
+                editor.saved(id);
+        }
+        function onInstallationConfigurationChanged() {
+            if (!editor.saving)
+                editor.checkForChanges();
         }
     }
     parent: Overlay.overlay
@@ -35,15 +46,40 @@ Dialog {
     background: GlassSurface {}
     Overlay.modal: GlassBackdrop { sourceItem: editor.backdropSource }
 
+    // A transport rollback can change the saved connection while this dialog is open.
+    // Ignore presentation changes such as a new label for duplicate home names.
+    function settingsKey(row) {
+        const broker = row.mqtt || {};
+        return JSON.stringify([row.id, row.name, row.type, row.enabled, row.controls, row.url,
+            row.allowLan !== false, row.hasPassword === true, broker.host, broker.port, broker.tls,
+            broker.scope, broker.username, broker.ca, broker.certificate, broker.key]);
+    }
+
+    function currentHome() {
+        return controller.installationConfiguration.find(row => row.id === installationId);
+    }
+
+    function checkForChanges() {
+        if (!installationId)
+            return;
+        const row = currentHome();
+        removed = !row;
+        stale = removed || settingsKey(row) !== savedConfig;
+    }
+
     function edit(row) {
         const value = row || {};
         const mqtt = value.mqtt || {};
         installationId = value.id || "";
+        savedConfig = settingsKey(value);
+        stale = false;
+        removed = false;
         nameField.text = value.name || "";
         typeField.currentIndex = value.type === "mqtt" ? 1 : 0;
         enabledField.checked = value.enabled !== false;
         controlsField.checked = value.controls !== false;
         urlField.text = value.url || "";
+        localApi.checked = value.allowLan !== false;
         hostField.text = mqtt.host || "";
         portField.value = mqtt.port || 8883;
         tlsField.checked = mqtt.tls !== false;
@@ -56,10 +92,20 @@ Dialog {
         certificateField.text = mqtt.certificate || "";
         keyField.text = mqtt.key || "";
         errorText.text = "";
-        open();
+        routeConsent.checked = false;
+        if (!visible)
+            open();
     }
 
     function save() {
+        checkForChanges();
+        if (stale)
+            return;
+        if (routeNotice && !routeConsent.checked) {
+            errorText.text = "Review the connection change and confirm before saving.";
+            routeConsent.forceActiveFocus();
+            return;
+        }
         const value = {
             id: installationId,
             name: nameField.text,
@@ -67,6 +113,7 @@ Dialog {
             enabled: enabledField.checked,
             controls: controlsField.checked,
             url: urlField.text,
+            allowLan: localApi.checked,
             mqtt: {
                 host: hostField.text.trim(), port: portField.value,
                 tls: tlsField.checked, scope: localField.checked ? "local" : "cloud",
@@ -173,7 +220,14 @@ Dialog {
                     color: Theme.ink
                     font.weight: Font.DemiBold
                 }
-                HintLabel { text: "Home Assistant HTTPS Address (Optional)" }
+                OptionCheckBox {
+                    id: localApi
+                    objectName: "installationAllowLan"
+                    text: "Allow direct LAN connections"
+                    checked: true
+                    ToolTip.text: "Turn this off for cloud-only WHAT API access. Your HTTPS address is then required."
+                }
+                HintLabel { text: localApi.checked ? "Home Assistant HTTPS Address (Optional)" : "Home Assistant HTTPS Address" }
                 InputField {
                     id: urlField
                     objectName: "installationUrl"
@@ -232,6 +286,7 @@ Dialog {
                 }
                 InputField {
                     id: passwordField
+                    objectName: "installationMqttPassword"
                     Layout.fillWidth: true
                     echoMode: TextInput.Password
                     placeholderText: editor.hasPassword ? "Saved for the current broker and username" : "Broker password (optional)"
@@ -271,6 +326,19 @@ Dialog {
                 }
             }
             HintLabel {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: Theme.warning
+                visible: !!text
+                text: editor.routeNotice
+            }
+            OptionCheckBox {
+                id: routeConsent
+                objectName: "installationConfirmRoute"
+                visible: !!editor.routeNotice
+                text: "Switch now, even if I need to reconfigure"
+            }
+            HintLabel {
                 id: errorText
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
@@ -280,14 +348,35 @@ Dialog {
         }
     }
     footer: Item {
-        implicitHeight: 64
+        implicitHeight: Math.max(64, buttons.implicitHeight + 32)
         RowLayout {
+            id: buttons
             anchors.fill: parent
             anchors.margins: 16
-            Item { Layout.fillWidth: true }
+            HintLabel {
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                color: Theme.warning
+                text: !editor.stale ? "" : editor.removed
+                    ? qsTr("This home was removed. Cancel and choose another home.")
+                    : qsTr("This home changed. Reload to discard your draft and review the saved settings.")
+            }
+            QuietButton {
+                objectName: "reloadInstallation"
+                visible: editor.stale && !editor.removed
+                text: qsTr("Reload")
+                onClicked: {
+                    const row = editor.currentHome();
+                    if (row)
+                        editor.edit(row);
+                    else
+                        editor.checkForChanges();
+                }
+            }
             QuietButton { text: "Cancel"; onClicked: editor.close() }
             ActionButton {
                 objectName: "saveInstallation"
+                enabled: !editor.stale
                 text: "Save Installation"
                 ToolTip.text: "Save this installation and apply its connection settings."
                 onClicked: editor.save()

@@ -10,8 +10,8 @@ ColumnLayout {
     property string widgetIdKey: ""
     property bool activeOnBoard: false
     readonly property var display: widgetSettings.display || ({})
-    readonly property var parsed: widgetSettings.lovelaceYaml
-        ? backendManager.parseLovelaceYaml(widgetSettings.lovelaceYaml) : null
+    LovelaceSource { id: reader; source: root.widgetSettings.lovelaceYaml || "" }
+    readonly property var parsed: reader.result
     readonly property bool valid: !!parsed && !parsed.error && !parsed.document.views
     readonly property bool retainOffscreen: cardLoader.status === Loader.Ready && !!cardLoader.item?.retainOffscreen
     spacing: Theme.spaceS
@@ -19,11 +19,11 @@ ColumnLayout {
     PanelLabel {
         Layout.fillWidth: true
         visible: !root.valid || !!root.display.reviewRequired || !root.display.installationId
-        text: root.parsed?.error || (root.valid ? qsTr("Review this card and its home before using controls.")
+        text: reader.busy ? qsTr("Loading card…") : root.parsed?.error || (root.valid ? qsTr("Review this card and its home before using controls.")
             : qsTr("Paste a Home Assistant card. Use Profiles to import a whole dashboard."))
     }
     QuietButton {
-        visible: !root.valid || !!root.display.reviewRequired || !root.display.installationId
+        visible: !reader.busy && (!root.valid || !!root.display.reviewRequired || !root.display.installationId)
         text: root.valid ? qsTr("Review card") : qsTr("Card YAML")
         onClicked: root.board?.openLovelace("card", root.widgetIdKey)
     }

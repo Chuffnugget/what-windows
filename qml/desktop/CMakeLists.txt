@@ -13,6 +13,8 @@ qt_add_qml_module(what_desktop
         BoardInspector.qml
         ProfileImportReview.qml
         WidgetInspector.qml
+        WidgetStudio.qml
+        WidgetGallery.qml
         WidgetYamlEditor.qml
         TemplateFields.js
         WidgetTemplateValue.qml
@@ -48,13 +50,21 @@ qt_add_qml_module(what_desktop
         lovelace/LayoutGroup.qml
         lovelace/LovelaceFilter.qml
         lovelace/LovelaceLayout.js
+        lovelace/Community.js
+        lovelace/CommunitySelector.qml
+        lovelace/CommunityEntities.qml
+        lovelace/DisplayPreview.qml
         lovelace/LeafCards.js
         lovelace/LovelaceWidget.qml
+        lovelace/LovelaceSource.qml
         lovelace/LovelaceInspector.qml
         lovelace/LovelaceEditor.qml
         lovelace/Editor.js
         WidgetCard.qml
         widgets/MissingWidget.qml
+        widgets/MonitorControls.qml
+        widgets/MonitorInspector.qml
+        widgets/MonitorWidget.qml
         widgets/homeassistant/ActionFields.qml
         widgets/homeassistant/ActionFeedback.qml
         widgets/homeassistant/controls/ButtonTile.qml
@@ -95,6 +105,8 @@ qt_add_qml_module(what_desktop
         widgets/homeassistant/Bindings.js
         widgets/SettingsWidget.qml
         widgets/ProfilesWidget.qml
+        widgets/DocumentWidget.qml
+        widgets/DocumentInspector.qml
         widgets/ProfileSwitcher.qml
         GraphHUD.qml
         widgets/HUDPerformanceWidget.qml
@@ -129,7 +141,12 @@ target_include_directories(what_desktop PUBLIC ../../src)
 target_compile_definitions(what_desktop PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(what_desktop PUBLIC Qt6::Quick PRIVATE Qt6::QuickControls2 Qt6::Widgets Qt6::Concurrent what_settings yaml-cpp::yaml-cpp)
 if(WIN32)
-    target_link_libraries(what_desktop PRIVATE dwmapi comctl32)
+    add_library(what_documents STATIC ../../src/modules/desktop/DesktopDocuments.cpp
+                                      ../../src/modules/desktop/OfficePreview.cpp)
+    target_compile_features(what_documents PRIVATE cxx_std_20)
+    target_compile_definitions(what_documents PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_link_libraries(what_documents PRIVATE Qt6::Core Qt6::Gui crypt32 windowsapp query)
+    target_link_libraries(what_desktop PRIVATE dwmapi comctl32 what_documents)
 endif()
 qt_add_shaders(what_desktop desktop_shaders
     PREFIX /what/desktop BATCHABLE

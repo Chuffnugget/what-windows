@@ -147,18 +147,19 @@ Item {
         anchors.fill: parent
         ColumnLayout {
             width: widgetScroll.availableWidth - 12
-            spacing: 12
+            spacing: Theme.spaceM
 
             Text {
                 font.family: Theme.fontFamily
                 visible: root.showHeading
-                text: "Grid Settings"
+                text: qsTr("Grid settings")
                 color: Theme.ink
                 font.pixelSize: Theme.fontSection
                 font.weight: Font.DemiBold
             }
 
             Rectangle {
+                visible: root.showHeading
                 Layout.fillWidth: true
                 Layout.preferredHeight: 1
                 color: Theme.separator
@@ -188,7 +189,7 @@ Item {
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 8
+                    spacing: Theme.spaceS
 
                     Text {
                         font.family: Theme.fontFamily
@@ -199,6 +200,7 @@ Item {
                     }
 
                     InputField {
+                        Accessible.name: qsTr("Grid size in pixels")
                         id: gridSizeInput
                         Layout.fillWidth: true
                         Layout.preferredHeight: Theme.controlHeight
@@ -241,7 +243,7 @@ Item {
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 8
+                    spacing: Theme.spaceS
 
                     Text {
                         font.family: Theme.fontFamily
@@ -252,6 +254,7 @@ Item {
                     }
 
                     InputField {
+                        Accessible.name: qsTr("Default zoom")
                         id: defaultZoomInput
                         objectName: "defaultZoomInput"
                         Layout.fillWidth: true
@@ -285,7 +288,7 @@ Item {
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 8
+                    spacing: Theme.spaceS
                     enabled: root.smoothZoom
                     opacity: enabled ? 1.0 : 0.5
 
@@ -298,6 +301,7 @@ Item {
                     }
 
                     ValueSlider {
+                        Accessible.name: qsTr("Smooth zoom duration in milliseconds")
                         id: smoothMsSlider
                         Layout.fillWidth: true
                         from: 10
@@ -326,7 +330,7 @@ Item {
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 8
+                    spacing: Theme.spaceS
 
                     Text {
                         font.family: Theme.fontFamily
@@ -337,6 +341,7 @@ Item {
                     }
 
                     ValueSlider {
+                        Accessible.name: qsTr("Zoom sensitivity")
                         id: sensSlider
                         Layout.fillWidth: true
                         from: 0.25
@@ -394,7 +399,7 @@ Item {
 
                 Text {
                     font.family: Theme.fontFamily
-                    text: "Grid Appearance"
+                    text: qsTr("Grid appearance")
                     color: Theme.secondary
                     font.pixelSize: Theme.fontBody
                     font.weight: Font.DemiBold
@@ -462,6 +467,7 @@ Item {
                     }
 
                     ValueSlider {
+                        Accessible.name: qsTr("Minor grid line opacity")
                         id: minorAlphaSlider
                         Layout.fillWidth: true
                         from: 0
@@ -544,6 +550,7 @@ Item {
                     }
 
                     ValueSlider {
+                        Accessible.name: qsTr("Major grid line opacity")
                         id: majorAlphaSlider
                         Layout.fillWidth: true
                         from: 0

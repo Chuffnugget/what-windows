@@ -22,6 +22,12 @@ function entity(card) {
     return entityId(card.camera_image)
 }
 
+// A picture's caption and gestures can belong to a different entity.
+function pictureEntity(card, id) {
+    const source = entityId(card.camera_image ?? id)
+    return /^(camera|image)\./.test(source) ? source : ""
+}
+
 function kind(card) {
     switch (card.type) {
     case "heading": case "section": return "heading"
@@ -50,7 +56,7 @@ function body(card, id) {
     case "calendar": return "details/CalendarTile.qml"
     case "todo-list": return "auto"
     case "picture": case "picture-entity": case "picture-glance":
-        return /^(camera|image)\./.test(id) ? "details/CameraTile.qml" : ""
+        return pictureEntity(card, id) ? "details/CameraTile.qml" : ""
     case "light": case "thermostat": case "humidifier": case "alarm-panel": case "media-control":
         return "auto"
     case "tile": return list(card.features).length ? "auto" : ""
@@ -156,6 +162,11 @@ function command(config, displayed, row) {
     if (!service.startsWith(domain + ".")) return null
     const data = Bindings.actionData(values)
     delete data.entity_id
+    // A script button with no variables uses this exact script's Run grant.
+    // Never turn an arbitrary service or a supplied set of inputs into a run.
+    if (service === "script.turn_on" && !["script.turn_on", "script.turn_off", "script.toggle", "script.reload"].includes(id)
+            && Object.keys(values).every(key => key === "entity_id"))
+        service = id
     if (service === "light.turn_on" && Number.isInteger(data.brightness) && data.brightness >= 0 && data.brightness <= 255
             && data.brightness_pct === undefined && !(row?.entity_id === id
                 && row.actions?.some(action => action.id === service && action.fields?.some(field => field.name === "brightness")))) {

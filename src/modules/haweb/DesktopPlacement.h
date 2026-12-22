@@ -41,13 +41,11 @@ public:
     void bringToFront(HWND current) {
         if (!window || !supportsOverlay)
             return;
-        if (!belongsToCanvas(current)) {
-            previous = current;
-            previousThread = GetWindowThreadProcessId(previous, nullptr);
-        }
+        rememberPrevious(current);
         overlay = true;
         window->requestActivate();
         window->raise();
+        repairOverlayOrder();
         pending.start(0);
     }
 
@@ -131,6 +129,44 @@ private:
         return hwnd && (hwnd == own || GetAncestor(hwnd, GA_ROOTOWNER) == own);
     }
 
+    void rememberPrevious(HWND current) {
+        if (belongsToCanvas(current)) return;
+        previous = current;
+        previousThread = current ? GetWindowThreadProcessId(current, nullptr) : 0;
+    }
+
+    // A successful HWND_TOP request can leave the keyboard-focused canvas
+    // below the previous app. Repair only an activation that we actually won.
+    bool overlayObscured() const {
+        if (!overlay || !own || foregroundWindow() != own || GetFocus() != own ||
+            !previousThread || GetWindowThreadProcessId(previous, nullptr) != previousThread ||
+            !IsWindowVisible(previous) || IsIconic(previous) ||
+            (GetWindowLongPtrW(previous, GWL_EXSTYLE) & WS_EX_TOPMOST))
+            return false;
+
+        // Stop at the first of the two windows. Avoid following a chain of
+        // changing HWNDs indefinitely while other applications rearrange.
+        struct Order { HWND canvas, app; bool appFirst; } order{own, previous, false};
+        EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
+            auto &state = *reinterpret_cast<Order *>(data);
+            if (hwnd == state.app) state.appFirst = true;
+            return !state.appFirst && hwnd != state.canvas;
+        }, reinterpret_cast<LPARAM>(&order));
+        return order.appFirst;
+    }
+
+    void repairOverlayOrder() {
+        if (!overlayObscured()) return;
+        // Insert just ahead of that window. Never promote the canvas into
+        // the topmost band or change another app's position.
+        const auto anchor = GetWindow(previous, GW_HWNDPREV);
+        if (anchor && anchor != own && !(GetWindowLongPtrW(anchor, GWL_EXSTYLE) & WS_EX_TOPMOST))
+            SetWindowPos(own, anchor, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        // There may be no safe anchor. Don't trap input behind the app.
+        if (overlayObscured()) dismiss();
+    }
+
     void bindHandle() {
         const auto hwnd = reinterpret_cast<HWND>(window->winId());
         if (own == hwnd) return;
@@ -157,6 +193,10 @@ private:
             reinterpret_cast<WINDOWPOS *>(lp)->flags |= SWP_NOZORDER;
         } else if (msg == WM_ACTIVATE || (msg == WM_WINDOWPOSCHANGED && !self->placing &&
                    !self->overlay && !(reinterpret_cast<WINDOWPOS *>(lp)->flags & SWP_NOZORDER))) {
+            // A click on the pinned canvas may have taken keyboard focus
+            // before the shortcut. Keep the app it came from for Escape.
+            if (msg == WM_ACTIVATE && !self->overlay && LOWORD(wp) != WA_INACTIVE)
+                self->rememberPrevious(reinterpret_cast<HWND>(lp));
             self->pending.start(0);
         } else if (msg == WM_SYSCOMMAND && (wp & 0xfff0) == SC_MINIMIZE) {
             return 0;

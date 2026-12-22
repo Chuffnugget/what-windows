@@ -7,6 +7,7 @@ Rectangle {
     objectName: "workspaceSidebar"
     required property var board
     signal closeDesktopRequested()
+    signal studioRequested()
     implicitWidth: 52
     color: Theme.sidebarBackground
     radius: 0
@@ -54,7 +55,7 @@ Rectangle {
             onClicked: sidebar.board.editMode = !sidebar.board.editMode
         }
         RailButton {
-            height: sidebar.height < 600 ? 30 : 36
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             id: addButton
             objectName: "addWidgetButton"
             glyph: "add"
@@ -63,8 +64,16 @@ Rectangle {
             onClicked: sidebar.showAddMenu()
         }
         RailButton {
-            height: sidebar.height < 600 ? 30 : 36
-            visible: sidebar.height >= 600 || sidebar.board.isDashboard
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
+            visible: !sidebar.board.isDashboard
+            objectName: "addWidgetFullscreen"
+            glyph: "mdi:view-grid-plus-outline"
+            text: qsTr("Add widget in fullscreen")
+            onClicked: sidebar.studioRequested()
+        }
+        RailButton {
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
+            visible: sidebar.height >= 620 || sidebar.board.isDashboard
             objectName: "lovelaceButton"
             glyph: "dashboard"
             text: sidebar.board.isDashboard ? qsTr("Edit or copy dashboard YAML") : qsTr("Import Lovelace dashboard or card")
@@ -77,22 +86,22 @@ Rectangle {
         objectName: "sidebarNavigationGroup"
         anchors.horizontalCenter: parent.horizontalCenter
         y: Math.max(topGroup.y + topGroup.height + 12, Math.min((sidebar.height - height) / 2, settingsGroup.y - height - 12))
-        spacing: sidebar.height < 600 ? 2 : 4
+        spacing: sidebar.height < 620 ? 2 : 4
         RailButton {
-            height: sidebar.height < 600 ? 30 : 36
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             objectName: "sidebarHomeButton"
             glyph: "home"
             text: qsTr("Return home")
             onClicked: sidebar.board.returnHome()
         }
         RailButton {
-            height: sidebar.height < 600 ? 30 : 36
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             glyph: "fit"
             text: qsTr("Fit board · Ctrl+0")
             onClicked: sidebar.board.fitToWidgets()
         }
         RailButton {
-            height: sidebar.height < 600 ? 30 : 36
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             glyph: "zoomIn"
             text: qsTr("Zoom in")
             enabled: sidebar.board.zoom < sidebar.board.maxZoom
@@ -108,14 +117,14 @@ Rectangle {
             onClicked: sidebar.board.setViewZoom(1)
         }
         RailButton {
-            height: sidebar.height < 600 ? 30 : 36
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             glyph: "zoomOut"
             text: qsTr("Zoom out")
             enabled: sidebar.board.zoom > sidebar.board.minZoom
             onClicked: sidebar.board.setViewZoom(sidebar.board.zoom / 1.2)
         }
         RailButton {
-            height: sidebar.height < 600 ? 30 : 36
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             objectName: "tidyLayoutButton"
             glyph: "tidy"
             text: qsTr("Tidy layout")
@@ -123,7 +132,7 @@ Rectangle {
             onClicked: sidebar.board.tidyLayout()
         }
         RailButton {
-            height: sidebar.height < 600 ? 30 : 36
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             objectName: "undoTidyButton"
             glyph: "undo"
             text: qsTr("Undo tidy layout")
@@ -140,7 +149,7 @@ Rectangle {
         anchors.horizontalCenter: parent.horizontalCenter
         spacing: 4
         RailButton {
-            height: sidebar.height < 600 ? 30 : 36
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             objectName: "sidebarProfilesButton"
             enabled: backendManager.configurationReadable
             glyph: "profiles"
@@ -149,7 +158,7 @@ Rectangle {
             onClicked: sidebar.togglePanel("profiles")
         }
         RailButton {
-            height: sidebar.height < 600 ? 30 : 36
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             objectName: "sidebarInspectorButton"
             visible: !sidebar.board.isDashboard
             enabled: sidebar.board.profileReady
@@ -159,7 +168,7 @@ Rectangle {
             onClicked: { sidebar.board.editMode = true; sidebar.togglePanel("widget"); }
         }
         RailButton {
-            height: sidebar.height < 600 ? 30 : 36
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             objectName: "sidebarSettingsButton"
             enabled: sidebar.board.profileReady
             glyph: "settings"
@@ -169,7 +178,7 @@ Rectangle {
         }
         RailButton {
             objectName: "sidebarCloseDesktopButton"
-            height: sidebar.height < 600 ? 30 : 36
+            height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             glyph: "close"
             text: qsTr("Close WHAT Desktop")
             onClicked: sidebar.closeDesktopRequested()

@@ -27,6 +27,7 @@ TextField {
     background: Rectangle {
         radius: Theme.cornerRadius
         color: field.enabled ? Theme.field : Theme.inset
-        border.color: field.visualFocus ? Theme.accent : Theme.outline
+        border.width: field.visualFocus ? Theme.focusStroke : 1
+        border.color: field.visualFocus ? Theme.focusRing : Theme.outline
     }
 }

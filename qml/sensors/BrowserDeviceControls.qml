@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
+import WHAT.Desktop as Desktop
 import "../controls"
 
 Flow {
@@ -71,6 +72,18 @@ Flow {
             property: modelData.icueProperty,
             value: checked
         })
+    }
+
+    Loader {
+        active: devices.modelData.control === "ddc"
+        visible: active
+        width: Math.min(620, devices.width)
+        sourceComponent: Desktop.MonitorControls {
+            monitorId: devices.modelData.monitor ?? ""
+            displayState: devices.controller.displays
+            enabled: devices.modelData.available === true
+            onRequested: args => devices.controller.localDisplayCommand(args)
+        }
     }
 
     Loader {

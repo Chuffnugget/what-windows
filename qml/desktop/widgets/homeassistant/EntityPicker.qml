@@ -24,7 +24,15 @@ ColumnLayout {
     readonly property var installations: bridge ? bridge.installations : []
     readonly property var installation: installations.find(entry => entry.id === installationId) || ({})
     readonly property bool online: installation.connected === true && installation.supported === true && installation.enabled !== false
-    readonly property bool busy: debounce.running || pending.length > 0
+    readonly property bool busy: debounce.running || searchRetry.running || pending.length > 0
+    readonly property bool replacing: busy && offset === 0
+    property int busyReplies: 0
+    readonly property bool more: offset > 0 && offset < total
+    readonly property int loaded: rowModel.count
+    readonly property var seen: new Set()
+    // Only append indexes to the model. Keep complete transport maps (including action
+    // arrays) intact, without converting them to ListModel roles or resetting the view.
+    ListModel { id: rowModel }
     property var areas: []
     property string areaId: ""
     readonly property var areaChoices: [{id: "", name: qsTr("All areas")}, ...areas]
@@ -33,7 +41,6 @@ ColumnLayout {
     property string viewMode: ""
     readonly property var domainChoices: [{id: "", name: qsTr("All types")}, ...domains.map(id => ({id: id, name: domainName(id)}))]
     property int offset: 0
-    property var previousOffsets: []
     property int total: 0
     property int sharedTotal: -1
     property var rows: []
@@ -50,7 +57,7 @@ ColumnLayout {
     }
 
     function chooseCurrent() {
-        if (online && !busy && results.currentIndex >= 0 && results.currentIndex < rows.length)
+        if (online && !replacing && results.currentIndex >= 0 && results.currentIndex < loaded)
             chosen(installation, rows[results.currentIndex]);
     }
 
@@ -62,6 +69,8 @@ ColumnLayout {
     }
 
     function cancelPending() {
+        searchRetry.stop();
+        busyReplies = 0;
         const id = pending;
         pending = "";
         if (id && bridge)
@@ -79,15 +88,27 @@ ColumnLayout {
             debounce.stop();
     }
 
+    function resetResults() {
+        rowModel.clear();
+        seen.clear();
+        rows = [];
+        total = 0;
+        offset = 0;
+    }
+
     function firstPage(clearRows) {
         offset = 0;
-        previousOffsets = [];
         if (clearRows) {
-            rows = [];
-            total = 0;
+            resetResults();
             sharedTotal = -1;
         }
         queueSearch();
+    }
+
+    function fetchAhead() {
+        if (visible && online && more && !busy && !errorMessage && results.height > 0
+                && results.contentY - results.originY + results.height + 6 * 48 >= loaded * 48)
+            search();
     }
 
     function search() {
@@ -137,8 +158,12 @@ ColumnLayout {
     }
     onVisibleChanged: {
         // The compact Sensor Browser shows the preview in place of the list.
-        if (liveResults) queueSearch();
-        else firstPage(true);
+        if (!liveResults) firstPage(true);
+        else if (!visible) {
+            debounce.stop();
+            cancelPending();
+        } else if (offset === 0) queueSearch();
+        else Qt.callLater(fetchAhead);
     }
     Component.onCompleted: {
         completed = true;
@@ -151,17 +176,28 @@ ColumnLayout {
     Connections {
         target: picker.bridge
         function onResult(requestId, ok, payload) {
-            if (picker.pending !== requestId)
+            if (!requestId || picker.pending !== requestId)
                 return;
             picker.pending = "";
+            // The route rate limit includes other dashboard reads. Retry only
+            // this search, keeping the same offset, filters and loaded rows.
+            if (!ok && payload.code === "busy" && picker.busyReplies < 3
+                    && picker.visible && picker.online) {
+                searchRetry.interval = 250 * (1 << picker.busyReplies);
+                ++picker.busyReplies;
+                searchRetry.restart();
+                return;
+            }
+            picker.busyReplies = 0;
             if (!ok) {
-                picker.rows = [];
-                picker.total = 0;
+                if (!picker.offset) picker.resetResults();
                 picker.errorMessage = payload.message || qsTr("Could not load entities.");
                 return;
             }
             picker.resultInstallationId = picker.installationId;
-            picker.rows = payload.rows || [];
+            const batch = payload.rows || [];
+            const initial = picker.offset === 0;
+            if (initial) picker.resetResults();
             picker.total = payload.total || 0;
             picker.sharedTotal = payload.shared_total ?? -1;
             picker.areas = payload.areas || [];
@@ -175,13 +211,31 @@ ColumnLayout {
                 picker.areaId = "";
                 return;
             }
-            if (picker.offset > 0 && !picker.rows.length) {
-                picker.firstPage(true);
+            // Servers can shorten a batch to fit the wire budget. Advance by the
+            // raw response length even when a changing catalogue repeats an ID.
+            if (!batch.length && picker.more) {
+                picker.total = picker.offset;
                 return;
             }
-            results.currentIndex = picker.rows.length ? 0 : -1;
-            results.positionViewAtBeginning();
+            for (const row of batch) {
+                if (!row.entity_id || picker.seen.has(row.entity_id)) continue;
+                picker.seen.add(row.entity_id);
+                picker.rows.push(row);
+                rowModel.append({slot: picker.rows.length - 1});
+            }
+            picker.offset += batch.length;
+            if (initial) {
+                results.currentIndex = picker.loaded ? 0 : -1;
+                results.positionViewAtBeginning();
+            }
+            Qt.callLater(picker.fetchAhead);
         }
+    }
+
+    Timer {
+        id: searchRetry
+        repeat: false
+        onTriggered: picker.search()
     }
 
     Timer {
@@ -207,7 +261,7 @@ ColumnLayout {
             else
                 picker.chooseCurrent();
         }
-        Keys.onDownPressed: if (!picker.busy && results.count) {
+        Keys.onDownPressed: if (!picker.replacing && results.count) {
             results.currentIndex = 0;
             results.forceActiveFocus(Qt.TabFocusReason);
         }
@@ -283,27 +337,28 @@ ColumnLayout {
               : !picker.installation.enabled ? qsTr("%1 is disabled in WHAT Settings.").arg(picker.installation.displayName)
               : !picker.installation.connected ? qsTr("%1 is offline.").arg(picker.installation.displayName)
               : !picker.installation.supported ? qsTr("%1 is connected. Waiting for Desktop sharing. If this persists, update the WHAT integration on this installation and restart Home Assistant.").arg(picker.installation.displayName)
-              : picker.busy ? qsTr("Searching…") : picker.errorMessage ? picker.errorMessage
-              : !picker.rows.length ? picker.emptyMessage()
-              : qsTr("%1–%2 of %3 entities").arg(picker.offset + 1).arg(picker.offset + picker.rows.length).arg(picker.total)
+              : picker.replacing ? qsTr("Searching…") : picker.errorMessage ? picker.errorMessage
+              : !picker.loaded ? picker.emptyMessage()
+              : picker.more ? (picker.busy ? qsTr("%1 of %2 entities · Loading more…") : qsTr("%1 of %2 entities")).arg(picker.loaded).arg(picker.total)
+              : qsTr("%1 entities").arg(picker.loaded)
     }
 
     QuietButton {
         visible: picker.online && !picker.busy && !!picker.errorMessage
-        text: qsTr("Retry search")
+        text: picker.offset ? qsTr("Retry loading more") : qsTr("Retry search")
         onClicked: picker.search()
     }
 
     QuietButton {
         visible: picker.online && picker.installation.webAvailable === true && !picker.busy && !picker.errorMessage
-                 && !picker.rows.length && !picker.searchText && !picker.domain && !picker.areaId
+                 && !picker.loaded && !picker.searchText && !picker.domain && !picker.areaId
                  && (picker.actionTargets || (picker.sharedTotal === 0 && picker.viewMode !== "all"))
         text: qsTr("Open WHAT in Home Assistant")
         onClicked: picker.bridge.openPage(picker.installationId, "what-integration")
     }
 
     QuietButton {
-        visible: picker.online && picker.actionTargets && !picker.busy && !picker.errorMessage && !picker.rows.length
+        visible: picker.online && picker.actionTargets && !picker.busy && !picker.errorMessage && !picker.loaded
         text: qsTr("Choose a displayed entity instead")
         onClicked: picker.browseReadingsRequested()
     }
@@ -315,10 +370,13 @@ ColumnLayout {
         Layout.fillHeight: true
         Layout.minimumHeight: 0
         Layout.preferredHeight: 330
-        enabled: picker.online && !picker.busy
+        enabled: picker.online && !picker.replacing
         clip: true
         boundsBehavior: Flickable.StopAtBounds
-        model: picker.rows
+        model: rowModel
+        cacheBuffer: 4 * 48
+        onContentYChanged: if (picker.more && !picker.busy) Qt.callLater(picker.fetchAhead)
+        onHeightChanged: Qt.callLater(picker.fetchAhead)
         reuseItems: true
         keyNavigationEnabled: true
         highlightMoveDuration: 0
@@ -333,7 +391,8 @@ ColumnLayout {
         ScrollBar.vertical: ScrollBar {}
         delegate: ItemDelegate {
             id: result
-            required property var modelData
+            required property int slot
+            readonly property var modelData: (!pooled && picker.rows[slot]) || ({entity_id: ""})
             required property int index
             property bool pooled: false
             ListView.onPooled: pooled = true
@@ -343,7 +402,7 @@ ColumnLayout {
             readonly property var reading: liveRow.entity_id || liveRow.available === false ? liveRow : modelData
             Loader {
                 id: feed
-                active: picker.liveResults && picker.visible && picker.online && !picker.busy && !result.pooled
+                active: picker.liveResults && picker.visible && picker.online && !picker.replacing && !result.pooled && !!result.modelData.entity_id
                         && picker.resultInstallationId === picker.installationId
                         && result.y < results.contentY + results.height && result.y + result.height > results.contentY
                 sourceComponent: EntitySubscription {
@@ -359,7 +418,7 @@ ColumnLayout {
             rightPadding: Theme.spaceL
             Accessible.name: modelData.name || modelData.entity_id
             Accessible.description: [modelData.entity_id, modelData.area, modelData.device].filter(Boolean).join(", ")
-            onClicked: picker.chosen(picker.installation, modelData)
+            onClicked: if (modelData.entity_id) picker.chosen(picker.installation, modelData)
             background: Rectangle {
                 color: result.modelData.entity_id === picker.selectedEntityId ? Theme.selected
                        : result.hovered || result.visualFocus || (results.activeFocus && results.currentIndex === result.index)
@@ -438,30 +497,4 @@ ColumnLayout {
         }
     }
 
-    RowLayout {
-        visible: picker.rows.length > 0 && (picker.offset > 0 || picker.offset + picker.rows.length < picker.total)
-        enabled: !picker.busy
-        Layout.alignment: Qt.AlignRight
-        QuietButton {
-            objectName: "desktopEntityPrevious"
-            text: qsTr("Previous")
-            enabled: picker.previousOffsets.length > 0
-            onClicked: {
-                picker.offset = picker.previousOffsets[picker.previousOffsets.length - 1];
-                picker.previousOffsets = picker.previousOffsets.slice(0, -1);
-                picker.search();
-            }
-        }
-        QuietButton {
-            objectName: "desktopEntityNext"
-            text: qsTr("Next")
-            enabled: picker.offset + picker.rows.length < picker.total
-            onClicked: {
-                // A page can end early at the transport's message-size limit.
-                picker.previousOffsets = [...picker.previousOffsets, picker.offset];
-                picker.offset += picker.rows.length;
-                picker.search();
-            }
-        }
-    }
 }

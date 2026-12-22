@@ -12,14 +12,24 @@ inline constexpr auto source = LR"JS(
     let current = null;
     let dispose = () => {};
     const send = value => window.chrome.webview.postMessage(value);
+    function applyWidth(main) {
+        if (!main) return;
+        const value = width + 'px';
+        if (main.style.getPropertyValue('--what-sidebar-width') !== value)
+            main.style.setProperty('--what-sidebar-width', value);
+    }
+    function describe(main, grip) {
+        const value = String(main.hasAttribute('expanded') ? width : 56);
+        if (grip && grip.getAttribute('aria-valuenow') !== value)
+            grip.setAttribute('aria-valuenow', value);
+    }
     window.chrome.webview.addEventListener('message', event => {
         const data = event.data;
         if (data?.type !== 'what-sidebar' || !Number.isInteger(data.width)
             || data.width < 180 || data.width > 420) return;
         width = data.width;
-        current?.style.setProperty('--what-sidebar-width', width + 'px');
-        if (current?.hasAttribute('expanded'))
-            current.shadowRoot?.getElementById('what-sidebar-grip')?.setAttribute('aria-valuenow', String(width));
+        applyWidth(current);
+        if (current) describe(current, current.shadowRoot?.getElementById('what-sidebar-grip'));
     });
 
     async function attach(main) {
@@ -58,7 +68,7 @@ inline constexpr auto source = LR"JS(
         grip.setAttribute('aria-valuemin', '56');
         grip.setAttribute('aria-valuemax', '420');
         grip.title = 'Drag to resize. Drag left to collapse. Double click or press Enter to toggle.';
-        main.style.setProperty('--what-sidebar-width', width + 'px');
+        applyWidth(main);
         main.shadowRoot.append(style, grip);
 
         const expanded = () => main.hasAttribute('expanded');
@@ -67,7 +77,7 @@ inline constexpr auto source = LR"JS(
                 detail: { open }, bubbles: true, composed: true
             }));
         };
-        const aria = () => grip.setAttribute('aria-valuenow', String(expanded() ? width : 56));
+        const aria = () => describe(main, grip);
         const observer = new MutationObserver(aria);
         observer.observe(main, { attributes: true, attributeFilter: ['expanded', 'modal'] });
         aria();
@@ -78,7 +88,7 @@ inline constexpr auto source = LR"JS(
             menu(value >= 136);
             if (value >= 136) {
                 width = Math.max(180, Math.min(420, Math.round(value)));
-                main.style.setProperty('--what-sidebar-width', width + 'px');
+                applyWidth(main);
             }
             aria();
         }
@@ -142,7 +152,17 @@ inline constexpr auto source = LR"JS(
         const observer = new MutationObserver(check);
         observer.observe(shell.shadowRoot, { childList: true });
         check();
-        window.addEventListener('pagehide', () => { observer.disconnect(); dispose(); }, { once: true });
+        // A page held in the back/forward cache resumes with its DOM and
+        // listeners intact. Leave the grip and width in place while frozen.
+        window.addEventListener('pagehide', event => {
+            if (event.persisted) return;
+            observer.disconnect();
+            dispose();
+            current = null;
+        });
+        window.addEventListener('pageshow', event => {
+            if (event.persisted && current) send('what:sidebar-ready');
+        });
     }
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
     else start();

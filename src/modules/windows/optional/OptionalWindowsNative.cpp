@@ -399,6 +399,18 @@ OptionalWindows::Result printers() {
     return result;
 }
 
+OptionalWindows::Result updateRestart() {
+    OptionalWindows::Result result;
+    ComPtr<ISystemInformation> information;
+    VARIANT_BOOL reboot = VARIANT_FALSE;
+    check(CoCreateInstance(__uuidof(SystemInformation), nullptr, CLSCTX_INPROC_SERVER,
+                           IID_PPV_ARGS(&information)));
+    check(information->get_RebootRequired(&reboot));
+    add(result, "windows_updates", "reboot", "Windows Updates", "Restart Required", reboot != VARIANT_FALSE,
+        "binary");
+    return result;
+}
+
 OptionalWindows::Result updates() {
     OptionalWindows::Result result;
     ComPtr<IUpdateSession> session;
@@ -436,13 +448,6 @@ OptionalWindows::Result updates() {
     check(collection->get_Count(&count));
     add(result, "windows_updates", "pending", "Windows Updates", "Pending Updates (Cached Catalogue)",
         int(count));
-    ComPtr<ISystemInformation> information;
-    VARIANT_BOOL reboot = VARIANT_FALSE;
-    check(CoCreateInstance(__uuidof(SystemInformation), nullptr, CLSCTX_INPROC_SERVER,
-                           IID_PPV_ARGS(&information)));
-    check(information->get_RebootRequired(&reboot));
-    add(result, "windows_updates", "reboot", "Windows Updates", "Restart Required", reboot != VARIANT_FALSE,
-        "binary");
     add(result, "windows_updates", "checked", "Windows Updates", "Cached Catalogue Read At",
         QDateTime::currentDateTimeUtc().toString(Qt::ISODate), "timestamp");
     return result;
@@ -628,6 +633,8 @@ OptionalWindows::Result OptionalWindows::Backend::collect(const QString &feature
             return camera();
         if (feature == "printers")
             return printers();
+        if (feature == "update_restart")
+            return updateRestart();
         if (feature == "windows_updates")
             return updates();
         if (feature == "virtual_desktop")

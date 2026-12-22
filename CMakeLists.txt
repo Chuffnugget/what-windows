@@ -5,7 +5,7 @@ project(
     LANGUAGES C CXX RC
 )
 # Leave empty for stable releases; use beta.1, beta.2, etc. for prereleases.
-set(WHAT_PRERELEASE "beta.9")
+set(WHAT_PRERELEASE "beta.17")
 if(WHAT_PRERELEASE AND NOT WHAT_PRERELEASE MATCHES "^beta\\.[1-9][0-9]*$")
     message(FATAL_ERROR "WHAT_PRERELEASE must be empty or beta.N")
 endif()
@@ -176,6 +176,9 @@ qt_add_executable(
     src/modules/windows/lighting/ControllerLighting.cpp
     src/modules/coretemp/CoreTempReader.cpp
     src/modules/coretemp/ControllerCoreTemp.cpp
+    src/app/ControllerMonitors.cpp
+    src/modules/network/NetworkTools.cpp
+    src/modules/obs/ObsMonitor.cpp
     src/modules/flux/ControllerFlux.cpp
     src/modules/flux/FluxReceiver.cpp
     src/modules/flux/FluxControls.cpp
@@ -196,6 +199,8 @@ qt_add_executable(
     src/app/ControllerModuleIssues.cpp
     src/modules/windows/displays/Displays.cpp
     src/modules/windows/displays/ControllerDisplays.cpp
+    src/modules/windows/displays/ControllerDdc.cpp
+    src/modules/windows/displays/MonitorDdc.cpp
     src/modules/windows/commands/ControllerCommands.cpp
     src/modules/windows/notifications/ControllerNotifications.cpp
     src/modules/windows/commands/WindowsCommands.cpp
@@ -298,6 +303,8 @@ set(WHAT_QML_FILES
     qml/modules/VoicemeeterOperations.js
     qml/modules/ControlOption.qml
     qml/modules/CoreTempSettings.qml
+    qml/modules/ObsSettings.qml
+    qml/modules/NetworkSettings.qml
     qml/modules/FluxSettings.qml
     qml/modules/CustomSettings.qml
     qml/controls/PermissionOption.qml
@@ -324,9 +331,14 @@ set(WHAT_QML_FILES
     qml/modules/WallpaperSettings.qml
     qml/modules/OptionalWindowsSection.qml
     qml/modules/WindowsSettings.qml
+    qml/modules/MonitorSettings.qml
     qml/pages/AboutPage.qml
     qml/pages/DiagnosticsPage.qml
     qml/pages/ModulesPage.qml
+    qml/pages/WizardPage.qml
+    qml/pages/WizardConnection.qml
+    qml/pages/WizardModules.qml
+    qml/pages/WizardFilm.qml
     qml/pages/HomeAssistantWebPage.qml
     qml/components/HomeAssistantWebHost.qml
     qml/modules/HomeAssistantWebSettings.qml
@@ -387,6 +399,8 @@ qt_add_resources(
     ${WHAT_MODULE_ICON_FILES}
     assets/brands/corsair.svg
     assets/brands/coretemp.svg
+    assets/brands/obs.svg
+    assets/brands/network.svg
     assets/brands/flux.svg
     assets/brands/hwinfo.png
     assets/brands/nvidia.svg
@@ -447,6 +461,7 @@ target_link_libraries(
             wevtapi
             user32
             dxgi
+            dxva2
             tbs
             cfgmgr32
             slc
@@ -517,6 +532,8 @@ if(BUILD_TESTING)
         src/app/ControllerModuleIssues.cpp
         src/modules/windows/displays/Displays.cpp
         src/modules/windows/displays/ControllerDisplays.cpp
+        src/modules/windows/displays/ControllerDdc.cpp
+        src/modules/windows/displays/MonitorDdc.cpp
         src/modules/windows/commands/ControllerCommands.cpp
         src/modules/windows/notifications/ControllerNotifications.cpp
         src/modules/windows/commands/WindowsCommands.cpp
@@ -537,6 +554,9 @@ if(BUILD_TESTING)
         src/modules/windows/lighting/ControllerLighting.cpp
         src/modules/coretemp/CoreTempReader.cpp
         src/modules/coretemp/ControllerCoreTemp.cpp
+        src/app/ControllerMonitors.cpp
+        src/modules/network/NetworkTools.cpp
+        src/modules/obs/ObsMonitor.cpp
         src/modules/flux/ControllerFlux.cpp
         src/modules/flux/FluxReceiver.cpp
         src/modules/flux/FluxControls.cpp
@@ -583,6 +603,8 @@ if(BUILD_TESTING)
         ${WHAT_MODULE_ICON_FILES}
         assets/brands/corsair.svg
         assets/brands/coretemp.svg
+        assets/brands/obs.svg
+        assets/brands/network.svg
         assets/brands/flux.svg
         assets/brands/hwinfo.png
         assets/brands/nvidia.svg
@@ -620,6 +642,7 @@ if(BUILD_TESTING)
                 wevtapi
                 user32
                 dxgi
+                dxva2
                 tbs
                 cfgmgr32
                 slc
@@ -699,9 +722,10 @@ target_link_libraries(icue_automation_probe PRIVATE Qt6::Core Qt6::Network Qt6::
 add_executable(
     displays_probe EXCLUDE_FROM_ALL tools/probe-displays.cpp
                                     src/modules/windows/displays/Displays.cpp
+                                    src/modules/windows/displays/MonitorDdc.cpp
 )
 target_include_directories(displays_probe PRIVATE src)
-target_link_libraries(displays_probe PRIVATE Qt6::Core user32 shcore)
+target_link_libraries(displays_probe PRIVATE Qt6::Core user32 shcore dxva2)
 target_compile_definitions(displays_probe PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 
 add_executable(nvidia_probe tools/nvidia-probe.cpp src/modules/nvidia/NvmlReader.cpp)

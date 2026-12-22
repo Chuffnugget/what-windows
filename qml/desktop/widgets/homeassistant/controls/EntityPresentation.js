@@ -55,7 +55,8 @@ function fieldValue(row, name) {
 }
 
 function validNumber(value) {
-    return value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value))
+    return (typeof value === "number" || (typeof value === "string" && value.trim() !== ""))
+        && Number.isFinite(Number(value))
 }
 
 function displayNumber(row, name, value) {

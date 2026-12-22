@@ -3,6 +3,7 @@ import QtQuick.Controls.Basic
 
 Button {
     id: quiet
+    Accessible.name: quiet.text
 
     ToolTip.delay: Theme.toolTipDelay
     ToolTip.timeout: Theme.toolTipTimeout
@@ -16,8 +17,9 @@ Button {
 
     background: Rectangle {
         radius: Theme.cornerRadius
+        border.width: quiet.visualFocus ? Theme.focusStroke : 1
         color: !quiet.enabled ? "transparent" : quiet.down ? Theme.pressed : quiet.hovered ? Theme.hover : quiet.checked ? Theme.selected : "transparent"
-        border.color: quiet.visualFocus ? Theme.accent : "transparent"
+        border.color: quiet.visualFocus ? Theme.focusRing : "transparent"
     }
 
     contentItem: Item {

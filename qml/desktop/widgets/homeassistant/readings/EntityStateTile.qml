@@ -11,10 +11,11 @@ ColumnLayout {
     readonly property var row: tile?.displayRow || ({})
     readonly property var attrs: row.attributes || ({})
     readonly property bool numericSensor: row.domain === "sensor" && !!tile?.hasReading
-        && String(row.state).trim() !== "" && Number.isFinite(Number(row.state))
+        && Presentation.validNumber(row.state)
     readonly property var keys: Object.keys(attrs).filter(key => key !== "unit_of_measurement"
         && attrs[key] !== null && attrs[key] !== undefined && formatAttribute(attrs[key]) !== "").sort()
     property string panel: ""
+    spacing: Theme.spaceXs
 
     function formatAttribute(value) {
         if (typeof value === "object")
@@ -38,6 +39,7 @@ ColumnLayout {
         if (row.domain === "event" && attrs.event_type) return String(attrs.event_type);
         return tile.valueText;
     }
+    Item { Layout.fillHeight: true; visible: !reading.panel }
     Loader {
         id: faceLoader
         Layout.fillWidth: true
@@ -51,7 +53,7 @@ ColumnLayout {
         visible: !faceLoader.active && !!text
         text: reading.stateText()
         wrapMode: Text.Wrap
-        font.pixelSize: Theme.fontReading
+        font.pixelSize: reading.height < 68 ? Theme.fontHeading : Theme.readingSize(reading.height)
         color: Theme.ink
         maximumLineCount: 2
         elide: Text.ElideRight
@@ -60,11 +62,13 @@ ColumnLayout {
         Layout.fillWidth: true
         visible: reading.numericSensor || reading.keys.length > 0
         QuietButton {
+            compact: true
             visible: reading.numericSensor
             text: reading.panel === "history" ? qsTr("Hide history") : qsTr("History")
             onClicked: reading.panel = reading.panel === "history" ? "" : "history"
         }
         QuietButton {
+            compact: true
             objectName: "desktopEntityShowAttributes"
             visible: reading.keys.length > 0
             text: reading.panel === "attributes" ? qsTr("Hide attributes") : qsTr("Attributes")

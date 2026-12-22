@@ -13,7 +13,9 @@ Item {
     required property bool collapsed
     readonly property string homeId: Templates.home(settings, bridge?.defaultInstallationId)
     property int revision: 0
-    readonly property var keys: Templates.fields(kind).filter(k => k !== "visible" && Templates.expression(k === "name" ? nameSource : settings[k]))
+    readonly property var keys: Templates.fields(kind).filter(k => k !== "visible" && (k === "name"
+        ? !Templates.literalTitle(kind, settings) && Templates.expression(nameSource)
+        : Templates.expression(settings[k])))
     WidgetTemplateValue {
         id: visibilityFeed
         field: "visible"

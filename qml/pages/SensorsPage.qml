@@ -91,22 +91,28 @@ ColumnLayout {
         }
     }
 
+    readonly property var sourceFilters: ({
+        what: whatFilter,
+        wallpaper: wallpaperFilter,
+        beacn: beacnFilter,
+        voicemeeter: voicemeeterFilter,
+        coretemp: coretempFilter,
+        obs: obsFilter,
+        network: networkFilter,
+        flux: fluxFilter,
+        hwinfo: hwinfoFilter,
+        windows: windowsFilter,
+        icue: icueFilter,
+        nvidia: nvidiaFilter,
+        custom: customFilter
+    })
+
     // Restore the filters before allowing their change handlers to submit a search.
     Component.onCompleted: {
-        customFilter.checked = status.browserSource === "all" || status.browserSource.split(",").indexOf("custom") >= 0;
         search.text = status.browserQuery;
-        wallpaperFilter.checked = status.browserSource === "all"
-            || status.browserSource.split(",").indexOf("wallpaper") >= 0;
-        beacnFilter.checked = status.browserSource === "all" || status.browserSource.split(",").indexOf("beacn") >= 0;
-        voicemeeterFilter.checked = status.browserSource === "all" || status.browserSource.split(",").indexOf("voicemeeter") >= 0;
-        coretempFilter.checked = status.browserSource === "all"
-            || status.browserSource.split(",").indexOf("coretemp") >= 0;
-        fluxFilter.checked = status.browserSource === "all" || status.browserSource.split(",").indexOf("flux") >= 0;
-        hwinfoFilter.checked = status.browserSource === "all" || status.browserSource.split(",").indexOf("hwinfo") >= 0;
-        windowsFilter.checked = status.browserSource === "all"
-            || status.browserSource.split(",").indexOf("windows") >= 0;
-        icueFilter.checked = status.browserSource === "all" || status.browserSource.split(",").indexOf("icue") >= 0;
-        nvidiaFilter.checked = status.browserSource === "all" || status.browserSource.split(",").indexOf("nvidia") >= 0;
+        const enabledSources = status.browserSource.split(",");
+        for (const key of Object.keys(sourceFilters))
+            sourceFilters[key].checked = status.browserSource === "all" || enabledSources.includes(key);
         sharingFilter.currentIndex = status.browserUnshared ? 2 : status.browserSelected ? 1 : 0;
         favouriteFilter.checked = status.browserFavourites;
         Qt.callLater(function () {
@@ -118,28 +124,9 @@ ColumnLayout {
     function applyFilters() {
         if (!ready || browsingHomeAssistant)
             return;
-        var sources = [];
-        if (wallpaperFilter.checked)
-            sources.push("wallpaper");
-        if (beacnFilter.checked)
-            sources.push("beacn");
-        if (voicemeeterFilter.checked)
-            sources.push("voicemeeter");
-        if (coretempFilter.checked)
-            sources.push("coretemp");
-        if (fluxFilter.checked)
-            sources.push("flux");
-        if (hwinfoFilter.checked)
-            sources.push("hwinfo");
-        if (windowsFilter.checked)
-            sources.push("windows");
-        if (icueFilter.checked)
-            sources.push("icue");
-        if (nvidiaFilter.checked)
-            sources.push("nvidia");
-        if (customFilter.checked)
-            sources.push("custom");
-        const source = sources.length === 10 ? "all" : sources.length ? sources.join(",") : "none";
+        const keys = Object.keys(sourceFilters);
+        const sources = keys.filter(key => sourceFilters[key].checked);
+        const source = sources.length === keys.length ? "all" : sources.length ? sources.join(",") : "none";
         const changed = search.text !== status.browserQuery
             || source !== status.browserSource
             || (sharingFilter.currentIndex === 1) !== status.browserSelected
@@ -193,8 +180,11 @@ ColumnLayout {
         if (!row.header || row.depth > 0)
             return row.name;
         const module = ({
+                what: "WHAT",
                 hwinfo: "HWiNFO",
                 coretemp: "Core Temp",
+                obs: "OBS Studio",
+                network: "PC connectivity",
                 flux: "f.lux",
                 beacn: "BEACN",
                 voicemeeter: "Voicemeeter",
@@ -380,6 +370,17 @@ ColumnLayout {
         spacing: Theme.spaceXs
 
         BrowserButton {
+            id: whatFilter
+
+            objectName: "whatFilter"
+            text: "WHAT"
+            checkable: true
+            checked: true
+            help: "Show or hide WHAT process, connection and module status."
+            onClicked: sensorsPage.applyFilters()
+        }
+
+        BrowserButton {
             id: windowsFilter
 
             objectName: "windowsFilter"
@@ -400,6 +401,30 @@ ColumnLayout {
             checkable: true
             checked: true
             help: "Show or hide HWiNFO readings. This does not enable or disable the module."
+            onClicked: sensorsPage.applyFilters()
+        }
+
+        BrowserButton {
+            id: obsFilter
+
+            objectName: "obsFilter"
+            visible: sensorsPage.status.obsEnabled
+            text: "OBS Studio"
+            checkable: true
+            checked: true
+            help: "Show or hide OBS Studio readings."
+            onClicked: sensorsPage.applyFilters()
+        }
+
+        BrowserButton {
+            id: networkFilter
+
+            objectName: "networkFilter"
+            visible: sensorsPage.status.networkEnabled
+            text: "PC connectivity"
+            checkable: true
+            checked: true
+            help: "Show or hide PC connectivity readings."
             onClicked: sensorsPage.applyFilters()
         }
 
@@ -817,6 +842,11 @@ ColumnLayout {
                 }
 
                 readonly property bool expanded: !modelData.header && sensorsPage.expandedId === modelData.id
+                readonly property bool automaticDiagnostic: modelData.automaticDiagnostic === true
+                readonly property string metadataNotice: !modelData.header && modelData.source === "what"
+                    && ["app_version", "app_logging_enabled", "app_normal_interval", "app_high_interval"].includes(modelData.id)
+                    ? qsTr("Local and Cloud control the optional sensor. Every paired home also receives this value in WHAT app status.")
+                    : ""
                 // Measure the complete editor before starting its reveal.
                 property real expansion: expanded && !pooled && detail.status === Loader.Ready ? 1 : 0
                 property real cachedSpace: 0
@@ -1175,6 +1205,15 @@ ColumnLayout {
                         }
                     }
 
+                    Caption {
+                        objectName: "automaticDiagnosticLabel"
+                        visible: sensorRow.automaticDiagnostic
+                        Layout.preferredWidth: 132
+                        horizontalAlignment: Text.AlignHCenter
+                        text: qsTr("Always shared")
+                        Accessible.name: qsTr("Always shared with paired homes as a WHAT diagnostic")
+                    }
+
                     Repeater {
                         // These bits are shared with C++: local, cloud and fast publishing.
                         model: [1, 2, 4]
@@ -1186,7 +1225,7 @@ ColumnLayout {
                                 : modelData === 1 ? Theme.permissionReading : Theme.accent
                             Layout.preferredWidth: 44
                             implicitHeight: 26
-                            visible: !sensorRow.modelData.controlOnly
+                            visible: !sensorRow.modelData.controlOnly && !sensorRow.automaticDiagnostic
                             readonly property var row: sensorRow.modelData
                             readonly property int selectedCount: row.header
                                 ? ((row.sharingCounts || {})[modelData === 4 ? "high" : String(modelData)] || 0)
@@ -1211,7 +1250,7 @@ ColumnLayout {
                                 ? "Share over cloud connections"
                                 : sensorsPage.publishingHelp) + (row.header
                                 ? ". Applies to readings in this category. Action permissions are unchanged."
-                                : ".")
+                                : ".") + (sensorRow.metadataNotice ? " " + sensorRow.metadataNotice : "")
                             Accessible.name: row.name + ": " + (modelData === 1
                                 ? "Local"
                                 : modelData === 2
@@ -1239,7 +1278,8 @@ ColumnLayout {
                             anchors.left: parent.left
                             anchors.leftMargin: 2
                             anchors.verticalCenter: parent.verticalCenter
-                            active: sensorRow.modelData.control === "flux" && !sensorRow.modelData.localOnly
+                            active: (sensorRow.modelData.control === "flux" || sensorRow.modelData.control === "ddc")
+                                && !sensorRow.modelData.localOnly
                             sourceComponent: FluxActionAccess {
                                 row: sensorRow.modelData
                             }
@@ -1331,10 +1371,22 @@ ColumnLayout {
                             }
                         }
 
+                        Text {
+                            textFormat: Text.PlainText
+                            text: sensorRow.automaticDiagnostic
+                                ? qsTr("WHAT sends this diagnostic to every paired home over the active connection. Sharing filters and Fast updates do not affect it.")
+                                : sensorRow.metadataNotice
+                            visible: text.length > 0
+                            color: Theme.muted
+                            font.pixelSize: Theme.fontCaption
+                            Layout.fillWidth: true
+                            wrapMode: Text.Wrap
+                        }
+
                         // The collapsed command row already shows this exact group.
                         PermissionBadges {
                             objectName: "readingAccessBadge"
-                            visible: !sensorRow.modelData.controlOnly
+                            visible: !sensorRow.modelData.controlOnly && !sensorRow.automaticDiagnostic
                             localAllowed: (sensorRow.modelData.shareScope & 1) !== 0
                             cloudAllowed: (sensorRow.modelData.shareScope & 2) !== 0
                         }
@@ -1342,6 +1394,7 @@ ColumnLayout {
                         Loader {
                             Layout.fillWidth: true
                             active: sensorRow.modelData.kind === "number" && !sensorRow.modelData.controlOnly
+                                && !sensorRow.automaticDiagnostic
                             visible: active
                             sourceComponent: SensorDeliveryEditor {
                                 controller: sensorsPage.controller

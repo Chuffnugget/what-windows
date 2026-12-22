@@ -24,12 +24,28 @@
 #include <QtTest>
 #ifdef Q_OS_WIN
 #include <windows.h>
+#include <commctrl.h>
 #include "modules/haweb/GlobalHotkey.h"
 
 static bool stackedAbove(HWND top, HWND bottom) {
     for (auto hwnd = GetWindow(top, GW_HWNDNEXT); hwnd; hwnd = GetWindow(hwnd, GW_HWNDNEXT))
         if (hwnd == bottom) return true;
     return false;
+}
+
+// A non-input desktop can grant activation while declining a global raise.
+// Model that boundary with an ordinary window, allowing relative placement
+// beneath it. Passing no boundary models a completely denied promotion.
+static LRESULT CALLBACK limitCanvasRaise(HWND hwnd, UINT message, WPARAM wp, LPARAM lp,
+                                        UINT_PTR, DWORD_PTR data) {
+    if (message == WM_WINDOWPOSCHANGING) {
+        auto *pos = reinterpret_cast<WINDOWPOS *>(lp);
+        const auto guard = reinterpret_cast<HWND>(data);
+        if (!(pos->flags & SWP_NOZORDER) &&
+            (!guard || pos->hwndInsertAfter == HWND_TOP || stackedAbove(pos->hwndInsertAfter, guard)))
+            pos->flags |= SWP_NOZORDER;
+    }
+    return DefSubclassProc(hwnd, message, wp, lp);
 }
 #endif
 
@@ -368,6 +384,133 @@ views:
         QCOMPARE(restored.profileDirectory(), dir.filePath("desktop"));
     }
 
+
+    void staleCloseCannotShutDownReplacementCanvas() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
+        settings.setValue("modules/desktop/enabled", true);
+        WhatDesktop module(settings, dir.path(), true);
+        QVERIFY(module.open());
+        QPointer<QQuickWindow> first = module.window();
+        QVERIFY(first);
+        // The outro emits this signal inside a QML callback. Closing its
+        // engine must be deferred until after the callback has returned.
+        QVERIFY(QMetaObject::invokeMethod(first, "closeRequested", Qt::DirectConnection));
+        QCOMPARE(module.window(), first.data());
+        module.setEnabled(false);
+        QVERIFY(!first);
+        module.setEnabled(true);
+        QPointer<QQuickWindow> replacement = module.window();
+        QVERIFY(replacement);
+        QCoreApplication::sendPostedEvents(&module, QEvent::MetaCall);
+        QVERIFY(replacement);
+        QCOMPARE(module.window(), replacement.data());
+
+        // Closing the current instance should still work.
+        QVERIFY(QMetaObject::invokeMethod(replacement, "closeRequested", Qt::DirectConnection));
+        QVERIFY(replacement);
+        QTRY_VERIFY(!module.running());
+        QVERIFY(!replacement);
+    }
+
+    void shutdownCancelsQueuedStartup() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
+        settings.setValue("modules/desktop/enabled", true);
+        settings.setValue("modules/desktop/open_on_start", true);
+        settings.setValue("modules/desktop/windowed", true);
+        settings.setValue("modules/desktop/hotkey", QString());
+        {
+            WhatDesktop normal(settings, dir.path(), false);
+            QVERIFY(normal.openOnStart());
+            QCoreApplication::sendPostedEvents(&normal, QEvent::MetaCall);
+            QVERIFY(normal.running());
+        }
+        WhatDesktop module(settings, dir.path(), false);
+        QVERIFY(!module.running());
+        module.shutdown();
+        QCoreApplication::sendPostedEvents(&module, QEvent::MetaCall);
+        QVERIFY(!module.running());
+        QVERIFY(module.open());
+        QVERIFY(module.running());
+        module.shutdown();
+        QVERIFY(!module.running());
+    }
+
+    void startupPreservesAnExplicitWindowChoice() {
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName() != "windows") QSKIP("Requires the native Windows platform");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
+        settings.setValue("modules/desktop/enabled", true);
+        settings.setValue("modules/desktop/open_on_start", true);
+        settings.setValue("modules/desktop/hotkey", QString());
+        WhatDesktop module(settings, dir.path(), false);
+        QVERIFY(!module.windowed());
+        QVERIFY(module.open(true));
+        QVERIFY(!(module.window()->flags() & Qt::FramelessWindowHint));
+        QCoreApplication::sendPostedEvents(&module, QEvent::MetaCall);
+        QVERIFY(!(module.window()->flags() & Qt::FramelessWindowHint));
+        QVERIFY(!module.windowed());
+#else
+        QSKIP("Windows desktop placement");
+#endif
+    }
+
+    void nativeDesktopQueuedShortcutCancellation_data() {
+        QTest::addColumn<QString>("change");
+        QTest::newRow("cleared") << QString("clear");
+        QTest::newRow("same-id") << QString("reuse");
+        QTest::newRow("shutdown") << QString("shutdown");
+        QTest::newRow("unchanged") << QString("same");
+        QTest::newRow("invalid-replacement") << QString("failure");
+    }
+
+    void nativeDesktopQueuedShortcutCancellation() {
+#ifdef Q_OS_WIN
+        if (QGuiApplication::platformName() != "windows") QSKIP("Requires the native Windows platform");
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QSettings settings(dir.filePath("settings.ini"), QSettings::IniFormat);
+        settings.setValue("modules/desktop/enabled", true);
+        settings.setValue("modules/desktop/hotkey", QString());
+        WhatDesktop module(settings, dir.path(), false);
+        // Register only a spare test combination. No system keystroke is sent.
+        for (int n = 24; n >= 13 && module.hotkey().isEmpty(); --n)
+            module.setHotkey(QString("Ctrl+Alt+Shift+F%1").arg(n));
+        QVERIFY2(!module.hotkey().isEmpty(), qPrintable(module.hotkeyError()));
+        const auto queue = [&] {
+            MSG message{};
+            message.message = WM_HOTKEY;
+            message.wParam = GlobalHotkey::desktop;
+            qintptr result = 1;
+            auto &filter = static_cast<QAbstractNativeEventFilter &>(module);
+            return filter.nativeEventFilter("windows_dispatcher_MSG", &message, &result) && result == 0;
+        };
+        QVERIFY(queue());
+        QVERIFY(!module.running());
+        QFETCH(QString, change);
+        const auto shortcut = module.hotkey();
+        if (change == "shutdown") {
+            module.shutdown();
+        } else if (change == "same") {
+            QVERIFY(module.setHotkey(shortcut));
+        } else if (change == "failure") {
+            QVERIFY(!module.setHotkey("Ctrl"));
+            QCOMPARE(module.hotkey(), shortcut);
+        } else {
+            QVERIFY(module.setHotkey(QString()));
+            if (change == "reuse") QVERIFY(module.setHotkey(shortcut));
+        }
+        QCoreApplication::sendPostedEvents(&module, QEvent::MetaCall);
+        QCOMPARE(module.running(), change == "same" || change == "failure");
+#else
+        QSKIP("Windows global shortcut");
+#endif
+    }
 
     void taskbarActionsRestoreExistingCanvas() {
         QTemporaryDir dir;
@@ -889,6 +1032,57 @@ views:
         placement.stickyFullscreen();
         QVERIFY(window.flags() & Qt::FramelessWindowHint);
         checkFocus();
+
+        if (qEnvironmentVariableIsSet("WHAT_TEST_DESKTOP")) {
+            placement.dismiss();
+            main.requestActivate();
+            QTRY_COMPARE(GetFocus(), other);
+            QWindow guard;
+            guard.setFlag(Qt::WindowDoesNotAcceptFocus);
+            guard.show();
+            const auto anchor = reinterpret_cast<HWND>(guard.winId());
+            const auto canvas = reinterpret_cast<HWND>(window.winId());
+            QTRY_VERIFY(stackedAbove(anchor, other) && stackedAbove(other, canvas));
+            QCOMPARE(GetFocus(), other);
+
+            constexpr UINT flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE;
+            for (const bool fromPinned : {false, true}) {
+                // The pinned grid can already hold focus when the shortcut arrives.
+                if (fromPinned) {
+                    window.requestActivate();
+                    QTRY_COMPARE(GetFocus(), canvas);
+                    QVERIFY(stackedAbove(other, canvas));
+                }
+                QVERIFY(SetWindowPos(anchor, HWND_TOP, 0, 0, 0, 0, flags));
+                QVERIFY(stackedAbove(anchor, other));
+                QVERIFY(SetWindowSubclass(canvas, limitCanvasRaise, 1, reinterpret_cast<DWORD_PTR>(anchor)));
+                const auto remove = qScopeGuard([&] { RemoveWindowSubclass(canvas, limitCanvasRaise, 1); });
+                placement.bringToFront();
+                QTRY_COMPARE(GetFocus(), canvas);
+                QTRY_VERIFY(stackedAbove(canvas, other));
+                QVERIFY(stackedAbove(anchor, canvas));
+                QVERIFY(!(GetWindowLongPtrW(canvas, GWL_EXSTYLE) & WS_EX_TOPMOST));
+                placement.dismiss();
+                QCoreApplication::processEvents();
+                QTRY_COMPARE(GetFocus(), other);
+                QTRY_VERIFY(stackedAbove(other, canvas));
+                QVERIFY(!placement.raised());
+                QVERIFY(!(GetWindowLongPtrW(canvas, GWL_EXSTYLE) & WS_EX_TOPMOST));
+            }
+
+            // Deny both global and relative promotion. The ordinary app
+            // must regain focus without the canvas ever becoming topmost.
+            QVERIFY(SetWindowPos(anchor, HWND_TOPMOST, 0, 0, 0, 0, flags));
+            QVERIFY(SetWindowPos(other, HWND_TOP, 0, 0, 0, 0, flags));
+            QVERIFY(SetWindowSubclass(canvas, limitCanvasRaise, 1, 0));
+            const auto remove = qScopeGuard([&] { RemoveWindowSubclass(canvas, limitCanvasRaise, 1); });
+            placement.bringToFront();
+            QCoreApplication::processEvents();
+            QCOMPARE(GetFocus(), other);
+            QVERIFY(stackedAbove(other, canvas));
+            QVERIFY(!placement.raised());
+            QVERIFY(!(GetWindowLongPtrW(canvas, GWL_EXSTYLE) & WS_EX_TOPMOST));
+        }
 
         // The private desktop has no Explorer. Exercise its placement branch
         // with a local shell stand-in, without sending Win+D to the user's PC.

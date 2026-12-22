@@ -4,10 +4,53 @@ Install compatible releases of WHAT and its Home Assistant integration. After
 updating the integration, restart Home Assistant. Enable the Displays submodule
 on the PC before using its controls.
 
-## Enable and use
+## Brightness, contrast and input source
+
+1. Open **Modules → Windows → Displays**, turn on Displays and expand the
+   section. Choose **Enable DDC/CI monitor controls**. If your monitor has a
+   DDC/CI switch in its on-screen menu, turn that on too.
+2. Look for the model and its six-character suffix. Drag **Brightness** or
+   **Contrast** and release to apply. The percentages use the monitor's own
+   range. Zero is the lowest setting. Use **Rescan monitors** to check again
+   after changing a cable or a monitor setting.
+3. In **Sensors**, filter by Windows and search for your monitor. Open
+   **Monitor settings** to adjust it. The separate brightness, contrast and
+   input readings follow your normal sensor sharing choices.
+4. To keep a control on your board, add [Monitor controls](DESKTOP.md#monitor-controls)
+   in WHAT Desktop and choose the monitor.
+
+**Switching inputs can hide this PC immediately.** WHAT asks before sending
+the local switch request. Keep the monitor's own input selector accessible
+so you can switch back. The on-screen selection follows the monitor's report.
+An accepted input switch can interrupt DDC/CI before the PC can read it back.
+WHAT sends the request once. Restoring a display layout does not change
+monitor settings.
+
+The app checks active, uniquely identified monitors on a background thread
+about every ten seconds. Unsupported monitors are checked less frequently.
+Inputs appear only if the current input matches a list advertised by the
+monitor. If a control is missing, check the monitor menu, try a direct
+connection, or extend the desktop instead of mirroring. Some image modes,
+adapters and docks limit available controls.
+
+### Home Assistant monitor entities
+
+Install companion **0.0.9** or later, restart Home Assistant and keep the
+existing WHAT entry. Enable **Allow Home Assistant to control monitors**
+and allow controls for the paired home. For cloud routes, including
+cloud-scoped MQTT, also enable **Allow monitor control over cloud connections**.
+Both permissions start off. They are independent of layout control.
+
+In Home Assistant, find the monitor under the PC's Windows device. Supported
+brightness and contrast controls are number entities accepting whole
+percentages. The input source is a select entity. Remote commands can
+switch inputs without a local confirmation. Test any automation while you
+can reach the monitor's buttons. Local Windows controls need no pairing.
+
+## Display layouts
 
 1. Open **Modules → Windows → Displays** and enable the submodule. It is off by default and independent of **Monitors**, which only provides monitor sleep.
-2. Enable **Allow Home Assistant to change display layouts** if you want remote controls. This permission is off by default; local GUI controls do not require it.
+2. Enable **Allow Home Assistant to change display layouts** for remote layout controls. This permission starts off. Local controls work independently.
 3. Open **Sensors**, include **Windows** in the source filter, and search for `Displays` or the monitor model. Each monitor has a collapsible category with readings and a **Display controls** row. Clear **Favourites** if it hides the controls.
 4. Choose **Extended**, **Disconnected**, or **Mirror [other monitor]**. Use **Make primary** to move the primary desktop to an enabled monitor. The change runs immediately; there is no Apply button.
 5. Display changes apply immediately without a Keep prompt or automatic rollback.
@@ -71,7 +114,7 @@ Use saved, tested layouts for unattended automations. Per-monitor mode changes a
 
 The app saves layouts, module state and HA permission in its existing **QSettings settings.yaml**, whose exact path is logged at startup. A previous layout is persisted before changing the OS configuration. Pending recovery data survives a process interruption; on the next app start, the app offers manual recovery without automatically restoring it. Failed restoration retains the data and reports an error; reconnect missing displays and use Restore Previous again.
 
-The timeout needs the app process to be running; it cannot recover screens while Windows or WHAT is stopped. WHAT does not force a saved layout at every startup. Keep accepts the current session's configuration; it does not explicitly write the Windows display persistence database. Named layouts remain in QSettings and can be reapplied.
+WHAT does not force a saved layout at startup. Keep accepts the current session's configuration without writing the Windows display persistence database. Named layouts remain in QSettings and can be reapplied.
 
 Windows display changes run serially on a dedicated **QThread**, separate from telemetry, GUI and WebSocket work. Display/device change events trigger refresh, with a 10-second fallback check. Display renegotiation can briefly blank screens and takes as long as the driver needs; a fast WebSocket does not remove that delay. The app must run in the signed-in console desktop; Remote Desktop sessions can be denied access by Windows.
 

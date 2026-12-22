@@ -178,11 +178,45 @@ struct Dashboard {
                  .arg(DesktopArchive::maximumWidgets));
     }
 
+    // Community cards preserve their own schema. Charge their nested content
+    // against the same budget as native layout children before QML adapts it.
+    void communityChildren(const QJsonObject &parent) {
+        for (const auto *key : {"cards","buttons","chips","entities","series","cameras","slots",
+                                "badges","stop_all_entities","include"}) {
+            const auto entries = parent[key].toArray();
+            count(entries.size());
+            for (const auto &child : entries)
+                if (child.isObject()) communityChildren(child.toObject());
+        }
+        for (const auto *key : {"card","chip","row","head"}) {
+            if (!parent[key].isObject()) continue;
+            count(1);
+            communityChildren(parent[key].toObject());
+        }
+        if (parent["type"] == "custom:state-switch") {
+            const auto states = parent["states"].toObject();
+            count(states.size());
+            for (auto it = states.constBegin(); it != states.constEnd(); ++it)
+                if (it.value().isObject()) communityChildren(it.value().toObject());
+        }
+        const auto tabs = parent["tabs"].toArray();
+        for (const auto &tab : tabs) {
+            if (tab.toObject()["card"].isObject()) communityChildren(tab.toObject());
+            else count(1);
+        }
+        const auto fields = parent["custom_fields"].toObject();
+        if (parent["type"] == "custom:button-card" || parent["type"] == "custom:button-text-card")
+            count(DesktopLovelace::buttonReadings(fields).size());
+        for (auto it = fields.constBegin(); it != fields.constEnd(); ++it)
+            if (it.value().isObject()) communityChildren(it.value().toObject());
+        if (parent["filter"].isObject()) communityChildren(parent["filter"].toObject());
+    }
     void row(const QJsonValue &entry, const QString &path) {
         if (!entry.isObject() && entry.toString().trimmed().isEmpty())
             fail(path + " needs entity IDs or mappings.");
         const auto object = entry.toObject();
         const auto type = object["type"].toString();
+        if (type.startsWith("custom:")) communityChildren(object);
         if (type == "conditional") {
             if (!object["conditions"].isArray()) fail(path + " needs a list of conditions.");
             count(1);
@@ -203,6 +237,9 @@ struct Dashboard {
         count(1);
         const auto type = object["type"].toString().trimmed();
         if (type.isEmpty()) fail(path + " needs a card type.");
+        if (type.startsWith("custom:") || type == "tabs" || type == "slides" || type == "expandable" ||
+            type == "masonry" || type == "horizontal-layout" || type == "vertical-layout" || type == "grid-layout")
+            communityChildren(object);
         if (type == "horizontal-stack" || type == "vertical-stack" || type == "grid")
             cardList(object["cards"], path + ".cards");
         if (type == "conditional") {
@@ -269,13 +306,115 @@ struct Dashboard {
     }
 };
 
+// Decluttering and Streamline keep their definitions outside the view tree.
+// Expand literal scalar variables in a render-only copy. Nested template
+// references, JS extensions, object injection and keys are never evaluated.
+struct ViewTemplates {
+    QJsonObject definitions;
+    QJsonObject streamlined;
+    Budget expansion;
+    qsizetype replacementBytes = maximumBytes;
+
+    static bool variables(const QJsonValue &data, QJsonObject &values) {
+        if (data.isUndefined()) return true;
+        const auto groups = data.isObject() ? QJsonArray{data} : data.toArray();
+        if ((!data.isArray() && !data.isObject()) || groups.size() > 128) return false;
+        for (const auto &group : groups) {
+            if (!group.isObject()) return false;
+            const auto object = group.toObject();
+            for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+                if (it.value().isObject() || it.value().isArray() || it.value().isNull() ||
+                    it.value().toString().size() > 4096 || it.key().size() > 128) return false;
+                values.insert(it.key(), it.value());
+                if (values.size() > 128) return false;
+            }
+        }
+        return true;
+    }
+
+    QJsonValue expand(const QJsonValue &input, const QJsonObject *args = nullptr) {
+        if (input.isArray()) {
+            QJsonArray array;
+            for (const auto &value : input.toArray()) array.append(expand(value, args));
+            return array;
+        }
+        if (input.isObject()) {
+            const auto object = input.toObject();
+            const auto type = object.value("type").toString();
+            if (!args && (type == "custom:decluttering-card" || type == "custom:streamline-card")) {
+                const auto &library = type == "custom:decluttering-card" ? definitions : streamlined;
+                const auto key = object["template"].toString();
+                const auto definition = library.value(key).toObject();
+                if (key.isEmpty() || !definition["card"].isObject()) return input;
+                expansion.visit(definition, 0);
+                QJsonObject values;
+                if (!variables(definition["default"],values) || !variables(object["variables"],values)) return input;
+                try {
+                    const auto card = expand(definition["card"], &values);
+                    if (!card.isObject() || !card.toObject()["type"].isString()) return input;
+                    QJsonObject wrapper{{"type","vertical-stack"},{"_whatDerived",true},{"cards",QJsonArray{card}}};
+                    if (object.contains("visibility")) wrapper.insert("visibility",object["visibility"]);
+                    return wrapper;
+                } catch (const std::invalid_argument &) {
+                    return input; // Unresolved input. Preserve a placeholder, including on the action path.
+                }
+            }
+            QJsonObject out;
+            for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+                if (args && (it.key().endsWith("_javascript") || it.key().contains("[[")))
+                    throw std::invalid_argument("Unsupported template key");
+                out.insert(it.key(), expand(it.value(), args));
+            }
+            return out;
+        }
+        if (!args || !input.isString()) return input;
+        const auto text = input.toString();
+        if (!text.contains("[[")) return input;
+        static const QRegularExpression token(QStringLiteral(R"re(\[\[\s*([A-Za-z0-9_.-]{1,128})\s*\]\])re"));
+        auto matches = token.globalMatch(text);
+        QString result;
+        qsizetype previous = 0;
+        while (matches.hasNext()) {
+            const auto match = matches.next();
+            const auto value = args->value(match.captured(1));
+            if (value.isUndefined()) throw std::invalid_argument("Unresolved variable");
+            const auto literal = value.toVariant().toString();
+            replacementBytes -= literal.size();
+            if (replacementBytes < 0) fail("Expanded Lovelace templates exceed the size limit.");
+            if (match.capturedLength() == text.size()) return value;
+            result += text.sliced(previous, match.capturedStart() - previous);
+            result += literal;
+            previous = match.capturedEnd();
+        }
+        result += text.sliced(previous);
+        if (result.contains("[[")) throw std::invalid_argument("Unsupported expression");
+        return result;
+    }
+};
+
+bool protectedButton(const QJsonObject &card) {
+    const auto guarded = [](const QJsonValue &v) {
+        return !v.isUndefined() && !v.isNull() && v != false && v.toObject()["enabled"] != false;
+    };
+    if (card.contains("template") || guarded(card["lock"]) || guarded(card["protect"])) return true;
+    for (const auto &key : {"press_action", "release_action", "icon_press_action", "icon_release_action"})
+        if (card.contains(key)) return true;
+    for (const auto &key : {"tap_action", "hold_action", "double_tap_action", "icon_tap_action",
+                            "icon_hold_action", "icon_double_tap_action"})
+        if (guarded(card[key].toObject()["protect"])) return true;
+    return false;
+}
+
 void collectWarnings(const QJsonValue &value, QStringList &result) {
     if (value.isArray()) {
         for (const auto &item : value.toArray()) collectWarnings(item, result);
     } else if (value.isObject()) {
         const auto object = value.toObject();
+        if ((object["type"] == "custom:button-card" || object["type"] == "custom:button-text-card")
+                && protectedButton(object))
+            result.prepend("Buttons with unresolved templates, protections or press/release actions are read-only. Use Home Assistant Web for these controls.");
         if (object["type"].toString().startsWith("custom:"))
-            result.append("Custom cards are kept as YAML. WHAT cannot run third-party frontend code.");
+            result.append("WHAT preserves the original community card YAML. Display templates use only readings shared with this PC after review. Third-party scripts and custom CSS stay inactive.");
         static const QStringList actions{"none", "toggle", "more-info", "navigate", "perform-action", "call-service"};
         for (auto it = object.begin(); it != object.end(); ++it) {
             if (it.key().endsWith("_action") && it.value().isObject() &&
@@ -301,7 +440,8 @@ bool DesktopLovelace::validate(const QJsonObject &doc, QString &error) {
     }
 }
 
-QJsonObject DesktopLovelace::parse(const QByteArray &bytes, QString &error) {
+QJsonObject DesktopLovelace::parse(const QByteArray &bytes, QString &error, QStringList *warnings) {
+    if (warnings) warnings->clear();
     try {
         if (bytes.size() > maximumBytes) fail("Lovelace YAML exceeds 2 MiB.");
         if (!bytes.isValidUtf8() || bytes.contains('\0')) fail("Use UTF-8 for Lovelace YAML.");
@@ -310,7 +450,13 @@ QJsonObject DesktopLovelace::parse(const QByteArray &bytes, QString &error) {
         Reader reader;
         if (!parser.HandleNextDocument(reader)) fail("Paste a dashboard or a card.");
         parser.HandleNextDocument(reader); // Reader rejects a second document at its start.
-        if (validate(reader.document, error)) return reader.document;
+        if (validate(reader.document, error)) {
+            if (warnings) {
+                collectWarnings(reader.document, *warnings);
+                warnings->removeDuplicates();
+            }
+            return reader.document;
+        }
     } catch (const std::exception &e) {
         error = QString::fromUtf8(e.what());
     }
@@ -323,6 +469,42 @@ QByteArray DesktopLovelace::encode(const QJsonObject &doc) {
     const auto bytes = DesktopLayoutYaml::encode(doc);
     if (bytes.size() <= maximumBytes) return bytes;
     return QJsonDocument(doc).toJson(QJsonDocument::Compact);
+}
+
+// Extract literal, display-only references from common button-card fields.
+// No interpretation of expressions, action targets, URLs or HTML. The same
+// list is used for sizing the import and for granting visible read watches.
+QStringList DesktopLovelace::buttonReadings(const QJsonObject &fields) {
+    static const QRegularExpression literal(QStringLiteral(
+        R"re(\b(?:states\s*\[|get\s*\()\s*(['"])((?:sensor|binary_sensor|number|input_number)\.[a-z0-9_]{1,220})\1\s*[\])])re"));
+    QStringList ids;
+    for (auto it = fields.begin(); it != fields.end(); ++it) {
+        if (!it.value().isString()) continue;
+        const auto value = it.value().toString().trimmed();
+        if (value.size() > 65536 || !value.startsWith("[[[") || !value.endsWith("]]]")) continue;
+        auto matches = literal.globalMatch(value);
+        while (matches.hasNext()) {
+            const auto id = matches.next().captured(2);
+            if (!ids.contains(id)) ids.append(id);
+            if (ids.size() == 16) return ids;
+        }
+    }
+    return ids;
+}
+
+QJsonArray DesktopLovelace::renderedViews(const QJsonObject &document) {
+    const auto views = document["views"].toArray();
+    QString error;
+    if (!validate(document, error)) return {};
+    try {
+        ViewTemplates resolver{document["decluttering_templates"].toObject(),
+                               document["streamline_templates"].toObject()};
+        const auto rendered = resolver.expand(views).toArray();
+        if (validate({{"views", rendered}}, error)) return rendered;
+    } catch (const std::exception &) {
+        // The original, validated view can still render the other cards.
+    }
+    return views;
 }
 
 QStringList DesktopLovelace::warnings(const QJsonObject &doc) {

@@ -298,7 +298,7 @@ Rectangle {
                 textExpansion: sidebar.expansion
                 expandedWidth: sidebar.expandedContentWidth
                 collapsedWidth: 48 - sidebar.dividerWidth
-                implicitHeight: sidebar.compact ? 36 : 43
+                implicitHeight: sidebar.height < 740 ? 32 : sidebar.compact ? 36 : 43
                 ToolTip.text: modelData.title + ": " + modelData.help
                 text: modelData.title
                 glyph: modelData.glyph
@@ -320,7 +320,7 @@ Rectangle {
             textExpansion: sidebar.expansion
             expandedWidth: sidebar.expandedContentWidth
             collapsedWidth: 48 - sidebar.dividerWidth
-            implicitHeight: sidebar.compact ? 36 : 43
+            implicitHeight: sidebar.height < 740 ? 32 : sidebar.compact ? 36 : 43
             text: "Desktop"
             ToolTip.text: "Desktop: Open your WHAT Desktop widgets and profiles."
             iconSource: "qrc:/assets/brands/what-desktop.svg"
@@ -331,6 +331,14 @@ Rectangle {
             id: utilityPages
 
             model: [
+                {
+                    title: "Wizard",
+                    help: "Set up connections, WHAT Desktop and modules.",
+                    glyph: "✦",
+                    page: 10,
+                    key: "wizardNavigation"
+                },
+
                 {
                     title: "About",
                     help: "Find project information, support links and acknowledgements.",
@@ -362,7 +370,7 @@ Rectangle {
                 textExpansion: sidebar.expansion
                 expandedWidth: sidebar.expandedContentWidth
                 collapsedWidth: 48 - sidebar.dividerWidth
-                implicitHeight: sidebar.compact ? 36 : 43
+                implicitHeight: sidebar.height < 740 ? 32 : sidebar.compact ? 36 : 43
                 objectName: modelData.key
                 ToolTip.text: modelData.title + ": " + modelData.help
                 text: modelData.title

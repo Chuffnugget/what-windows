@@ -4,6 +4,7 @@ import QtQuick.Layouts
 
 Button {
     id: control
+    Accessible.name: control.text
 
     ToolTip.delay: Theme.toolTipDelay
     ToolTip.timeout: Theme.toolTipTimeout
@@ -19,9 +20,10 @@ Button {
 
     background: Rectangle {
         radius: Theme.cornerRadius
+        border.width: control.visualFocus ? Theme.focusStroke : 1
         // Keep disabled labels opaque; fading dark text on an accent fill loses contrast.
         color: !control.enabled ? Theme.inset : control.primary ? (control.down ? Theme.brand : control.hovered ? Theme.accentHover : Theme.accent) : (control.down ? Theme.pressed : control.hovered ? Theme.hover : control.checked ? Theme.selected : Theme.button)
-        border.color: !control.enabled ? Theme.separator : (control.visualFocus || control.checked || control.hovered) ? Theme.accent : control.primary ? "transparent" : Theme.outline
+        border.color: control.visualFocus ? Theme.focusRing : !control.enabled ? Theme.separator : (control.checked || control.hovered) ? Theme.accent : control.primary ? "transparent" : Theme.outline
     }
 
     contentItem: Item {

@@ -55,7 +55,7 @@ Column {
     readonly property var effects: JSON.parse(effectChoices)
     readonly property bool hasOptions: supportsTemperature || effects.length > 0
     readonly property var rgb: intent?.rgb_color ?? attrs.rgb_color
-    readonly property color lampColour: rgb && rgb.length === 3 ? Qt.rgba(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, 1) : "#ffcc76"
+    readonly property color lampColour: rgb && rgb.length === 3 ? Qt.rgba(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, 1) : Theme.lamp
     readonly property real lampLuma: 0.2126 * lampColour.r + 0.7152 * lampColour.g + 0.0722 * lampColour.b
     readonly property real percent: on ? intent?.brightness_pct ?? (typeof attrs.brightness === "number" ? Math.round(attrs.brightness * 100 / 255) : 0) : 0
     readonly property bool levelKnown: on && (intent?.brightness_pct !== undefined || (row.state === "on" && typeof attrs.brightness === "number"))
@@ -67,7 +67,9 @@ Column {
     readonly property bool canControl: known && !!tile && tile.canAct
     readonly property bool canChooseColour: canControl && colour && colourField
     readonly property string targetKey: tile ? tile.actionContext : ""
-    spacing: Theme.spaceS
+    readonly property bool spacious: !!tile?.inCard && height >= 124 && width >= 260
+    topPadding: spacious ? Math.round((height - 114) / 2) : 0
+    spacing: spacious ? Theme.spaceL : Theme.spaceXs
 
     function send(field, value) {
         if (canControl && fields.some(spec => spec.name === field)) {
@@ -83,6 +85,7 @@ Column {
         spacing: width < 200 ? Theme.spaceXs : Theme.spaceS
         Rectangle {
             objectName: "desktopLightBulb"
+            visible: !light.tile?.inCard
             implicitWidth: light.width < 200 ? 32 : 40
             implicitHeight: implicitWidth
             radius: 12
@@ -106,12 +109,13 @@ Column {
                 id: stateLabel
                 objectName: "desktopLightState"
                 anchors.left: parent.left
-                width: Math.min(parent.width, Math.ceil(Math.max(titleMetrics.advanceWidth(qsTr("On")), titleMetrics.advanceWidth(qsTr("Off")))))
+                width: Math.min(parent.width, Math.ceil(Math.max(titleMetrics.advanceWidth(qsTr("On")), titleMetrics.advanceWidth(qsTr("Off")))) + 2)
                 height: titleMetrics.height
                 visible: light.known
                 text: light.on ? qsTr("On") : qsTr("Off")
-                color: Theme.ink
-                font.pixelSize: Theme.fontReading
+                color: light.on && light.lampLuma > 0.52 ? light.lampColour : Theme.ink
+                font.features: ({"tnum": 1})
+                font.pixelSize: light.spacious ? Theme.fontDisplay : Theme.fontReading
                 font.weight: Font.DemiBold
                 wrapMode: Text.NoWrap
                 elide: Text.ElideRight
@@ -134,7 +138,7 @@ Column {
                 width: parent.width
                 height: captionMetrics.height
                 visible: light.supportsBrightness && light.known
-                text: light.levelKnown || brightness.pressed || !light.on
+                text: light.levelKnown || brightness.pressed || (light.known && !light.on)
                       ? qsTr("%1% brightness").arg(brightness.pressed ? Math.round(brightness.value) : light.percent) : qsTr("Brightness —")
                 wrapMode: Text.NoWrap
                 elide: Text.ElideRight
@@ -155,8 +159,8 @@ Column {
             objectName: "desktopLightPower"
             enabled: light.canControl && !!light.powerService && !(light.intent && light.powerService === "light.toggle")
             opacity: enabled || light.intent ? 1 : 0.55
-            Layout.preferredWidth: 38
-            Layout.preferredHeight: 38
+            Layout.preferredWidth: light.spacious ? 50 : 38
+            Layout.preferredHeight: light.spacious ? 50 : 38
             Accessible.name: light.on ? qsTr("Turn light off") : qsTr("Turn light on")
             ToolTip.visible: hovered || visualFocus
             ToolTip.delay: Theme.toolTipDelay
@@ -166,7 +170,7 @@ Column {
                 name: "mdi:power"
                 ink: light.on && !power.down && light.lampLuma > 0.52 ? Theme.accentText : Theme.ink
             }
-            padding: 9
+            padding: light.spacious ? 12 : 9
             background: Rectangle {
                 radius: width / 2
                 color: power.down ? Theme.pressed : light.on ? light.lampColour : power.hovered ? Theme.hover : Theme.button
@@ -191,7 +195,9 @@ Column {
             to: light.dimmer?.max ?? 100
             stepSize: light.dimmer?.step ?? 1
             reading: light.percent
-            tint: light.known && light.on ? light.lampColour : Theme.accent
+            positionKnown: light.known && (!light.on || light.levelKnown)
+            compact: !light.spacious
+            tint: light.known && light.on && light.lampLuma > 0.42 ? light.lampColour : Theme.accent
             targetKey: light.targetKey
             Accessible.name: qsTr("Light brightness")
             ToolTip.text: Accessible.name

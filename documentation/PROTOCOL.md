@@ -11,6 +11,32 @@ its own subscriptions, in-flight requests and route lifetime. Route changes disc
 old results and refresh state. An action with a lost acknowledgement is never retried
 automatically.
 
+The catalogue `search` request can include `continuous: true` with the usual
+offset and limit. Integration 0.0.6 can reuse the ordered entity and registry
+IDs for a matching general search for up to 30 seconds. Offset zero starts a
+fresh search. The server still checks identity, filters and sharing for rows it
+returns. Scrolling grants no access to an earlier state or permission. Older
+servers can ignore this hint.
+
+For a device card, `device_id` limits the results to shared entities belonging
+to one Home Assistant device. Use a 32-character lowercase hexadecimal device
+ID. A successful result includes the same ID as `device_filter`. The client
+discards missing or mismatched filters to avoid showing an unfiltered list
+from an older integration. Device searches do not reuse the scrolling index.
+
+For an `action` or `detail` request bound by entity name alone, WHAT can send
+`expected_registry_id` alongside `binding`. This is the registry ID seen when
+the request was created. An empty string means the row had no registry entry.
+Home Assistant checks for a mismatch on arrival and rechecks the original
+identity before dispatch or detail delivery. It still resolves the name and
+checks the current grants. The extra field cannot grant access or redirect
+a request to a renamed entity.
+
+Older clients can omit the field. In that case the integration can detect
+changes only from receipt onward. Older integrations ignore the field. If
+neither device has a registry entry, a reused name alone cannot distinguish
+the two devices.
+
 When a widget changes its subscription, WHAT keeps accepting updates under the
 previous ID until Home Assistant acknowledges the replacement. It retries a
 timed-out subscription with backoff.
@@ -220,7 +246,26 @@ once per minute while clients are receiving data; no sensor values are logged.
 
 Protocol 2 snapshots/deltas may carry a `displays` object: boolean `enabled`, `available`, `control_enabled`, `busy`, `pending`; string `status`, `active_layout`; `monitors` (at most 32) and `layouts` (at most 32). Monitor IDs are 24-character lowercase hex hashes of device paths. Monitor rows contain name, connected/enabled/primary booleans, group ID, mode (`extended`, `mirrored`, `disconnected`), integer x/y/width/height/rotation, and numeric refresh in Hz. Layout options contain UUID id, name and available. The server keeps full saved layouts private.
 
-Command action `display`, args `operation` plus relevant strings: `extend`, `disconnect`, `primary` take `monitor`; `mirror` takes `monitor` and `source`; `restore` takes `layout_id`; `keep` and `revert` need no additional fields. Named save/delete are local GUI only. All remote display commands require the Displays submodule and separate display permission, checked before execution with the authenticated session lease. No shell expansion or arbitrary native configuration payloads are accepted. Manual changes require Keep within 20 seconds; exact saved-layout restores do not. Ordinary command responses acknowledge readback; use subsequent metadata for actual state.
+Command action `display`, args `operation` plus relevant strings: `extend`, `disconnect`, `primary` take `monitor`; `mirror` takes `monitor` and `source`; `restore` takes `layout_id`; `keep` and `revert` need no additional fields. Named save/delete are local GUI only. Remote layout commands require the Displays submodule and the layout permission, checked before execution with the authenticated session lease. No shell expansion or arbitrary native configuration payloads are accepted. A verified layout takes effect immediately. If verification fails, recovery data remains available for Keep or Revert. Check subsequent metadata for the current state.
+
+### Monitor controls
+
+The optional `displays.ddc_enabled`, `ddc_control_enabled` and `ddc_busy`
+flags describe hardware control. A permitted monitor can include a `ddc`
+object with `brightness` and/or `contrast` as whole percentages. If present,
+`input` is the current integer code and `inputs` contains 2–32 unique choices
+with a numeric `value` (1–255) and a printable `label`. Unsupported fields are
+omitted. Read-only homes and cloud routes without explicit control access do
+not receive the hardware control values. Individual sensor publishing rules
+apply separately.
+
+Use action `display` with exactly four arguments, as in
+`{"operation":"ddc","monitor":"0123456789abcdef01234567","feature":"brightness","value":25}`.
+The feature must be `brightness`, `contrast` or `input`. Levels use integers
+0–100. An input code must be advertised for that monitor. The app validates
+the session, permission, target and deadline before writing. Level changes
+require hardware readback. A successful input response acknowledges the
+request because the old connection may immediately disappear.
 
 ## Voicemeeter
 
@@ -367,7 +412,10 @@ Home Assistant then adopts the candidate and saves the verified startup route.
 It continues reading the current stream until activation succeeds. Failed offers
 preserve completed updates and the existing receive deadline. Commands are never replayed.
 
-Failed validation or a changed revision leaves the current stream active. After
+With no authenticated peer on the current transport, WHAT applies the selected
+transport immediately. Initial pairing has no handover deadline.
+
+During a live handover, failed validation or a changed revision leaves the current stream active. After
 30 seconds without activation, WHAT restores its previous transport selection and
 reports the failure. Disabling or deleting the installation cancels the handover.
 Older peers can keep their existing connection; automatic handover requires both

@@ -1,5 +1,6 @@
 #include "Controller.h"
 #include "AppRuntime.h"
+#include "Architecture.h"
 #include <QCoreApplication>
 #include <QApplication>
 #include <QPalette>
@@ -24,6 +25,11 @@ void Controller::requestHaEntity(const QVariantMap &row) {
         }
         if (row.value("control") == "display")
             keys.append("windows_displays_arrangement");
+        if (row.value("control") == "ddc") {
+            const auto prefix = "windows_displays_" + row.value("monitor").toString() + "_";
+            for (const auto *feature : {"brightness", "contrast", "input"})
+                keys.append(prefix + feature);
+        }
         if (row.value("control") == "wallpaper") {
             for (const auto *suffix : {"current", "pause", "play", "stop", "mute", "nextWallpaper", "hideIcons", "showIcons"})
                 keys.append("wallpaper_engine_" + QString::fromLatin1(suffix));
@@ -82,7 +88,7 @@ void Controller::setUiTheme(const QString &name) {
 namespace {
 QStringList normaliseModuleOrder(const QStringList &saved) {
     const QStringList defaults{"beacn", "wallpaper", "icue", "nvidia", "coretemp",
-                               "hwinfo", "custom", "windows", "haweb", "desktop", "voicemeeter", "flux"};
+                               "hwinfo", "custom", "windows", "haweb", "desktop", "voicemeeter", "flux", "obs", "network"};
     QStringList order;
     for (const auto &key : saved)
         if (defaults.contains(key) && !order.contains(key))
@@ -97,6 +103,51 @@ QStringList normaliseModuleOrder(const QStringList &saved) {
 
 QStringList Controller::moduleOrder() const {
     return normaliseModuleOrder(settings.value("ui/module_order").toStringList());
+}
+
+void Controller::initialiseWizard() {
+    // Record first launch before automatic IDs and defaults populate a new profile.
+    const bool fresh = !settings.contains("device_id") && !settings.contains("connections/installations");
+    // The automated loopback harness requires an immediate listener. Interactive
+    // first runs must wait for an explicit choice before announcing a new PC.
+    if (fresh && (!testMode || isolatedProfile) && !settings.contains("service_enabled"))
+        settings.setValue("service_enabled", false);
+    if (!settings.contains("wizard/first_run"))
+        settings.setValue("wizard/first_run", fresh);
+    // Pre-Wizard profiles already knew the original modules. Keep those choices.
+    const QStringList original{"beacn","wallpaper","icue","nvidia","coretemp","hwinfo",
+                               "custom","windows","haweb","desktop","voicemeeter","flux"};
+    const auto reviewed = settings.value("wizard/reviewed", original).toStringList();
+    const auto keys = settings.allKeys();
+    auto features = moduleOrder();
+    features.append("update_restart");
+    for (const auto &key : features) {
+        if (!Architecture::moduleAvailable(key)) continue;
+        wizardFeatures.append(key);
+        if (reviewed.contains(key)) continue;
+        const auto prefix = "modules/" + key + "/";
+        const bool configured = key == "update_restart" ? settings.contains("sources/update_restart")
+            : std::any_of(keys.cbegin(), keys.cend(), [&](const QString &k) { return k.startsWith(prefix); });
+        if (!configured) newWizardFeatures.append(key);
+    }
+    firstRunWizard = settings.value("wizard/first_run").toBool();
+}
+
+QVariantMap Controller::wizardState() const {
+    return {{"firstRun",firstRunWizard},{"available",wizardFeatures},{"pending",newWizardFeatures},
+            {"showOnLaunch",firstRunWizard || !newWizardFeatures.isEmpty()}};
+}
+
+void Controller::finishWizard() {
+    auto reviewed = settings.value("wizard/reviewed").toStringList();
+    for (const auto &key : wizardFeatures)
+        if (!reviewed.contains(key)) reviewed.append(key);
+    settings.setValue("wizard/first_run",false);
+    settings.setValue("wizard/reviewed",reviewed);
+    firstRunWizard = false;
+    newWizardFeatures.clear();
+    scheduleSettingsFlush();
+    emit wizardStateChanged();
 }
 
 void Controller::setModuleOrder(const QStringList &requested) {
@@ -139,6 +190,94 @@ void Controller::applyWidgetTheme(const QVariantMap &colours) {
     for (auto *widget : QApplication::topLevelWidgets()) {
         if (!widget->styleSheet().isEmpty())
             widget->setStyleSheet(widget->styleSheet());
+    }
+}
+
+// Keep the existing uptime ID visible alongside CPU and memory even when
+// Windows collection is off. Optional readings have separate sharing policies.
+const QList<Controller::CoreReading> &Controller::coreRegistry() {
+    static const QList<CoreReading> readings{
+        {"app_cpu", "Process", "WHAT CPU usage", "number", "%", "",
+         [](const Controller &c) -> QJsonValue { return c.appMetrics.value("cpu_percent"); }},
+        {"app_memory", "Process", "WHAT memory usage", "number", "MiB", "",
+         [](const Controller &c) -> QJsonValue { return c.appMetrics["memory_bytes"].isDouble() ? QJsonValue(c.appMetrics["memory_bytes"].toDouble() / 1048576.0) : QJsonValue(QJsonValue::Null); }},
+        {"app_uptime", "Process", "WHAT uptime", "number", "s", "",
+         [](const Controller &c) -> QJsonValue { return c.appMetrics.value("uptime_seconds"); }},
+        {"app_version", "Process", "WHAT version", "text", "", "",
+         [](const Controller &) -> QJsonValue { return QCoreApplication::applicationVersion(); }},
+        {"app_logging_enabled", "Process", "Diagnostic logging", "binary", "", "",
+         [](const Controller &c) -> QJsonValue { return c.diagnosticLoggingEnabled(); }},
+        {"app_normal_interval", "Process", "Normal publishing interval", "number", "ms", "",
+         [](const Controller &c) -> QJsonValue { return c.appState().value("publishing_interval_ms"); }},
+        {"app_high_interval", "Process", "Fast publishing interval", "number", "ms", "",
+         [](const Controller &c) -> QJsonValue { return c.appState().value("high_interval_ms"); }},
+        {"app_listening", "Connections", "WHAT API listening", "binary", "", "",
+         [](const Controller &c) -> QJsonValue { return c.serviceListening(); }},
+        {"app_transport", "Connections", "Active connection mode", "text", "", "",
+         [](const Controller &c) -> QJsonValue { return c.connectionTransport; }},
+        {"app_local_connected", "Connections", "LAN connected", "binary", "", "",
+         [](const Controller &c) -> QJsonValue { return c.clientCount > 0 && (c.connectionTransport == "local" || c.connectionTransport == "hybrid"); }},
+        {"app_cloud_connected", "Connections", "Cloud connected", "binary", "", "",
+         [](const Controller &c) -> QJsonValue { return c.clientCount > 0 && (c.connectionTransport == "cloud" || c.connectionTransport == "hybrid"); }},
+        {"app_tls", "Connections", "Active TLS versions", "text", "", "",
+         [](const Controller &c) -> QJsonValue { return c.connectionTls; }},
+        {"app_certificate_expiry", "Connections", "Certificate expiry", "timestamp", "", "",
+         [](const Controller &c) -> QJsonValue { return c.tlsConfiguration.localCertificate().expiryDate().toUTC().toString(Qt::ISODate); }},
+        {"app_desktop_enabled", "Modules", "WHAT Desktop enabled", "binary", "", "",
+         [](const Controller &c) -> QJsonValue { return c.desktop->enabled(); }},
+        {"app_desktop_running", "Modules", "WHAT Desktop running", "binary", "", "",
+         [](const Controller &c) -> QJsonValue { return c.desktop->running(); }},
+        {"app_haweb_enabled", "Modules", "Home Assistant Web enabled", "binary", "", "",
+         [](const Controller &c) -> QJsonValue { return c.homeAssistantWeb->enabled(); }},
+        {"app_haweb_ready", "Modules", "Home Assistant Web ready", "binary", "", "",
+         [](const Controller &c) -> QJsonValue { return c.homeAssistantWeb->enabled() && c.homeAssistantWeb->ready(); }},
+        {"app_haweb_overlay", "Modules", "Web overlay visible", "binary", "", "",
+         [](const Controller &c) -> QJsonValue { return c.homeAssistantWeb->overlayVisible(); }},
+        {"app_wallpaper_running", "Modules", "Wallpaper Engine running", "binary", "", "wallpaper",
+         [](const Controller &c) -> QJsonValue { return c.wallpaperData.value("running"); }},
+        {"app_wallpaper_installed", "Modules", "Wallpaper Engine installed", "binary", "", "wallpaper",
+         [](const Controller &c) -> QJsonValue { return c.wallpaperData.value("installed"); }},
+        {"app_custom_enabled", "Modules", "Custom sources enabled", "binary", "", "",
+         [](const Controller &c) -> QJsonValue { return c.moduleEnabled("custom"); }},
+        {"app_beacn_connected", "Modules", "BEACN driver connected", "binary", "", "beacn",
+         [](const Controller &c) -> QJsonValue { return c.beacnData["connected"].toBool(); }},
+        {"app_voicemeeter_connected", "Modules", "Voicemeeter connected", "binary", "", "voicemeeter",
+         [](const Controller &c) -> QJsonValue { return c.voicemeeterHealthy(); }},
+        {"app_icue_connected", "Modules", "iCUE SDK connected", "binary", "", "icue",
+         [](const Controller &c) -> QJsonValue { return c.icueDirectEnabled() && c.icueData["connected"].toBool() && c.icueClock.isValid() && c.icueClock.elapsed() < 15000; }},
+        {"app_icue_automation", "Modules", "iCUE Automation connected", "binary", "", "icue",
+         [](const Controller &c) -> QJsonValue { return c.icueAutomationState()["connected"].toBool(); }},
+        {"app_coretemp_connected", "Modules", "Core Temp connected", "binary", "", "coretemp",
+         [](const Controller &c) -> QJsonValue { return c.coretempHealthy(); }},
+        {"app_nvidia_connected", "Modules", "NVIDIA connected", "binary", "", "nvidia",
+         [](const Controller &c) -> QJsonValue { return c.nvidiaHealthy(); }},
+        {"app_flux_connected", "Modules", "f.lux connected", "binary", "", "flux",
+         [](const Controller &c) -> QJsonValue { return c.fluxConnected(); }},
+        {"app_network_ready", "Modules", "Network status available", "binary", "", "network",
+         [](const Controller &c) -> QJsonValue { return c.networkHealthy(); }},
+        {"app_displays_ready", "Modules", "Display controls ready", "binary", "", "windows",
+         [](const Controller &c) -> QJsonValue { return c.displaysReady(); }},
+    };
+    return readings;
+}
+
+bool Controller::coreReading(const QString &id) {
+    if (!id.startsWith("app_")) return false;
+    for (const auto &reading : coreRegistry())
+        if (reading.id == id) return true;
+    return false;
+}
+
+void Controller::appendCoreReadings(QJsonArray &rows, const QSet<QString> *ids) const {
+    for (const auto &reading : coreRegistry()) {
+        if (ids && !ids->contains(reading.id)) continue;
+        auto value = reading.module.isEmpty() || moduleEnabled(reading.module)
+            ? reading.read(*this) : QJsonValue(QJsonValue::Null);
+        if (value.isUndefined() || (value.isString() && value.toString().isEmpty())) value = QJsonValue::Null;
+        rows.append(QJsonObject{{"id", reading.id}, {"source","what"}, {"group",reading.group},
+                                {"name",reading.name}, {"kind",reading.kind}, {"value",value},
+                                {"unit",reading.unit}, {"available",!value.isNull()}, {"type",0},
+                                {"recommended",false}, {"state_class",reading.kind == "number" ? "measurement" : ""}});
     }
 }
 

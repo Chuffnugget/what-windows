@@ -16,7 +16,7 @@ Item {
     readonly property bool presented: web.enabled && web.url.length > 0 && (web.overlayVisible ? overlay.visible && !web.pipMinimised : web.desktopActive ? desktop.visible : pageActive && !blocked)
     property bool toolbarShown: true
     property bool pipToolbarCollapsed: false
-    readonly property bool toolbarVisible: !web.options.autoHideToolbar || toolbarShown || !web.ready || web.loading
+    readonly property bool toolbarVisible: !web.options.autoHideToolbar || toolbarShown || !web.hasFrame
     readonly property bool pipToolbarVisible: web.pipMinimised || (toolbarVisible && !pipToolbarCollapsed)
     signal settingsRequested
 
@@ -436,7 +436,7 @@ Item {
                 objectName: "hawebBrowserContainer"
                 anchors.fill: parent
                 window: host.web.browserWindow
-                visible: host.presented && host.web.ready && !host.web.cacheBusy
+                visible: host.presented && host.web.hasFrame && !host.web.cacheBusy
                 focus: true
                 activeFocusOnTab: true
             }
@@ -444,7 +444,7 @@ Item {
             ColumnLayout {
                 anchors.centerIn: parent
                 width: Math.min(560, parent.width - 48)
-                visible: !host.web.ready || host.web.cacheBusy
+                visible: !host.web.hasFrame || host.web.cacheBusy
 
                 BusyIndicator {
                     Layout.alignment: Qt.AlignHCenter

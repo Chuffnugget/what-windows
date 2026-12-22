@@ -1,4 +1,5 @@
 #include "app/Architecture.h"
+#include "app/AppRuntime.h"
 #include "app/UiMotion.h"
 #include "app/StartupRegistration.h"
 #include "app/SettingsStore.h"
@@ -50,8 +51,8 @@ QString secureServerName() {
 }
 } // namespace
 
-Controller::Controller(const QString &dir, bool testing, QObject *parent)
-    : QObject(parent), directory(dir), testMode(testing),
+Controller::Controller(const QString &dir, bool testing, QObject *parent, ProfileMode profile)
+    : QObject(parent), directory(dir), testMode(testing), isolatedProfile(profile == ProfileMode::Isolated),
       settings(SettingsStore::profilePath(dir, testing), SettingsStore::format()),
       server((secureServerName(), this)), discovery(this) {
     settingsFlushTimer.setSingleShot(true);
@@ -110,12 +111,19 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
         settings.sync();
     }
     const auto importMessage = ConfigurationFile::applyPending(settings);
+    // Preserve the old combined Windows Update opt-in exactly once.
+    if (!settings.value("migrations/update_restart").toBool()) {
+        if (!settings.contains("sources/update_restart") && settings.value("sources/windows_updates").toBool())
+            settings.setValue("sources/update_restart", true);
+        settings.setValue("migrations/update_restart", true);
+    }
+    initialiseWizard();
     if (!DeliveryRates::validPreset(settings.value("publishingPreset").toString())) {
         const bool custom = settings.contains("publishingNormalMs") || settings.contains("publishingHighMs");
         settings.setValue("publishingPreset", custom ? QStringLiteral("custom") : QStringLiteral("realtime"));
     }
     connect(&server, &NetworkService::publishingStatsReady, this, &Controller::publishingStatsReady);
-    if (!testMode) {
+    if (!testMode && !isolatedProfile) {
         QSettings run("HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run",
                       QSettings::NativeFormat);
         // Early versions did not save the default. Preserve tray startup for
@@ -138,6 +146,13 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
     connect(homeAssistantWeb, &HomeAssistantWeb::browserChanged, this, &Controller::changed);
     connect(homeAssistantWeb, &HomeAssistantWeb::diagnostic, this, &Controller::log);
     desktop = new WhatDesktop(settings, directory, testMode, this);
+    connect(desktop, &WhatDesktop::monitorCommand, this, [this](const QVariantMap &args) {
+        if (desktop && desktop->enabled() && args.value("operation") == "ddc")
+            localDisplayCommand(args);
+    });
+    connect(desktop, &WhatDesktop::monitorStateRequested, this, [this] {
+        desktop->setDisplays(displays());
+    });
     connect(desktop, &WhatDesktop::configurationChanged, this, &Controller::scheduleSettingsFlush);
     connect(desktop, &WhatDesktop::configurationChanged, this, &Controller::changed);
     connect(desktop, &WhatDesktop::stateChanged, this, &Controller::changed);
@@ -411,7 +426,9 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
     connect(&server, &NetworkService::desktopMessage, desktopBridge, &DesktopHomeAssistant::receiveMessage);
     connect(desktopBridge, &DesktopHomeAssistant::request, &server, &NetworkService::sendDesktopRequest);
     for (const auto &s : settings.value("selected").toStringList())
-        selected.insert(s);
+        if (!AppUsage::automaticDiagnostic(s))
+            selected.insert(s);
+    initMonitors();
     if (!QSslSocket::supportsSsl())
         throw std::runtime_error(
             "TLS unavailable. Keep the bundled OpenSSL DLLs and tls plugins beside WHAT.exe.");
@@ -607,6 +624,7 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent)
 }
 
 Controller::~Controller() {
+    ++*ddcGeneration;
     // Revoke queued remote work before settings or provider shutdown can stall.
     ++*localIcueEpoch;
     ++*commandEpoch;
@@ -688,6 +706,7 @@ void Controller::setStartupEnabled(bool enabled) {
 }
 
 void Controller::refreshStartup(std::optional<bool> enabled) {
+    if (isolatedProfile) return; // Never register a bare executable for a --data-dir profile.
     if (startupBusy) {
         if (enabled)
             pendingStartup = enabled;
@@ -790,7 +809,7 @@ Controller::SelectionCounts Controller::countSelection(const QSet<QString> &ids,
     SelectionCounts counts;
     for (const auto &id : ids) {
         if (id.startsWith("app_")) {
-            ++counts.byModule["windows"];
+            ++counts.byModule[coreReading(id) ? "what" : "windows"];
             continue;
         }
         const auto row = rows.constFind(id);
@@ -912,7 +931,7 @@ QVariantMap Controller::buildInfo(int activeSelected) const {
                  "%2 matching readings in catalogue order. Entity cleanup is paused until the full selection fits.")
                   .arg(QLocale().toString(selected.size()), QLocale().toString(PublishingPolicy::maximumWireReadings))
             : QString{}},
-        {"total", catalog.size() + 8},
+        {"total", catalog.size() + 7 + coreRegistry().size()},
         {"windowsHealthy", moduleEnabled("windows") && windowsClock.isValid() &&
                                windowsClock.elapsed() < qMax(30000, sampleTimer.interval() * 3)},
         {"sources", sourceOptions().toVariantMap()},
@@ -925,7 +944,8 @@ QVariantMap Controller::buildInfo(int activeSelected) const {
         {"browserFavourites", filters.value("favourites", false).toBool()},
         {"license", settings.value("license", "unknown")},
         {"startup", startupActive},
-        {"startupAvailable", StartupRegistration::supported()},
+        {"startupAvailable", !isolatedProfile && StartupRegistration::supported()},
+        {"isolatedProfile", isolatedProfile},
         {"startupBusy", startupBusy},
         {"startMinimised", settings.value("start_minimised", false).toBool()},
         {"icueDirectEnabled", settings.value("modules/icue/direct", true).toBool()},
@@ -933,6 +953,23 @@ QVariantMap Controller::buildInfo(int activeSelected) const {
         {"icueAutomationControl", settings.value("modules/icue/automationControl", false).toBool()},
         {"icueAutomationStatus", automationData["status"].toString()},
         {"icueAutomationTelemetryStatus", automationData["telemetry_status"].toString()},
+        {"obsEnabled", moduleEnabled("obs")},
+        {"obsConnected", moduleEnabled("obs") && obsData["connected"].toBool()},
+        {"obsStatus", obsData["status"].toString()},
+        {"obsPort", settings.value("modules/obs/port",4455).toInt()},
+        {"obsHasPassword", settings.contains("modules/obs/password")},
+        {"obsPollMs", settings.value("modules/obs/poll_ms",2000).toInt()},
+        {"networkEnabled", moduleEnabled("network")},
+        {"networkConnected", networkHealthy()},
+        {"networkStatus", networkClock.isValid() && !networkSampleFresh()
+                              ? tr("Network readings have stopped updating.") : networkData["status"].toString()},
+        {"networkPollMs", settings.value("modules/network/poll_ms",10000).toInt()},
+        {"networkAdapter", networkSampleFresh() ? networkData["adapter"].toString() : QString{}},
+        {"networkAddress", networkData["address"].toString()},
+        {"networkGateway", networkData["gateway"].toString()},
+        {"networkDns", networkData["dns"].toString()},
+        {"networkResult", probeData["status"].toString()},
+        {"networkBusy", probeBusy},
         {"coretempEnabled", moduleEnabled("coretemp")},
         {"coretempConnected", coretempHealthy()},
         {"coretempStatus",
@@ -989,10 +1026,12 @@ QVariantList Controller::sensors() const {
     QVariantList result;
     for (const auto &value : allReadings()) {
         auto row = value.toObject().toVariantMap();
-        row["enabled"] = selected.contains(row["id"].toString());
+        const bool diagnostic = AppUsage::automaticDiagnostic(row["id"].toString());
+        if (diagnostic) row["automaticDiagnostic"] = true;
+        row["enabled"] = diagnostic || selected.contains(row["id"].toString());
         const auto policy = publishingPolicies[row["id"].toString()].toObject().toVariantMap();
-        row["shareScope"] = row["enabled"].toBool() ? policy.value("scope", 1).toInt() : 0;
-        row["highFrequency"] = policy.value("high", false);
+        row["shareScope"] = diagnostic ? 3 : row["enabled"].toBool() ? policy.value("scope", 1).toInt() : 0;
+        row["highFrequency"] = !diagnostic && policy.value("high", false).toBool();
         row["decimals"] = policy.value("decimals", -1);
         row["favourite"] = favourites.contains(row["id"].toString());
         result.append(row);
@@ -1124,6 +1163,8 @@ void Controller::saveReadingSelection() {
 }
 
 void Controller::persistSelection(bool sharingChanged) {
+    // Precision and fast-mode edits change browser rows without advancing snapshotEpoch.
+    ++browserPublishingRevision;
     networkPrunePending = !missingNetworkReadings.isEmpty();
     if (sharingChanged) {
         saveReadingSelection();
@@ -1147,7 +1188,7 @@ void Controller::setSensorFast(const QString &id, bool enabled) {
 }
 
 void Controller::setSensorPublishing(const QString &id, int scope, bool high, int decimals) {
-    if (scope < 0 || scope > 3 || decimals < -1 || decimals > 6)
+    if (AppUsage::automaticDiagnostic(id) || scope < 0 || scope > 3 || decimals < -1 || decimals > 6)
         return;
     const QSet<QString> requested{id};
     if (!catalog.contains(id) && allReadings(&requested).isEmpty())
@@ -1194,6 +1235,7 @@ bool Controller::setPublishingPreset(const QString &preset, int normalMs, int hi
 }
 
 QVariantMap Controller::sensorDelivery(const QString &id) const {
+    if (AppUsage::automaticDiagnostic(id)) return {};
     auto row = catalog.value(id);
     if (row.isEmpty() && id.startsWith("app_")) {
         const QSet<QString> wanted{id};
@@ -1239,7 +1281,7 @@ bool Controller::setSensorDelivery(const QString &id, int intervalMs, double thr
 }
 
 void Controller::setSensorEnabled(const QString &id, bool enabled) {
-    if (id.isEmpty() || id.size() > 512)
+    if (id.isEmpty() || id.size() > 512 || AppUsage::automaticDiagnostic(id))
         return;
     if (enabled) {
         // Ignore a click from an old browser row after its adapter was retired.
@@ -1261,6 +1303,7 @@ void Controller::selectSensors(const QString &mode) {
         const auto r = value.toObject();
         if (mode == "all" || (mode == "recommended" && r["recommended"].toBool())) {
             const auto id = r["id"].toString();
+            if (AppUsage::automaticDiagnostic(id)) continue;
             selected.insert(id);
             restoreSharingScope(id);
         }
@@ -1450,7 +1493,7 @@ void Controller::prepareDiagnosticReport() {
     const auto versions = captureDiagnosticVersions();
     const auto selected = this->selected;
     QSet<QString> enabledSources;
-    for (auto source : {"windows", "hwinfo", "icue", "beacn", "voicemeeter", "coretemp", "flux", "nvidia", "wallpaper", "custom"})
+    for (auto source : {"what", "windows", "hwinfo", "icue", "beacn", "voicemeeter", "obs", "network", "coretemp", "flux", "nvidia", "wallpaper", "custom"})
         if (moduleEnabled(source))
             enabledSources.insert(source);
     const bool directEnabled = icueDirectEnabled(), automationEnabled = icueAutomationEnabled();
@@ -1681,6 +1724,12 @@ std::function<QString()> Controller::captureDiagnostics(bool includeVersions) co
                                {"status", status},
                                {"worker busy", hwinfoJob.isRunning()},
                                {"last sample age (s)", ageSeconds}}},
+        {"obs", module("obs", obsData, false, obsClock)},
+        {"network", module("network",
+                           networkClock.isValid() && !networkSampleFresh()
+                               ? QJsonObject{{"connected", false}, {"status", "Network readings have stopped updating."}}
+                               : networkData,
+                           networkJob.isRunning(), networkClock)},
         {"coretemp", module("coretemp", coretempData, coretempJob.isRunning(), coretempClock)},
         {"flux", QJsonObject{{"enabled", moduleEnabled("flux")}, {"listening", fluxReceiver.isListening()},
                              {"connected", fluxConnected()}, {"status", fluxStatus()},
@@ -1720,6 +1769,10 @@ std::function<QString()> Controller::captureDiagnostics(bool includeVersions) co
     win["slow collector busy"] = slowJob.isRunning();
     win["slow sample age (s)"] = lastSample(windowsSlowClock);
     win["displays"] = QJsonObject{{"enabled", displaysEnabled()},
+                                  {"ddc", ddcEnabled()},
+                                  {"ddc ready", ddcReady() && !ddcValues.isEmpty()},
+                                  {"ddc control", settings.value("controls/ddc", false).toBool()},
+                                  {"ddc cloud", settings.value("modules/windows/ddc_cloud", false).toBool()},
                                   {"status", displayInfo["status"]},
                                   {"worker busy", displayJob.isRunning()},
                                   {"monitors", displayInfo["monitors"].toArray().size()}};
@@ -1822,7 +1875,7 @@ std::function<QString()> Controller::captureDiagnostics(bool includeVersions) co
                          "Disabled modules do not publish. Modules use the common transport above.\n";
         const QMap<QString, QString> names{{"windows", "Windows"},
                                            {"hwinfo", "HWiNFO"},
-                                           {"coretemp", "Core Temp"},
+                                           {"what", "WHAT"}, {"obs", "OBS Studio"}, {"network", "PC connectivity"}, {"coretemp", "Core Temp"},
                                            {"flux", "f.lux"},
                                            {"nvidia", "NVIDIA NVML"},
                                            {"icue", "iCUE RGB and Automation"},
@@ -1891,7 +1944,7 @@ std::function<QJsonObject()> Controller::captureSnapshot() const {
     const auto buildReadings = captureReadings(&selected);
     const auto selectedIds = selected;
     QSet<QString> enabledSources;
-    for (auto source : {"windows", "hwinfo", "nvidia", "coretemp", "flux", "beacn", "voicemeeter", "custom"})
+    for (auto source : {"what", "windows", "hwinfo", "nvidia", "obs", "network", "coretemp", "flux", "beacn", "voicemeeter", "custom"})
         if (moduleEnabled(source))
             enabledSources.insert(source);
     const bool direct = icueDirectEnabled(), automation = icueAutomationEnabled();

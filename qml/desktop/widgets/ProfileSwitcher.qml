@@ -7,9 +7,10 @@ Column {
     property var board: null
     property var profiles: backendManager.profileNames
     property string current: backendManager.loadSetting("profile.current", "default")
-    spacing: Theme.spaceS
+    spacing: height < 102 ? Theme.spaceXs : Theme.spaceS
     Text {
         width: parent.width
+        visible: root.height >= 102
         text: qsTr("Active profile")
         textFormat: Text.PlainText
         color: Theme.secondary
@@ -20,7 +21,7 @@ Column {
         width: parent.width
         model: root.profiles
         currentIndex: root.profiles.indexOf(root.current)
-        Accessible.name: qsTr("Desktop profile")
+        Accessible.name: qsTr("Desktop profile · %1").arg(root.current)
         onActivated: index => {
             if (root.board && root.board.flushAutoSave())
                 backendManager.saveSetting("profile.current", root.profiles[index]);

@@ -5,11 +5,13 @@ import QtQuick.Layouts
 import "../controls"
 import "LovelaceLayout.js" as Engine
 import "Editor.js" as Editor
+import "Community.js" as Community
 
 Item {
     id: dashboard
     objectName: "lovelaceDashboard"
     required property var document
+    property var expandedViews: null
     required property var board
     required property string installationId
     required property bool live
@@ -18,17 +20,22 @@ Item {
     property int viewIndex: 0
     signal editCard(var path)
 
-    readonly property var views: Engine.array(document?.views)
+    readonly property var homes: board?.homes || []
+    readonly property int homeIndex: installationId ? homes.findIndex(site => site.id === installationId) : -1
+    readonly property var views: expandedViews ? Engine.array(expandedViews)
+        : (document?.decluttering_templates || document?.streamline_templates)
+        && typeof backendManager !== "undefined" ? Engine.array(backendManager.lovelaceViews(document))
+                                                 : Engine.array(document?.views)
     readonly property var view: permitted(viewIndex) &&
         (linkedPath === null ? tabVisible(viewIndex) : linkedPath === viewPath(viewIndex)) ? views[viewIndex] : null
     readonly property var path: ["views", viewIndex]
     readonly property string mode: {
         if (view?.panel === true) return "panel";
-        if (view?.type) return String(view.type);
+        if (view?.type) return Community.layout(view.type) || String(view.type);
         return view?.sections?.length ? "sections" : "masonry";
     }
     readonly property bool sections: mode === "sections" && !!view?.sections?.length
-    readonly property bool supported: ["masonry", "sidebar", "panel", "sections"].includes(mode)
+    readonly property bool supported: ["masonry", "sidebar", "panel", "sections", "horizontal-layout", "vertical-layout", "grid-layout"].includes(mode)
     readonly property bool subview: view?.subview === true
     readonly property string basePath: Editor.dashboardPath(dashboardPath, document)
     property var history: []
@@ -211,6 +218,25 @@ Item {
                 Accessible.name: qsTr("Scroll views right")
                 onClicked: strip.contentX = Math.min(strip.contentWidth - strip.width, strip.contentX + strip.width * 0.8)
             }
+            Text {
+                objectName: "lovelaceDashboardHome"
+                readonly property string home: dashboard.homes[dashboard.homeIndex]?.displayName || qsTr("Unpaired home")
+                text: Theme.homeTag(home, dashboard.homeIndex + 1)
+                visible: !!dashboard.installationId && (dashboard.homes.length > 1 || dashboard.homeIndex < 0)
+                Layout.maximumWidth: dashboard.width * 0.24
+                Layout.minimumWidth: Math.min(implicitWidth, 52)
+                font.family: Theme.fontFamily
+                font.pixelSize: Theme.fontBody
+                font.weight: Font.DemiBold
+                color: Theme.secondary
+                textFormat: Text.PlainText
+                elide: Text.ElideRight
+                Accessible.name: qsTr("Dashboard home · %1").arg(home)
+                ToolTip.text: home
+                ToolTip.visible: sourceHover.hovered
+                ToolTip.delay: Theme.toolTipDelay
+                HoverHandler { id: sourceHover }
+            }
         }
         Text {
             Layout.fillWidth: true
@@ -239,8 +265,9 @@ Item {
                 ViewGroup { mode: "header" }
                 ViewGroup { mode: "badges" }
                 ViewGroup {
+                    objectName: "lovelaceViewContent"
                     mode: dashboard.sections ? "sections" :
-                        ["panel", "sidebar"].includes(dashboard.mode) ? dashboard.mode : "masonry"
+                        dashboard.supported && dashboard.mode !== "sections" ? dashboard.mode : "masonry"
                 }
                 ViewGroup { mode: "footer" }
             }

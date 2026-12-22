@@ -68,8 +68,28 @@ void Controller::initialiseInstallations() {
         settings.setValue("connections/installations", entries);
         scheduleSettingsFlush();
     }
-    for (const auto &value : settings.value("connections/installations").toList()) {
-        const auto row = QJsonObject::fromVariantMap(value.toMap());
+    auto savedHomes = settings.value("connections/installations").toList();
+    bool recovered = false;
+    for (auto &value : savedHomes) {
+        auto row = QJsonObject::fromVariantMap(value.toMap());
+        const auto key = credentialKey(row["id"].toString());
+        auto credentials = settings.value(key).toMap();
+        const auto fallback = credentials.take("transportFallback").toString();
+        if (!fallback.isEmpty()) {
+            // Only the transport was tentative. Never restore old permissions,
+            // tokens, addresses or broker secrets from a pre-edit snapshot.
+            auto previous = row;
+            previous["type"] = fallback;
+            if (row["enabled"].toBool() && InstallationConfig::validate(previous).isEmpty()) {
+                row = previous;
+                value = row.toVariantMap();
+                recovered = true;
+                log(tr("Interrupted connection change. Restored %1 for %2.")
+                        .arg(fallback == "mqtt" ? "MQTT" : "Home Assistant API", row["name"].toString()));
+            }
+            settings.setValue(key, credentials);
+            scheduleSettingsFlush();
+        }
         if (InstallationConfig::validate(row).isEmpty() &&
             !settings.contains(credentialKey(row["id"].toString()))) {
             settings.setValue(credentialKey(row["id"].toString()),
@@ -77,12 +97,27 @@ void Controller::initialiseInstallations() {
             scheduleSettingsFlush();
         }
     }
+    if (recovered)
+        settings.setValue("connections/installations", savedHomes);
     connect(&server, &NetworkService::installationState, this, [this](const QString &id, QVariantMap state) {
         bool present = false;
         for (const auto &value : settings.value("connections/installations").toList())
             present |= value.toMap().value("id").toString() == id;
         if (!present || installationStates.value(id) == state)
             return;
+        if (!state.value("switching").toBool() && state.value("clients").toInt() > 0) {
+            const auto key = credentialKey(id);
+            auto credentials = settings.value(key).toMap();
+            const auto fallback = credentials.value("transportFallback").toString();
+            // A queued state or the candidate's authentication is insufficient.
+            // The network worker records activation against the current identity.
+            if (!fallback.isEmpty() && fallback != state.value("activeType").toString() &&
+                server.verifiedTransport(id) == state.value("activeType").toString()) {
+                credentials.remove("transportFallback");
+                settings.setValue(key, credentials);
+                scheduleSettingsFlush();
+            }
+        }
         auto previous = installationStates.value(id);
         installationStates[id] = state;
         if (previous.value("clients") != state.value("clients") || previous.value("feedback") != state.value("feedback"))
@@ -270,6 +305,8 @@ void Controller::applyInstallations() {
             if (!validation.isEmpty())
                 throw std::runtime_error("Invalid installation configuration");
             const auto credentials = settings.value(credentialKey(id)).toMap();
+            if (credentials.contains("transportFallback"))
+                definition["transportFallback"] = credentials.value("transportFallback").toString();
             definition["token"] =
                 QString::fromLatin1(unprotectSecret(credentials.value("token").toByteArray()));
             auto mqtt = definition["mqtt"].toObject();
@@ -299,6 +336,29 @@ void Controller::applyInstallations() {
     emit installationConfigurationChanged();
     emit installationsChanged();
     emit changed();
+}
+
+QString Controller::routeChangeNotice(const QString &id, bool allowLan, const QString &url) const {
+    if (id.isEmpty()) return {};
+    for (const auto &entry : settings.value("connections/installations").toList()) {
+        const auto home = entry.toMap();
+        if (home.value("id").toString() != id) continue;
+        const bool hadEndpoint = !home.value("url").toString().trimmed().isEmpty();
+        if (!hadEndpoint && firstRunWizard && !settings.value("service_enabled", true).toBool())
+            return {};
+        if (!allowLan && home.value("allowLan", true).toBool() && !url.trimmed().isEmpty())
+            return tr("Cloud only disconnects LAN immediately. If this PC is already paired, first save LAN and cloud "
+                      "while connected and verify remote access in Home Assistant. To switch immediately, "
+                      "reconfigure the existing WHAT entry in Home Assistant using WHAT API, the same pairing "
+                      "details and a blank PC address.");
+        // Saving dual routes does not teach a blank-host HA entry a LAN
+        // address. Require consent even after the intermediate dual save.
+        if (allowLan && hadEndpoint && url.trimmed().isEmpty())
+            return tr("LAN only removes the cloud address immediately. Verify that a direct connection works "
+                      "first. If this PC was paired without an address, reconfigure the existing WHAT entry "
+                      "in Home Assistant with this PC’s address and port before switching.");
+    }
+    return {};
 }
 
 bool Controller::saveInstallation(const QVariantMap &input, const QString &password, bool clearPassword) {
@@ -342,6 +402,22 @@ bool Controller::saveInstallation(const QVariantMap &input, const QString &passw
         installationFailure = "Windows could not protect the installation credentials. Nothing was saved.";
         emit installationsChanged();
         return false;
+    }
+    // Persist the retained transport in the same local settings transaction
+    // as the edit. It must never appear in a portable backup or fresh pairing.
+    auto fallback = server.verifiedTransport(id);
+    if (fallback.isEmpty())
+        fallback = credentials.value("transportFallback").toString();
+    credentials.remove("transportFallback");
+    if (index >= 0 && definition["enabled"].toBool() && !fallback.isEmpty() && fallback != definition["type"].toString()) {
+        auto previous = definition;
+        previous["type"] = fallback;
+        if (!InstallationConfig::validate(previous).isEmpty()) {
+            installationFailure = tr("Keep the current broker configured until the new connection is verified.");
+            emit installationsChanged();
+            return false;
+        }
+        credentials["transportFallback"] = fallback;
     }
     if (index < 0)
         values.append(definition.toVariantMap());
@@ -442,6 +518,7 @@ bool Controller::rotateInstallationToken(const QString &id) {
     // and leave every other installation's pairing untouched.
     const auto key = credentialKey(id);
     auto credentials = settings.value(key).toMap();
+    credentials.remove("transportFallback");
     try {
         credentials["token"] = protectSecret(newPairingToken().toLatin1());
     } catch (const std::exception &) {
@@ -463,6 +540,7 @@ void Controller::rotateToken() {
         for (const auto &value : settings.value("connections/installations").toList()) {
             const auto key = credentialKey(value.toMap().value("id").toString());
             auto credentials = settings.value(key).toMap();
+            credentials.remove("transportFallback");
             credentials["token"] = protectSecret(newPairingToken().toLatin1());
             replacements[key] = credentials;
         }

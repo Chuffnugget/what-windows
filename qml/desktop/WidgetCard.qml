@@ -15,13 +15,14 @@ Item {
     property bool iconOnly: false
     property string shortcutLabel: title
     Behavior on width {
-        enabled: card.autoWidth && card._spawnStarted && !card.exitRequested
+        enabled: Theme.menuAnimations && card.autoWidth && card._spawnStarted && !card.exitRequested
         NumberAnimation { duration: 220; easing.type: Easing.InOutCubic }
     }
     signal activated
     activeFocusOnTab: compactNavigation
     Accessible.role: compactNavigation ? Accessible.Button : Accessible.Pane
-    Accessible.name: compactNavigation ? shortcutLabel : title
+    Accessible.name: compactNavigation ? shortcutLabel : [title, sourceLabel].filter(Boolean).join(" · ")
+    readonly property string fullLabel: [title, sourceLabel, homeLabel !== sourceLabel ? homeLabel : ""].filter(Boolean).join(" · ")
     ToolTip.text: shortcutLabel
     ToolTip.visible: iconOnly && hovered && !dragHandler.active
     ToolTip.delay: Theme.toolTipDelay
@@ -93,6 +94,9 @@ Item {
     property string title: "Widget"
     property string caption: ""
     property string homeLabel: ""
+    property string sourceLabel: homeLabel
+    property bool showSource: !!sourceLabel
+    property int sourceIndex: 0
     property string iconName: ""
     property color iconColor: accent
 
@@ -132,8 +136,8 @@ Item {
     property real viewZoom: 1.0
     readonly property real outlineWidth: px1 / Math.max(0.001, viewZoom * scale)
 
-    property real cornerRadius: Theme.cornerRadius
-    property int headerHeight: compactNavigation ? 0 : 38
+    property real cornerRadius: Theme.cardRadius
+    property int headerHeight: compactNavigation ? 0 : Theme.cardHeader
     property int minimumCardHeight: 180
     readonly property real minExpandedHeight: compactNavigation ? 44 : Math.min(minimumCardHeight, headerHeight + 140)
 
@@ -144,7 +148,7 @@ Item {
     property color textColor: Theme.ink
     property color accent: Theme.accent
 
-    property color borderBase: Theme.separator
+    property color borderBase: editable ? Theme.outlineStrong : Theme.cardEdge
     property color borderHover: Theme.outline
     property color borderActive: accent
     property color borderPick: Theme.accent
@@ -199,7 +203,7 @@ Item {
     function _applyCollapsedState(animated) {
         const targetH = compactNavigation ? 44 : card.collapsed ? card.headerHeight : Math.max(card.expandedHeight, card.minExpandedHeight);
 
-        if (animated) {
+        if (animated && Theme.menuAnimations) {
             collapseAnim.stop();
             collapseAnim.to = targetH;
             collapseAnim.restart();
@@ -242,9 +246,10 @@ Item {
         // Preserve a screen-pixel stroke through fractional board transforms.
         antialiasing: true
         border.pixelAligned: false
-        border.width: card.outlineWidth
+        border.width: card.outlineWidth * (card.activeChrome && card.editable ? Theme.focusStroke : 1)
         border.color: card.pickMode ? (card._pickHover ? Theme.accentHover : card.borderPick) : card.placementConfirmed ? Theme.placement : card.activeChrome ? card.borderActive : card.hovered ? card.borderHover : card.borderBase
         Behavior on border.color {
+            enabled: Theme.menuAnimations
             ColorAnimation {
                 duration: 140
             }
@@ -271,7 +276,7 @@ Item {
             antialiasing: true
             z: 10
 
-            color: card.selected ? Theme.selected : Theme.surface
+            color: card.editable ? Theme.editSurface : card.selected ? Theme.selected : Theme.surface
 
             Rectangle {
                 anchors.left: parent.left
@@ -288,8 +293,9 @@ Item {
                 anchors.bottom: parent.bottom
                 height: card.px1
                 color: Theme.separator
-                opacity: card.collapsed || card.homeLabel ? 0 : 1
+                opacity: card.editable && !card.collapsed ? 1 : 0
                 Behavior on opacity {
+                    enabled: Theme.menuAnimations
                     NumberAnimation {
                         duration: 120
                     }
@@ -297,25 +303,16 @@ Item {
             }
         }
 
-        Rectangle {
-            anchors.centerIn: headerIcon
-            width: 26
-            height: width
-            radius: 7
-            visible: headerIcon.visible
-            color: Theme.wash(card.iconColor)
-            z: 11
-        }
         Glyph {
             id: headerIcon
             objectName: "widgetHeaderIcon"
             visible: !card.compactNavigation && card.iconName.length > 0
             name: card.iconName
             ink: card.iconColor
-            width: 18
-            height: 18
+            width: Theme.cardGlyph
+            height: width
             anchors.left: parent.left
-            anchors.leftMargin: 14
+            anchors.leftMargin: Theme.cardInset
             anchors.verticalCenter: header.verticalCenter
             z: 12
         }
@@ -326,29 +323,31 @@ Item {
             text: card.title
             textFormat: Text.PlainText
             color: card.textColor
-            font.pixelSize: Theme.fontBody
+            font.pixelSize: Math.min(Theme.fontCard, 18)
             font.weight: Font.DemiBold
+            objectName: "widgetTitle"
             elide: Text.ElideRight
             anchors.left: parent.left
-            anchors.leftMargin: headerIcon.visible ? 42 : 12
+            anchors.leftMargin: headerIcon.visible ? Theme.cardInset + Theme.cardGlyph + Theme.spaceS : Theme.cardInset
             anchors.right: parent.right
-            anchors.rightMargin: (parent.width - menuBtn.x) + 10 + (headerHome.visible ? headerHome.width + Theme.spaceM : 0)
+            anchors.rightMargin: (parent.width - menuBtn.x) + Theme.spaceXs + (headerHome.visible ? headerHome.width + Theme.spaceS : 0)
             anchors.verticalCenter: header.verticalCenter
             z: 12
         }
 
         Text {
             id: headerHome
-            visible: !!text && !card.compactNavigation
-            text: card.homeLabel
+            objectName: "widgetSource"
+            visible: card.showSource && !!text && !card.compactNavigation
+            text: Theme.homeTag(card.sourceLabel, card.sourceIndex)
             textFormat: Text.PlainText
             color: Theme.muted
             font.family: Theme.fontFamily
             font.pixelSize: Theme.fontSmall
-            width: Math.min(implicitWidth, card.width * 0.28)
+            width: Math.min(implicitWidth, card.width * 0.34)
             elide: Text.ElideRight
             anchors.right: parent.right
-            anchors.rightMargin: parent.width - menuBtn.x + 10
+            anchors.rightMargin: parent.width - menuBtn.x + Theme.spaceXs
             anchors.verticalCenter: header.verticalCenter
             z: 12
         }
@@ -375,12 +374,12 @@ Item {
             anchors.left: parent.left
             anchors.right: parent.right
             anchors.top: parent.top
-            anchors.topMargin: card.compactNavigation ? 0 : card.headerHeight + Theme.spaceS
+            anchors.topMargin: card.compactNavigation ? 0 : card.headerHeight + Theme.spaceXs
                 + (captionLabel.visible ? captionLabel.implicitHeight + Theme.spaceXs : 0)
             anchors.bottom: parent.bottom
             anchors.leftMargin: 12
             anchors.rightMargin: card.compactNavigation && !card.iconOnly ? 42 : 12
-            anchors.bottomMargin: card.compactNavigation ? 0 : Theme.spaceM
+            anchors.bottomMargin: card.compactNavigation ? 0 : Theme.cardBottom
             clip: true
             z: 5
             visible: card.compactNavigation || !card.collapsed
@@ -400,10 +399,10 @@ Item {
         glyph: "more"
         opacity: card.iconOnly ? 0 : 1
         visible: opacity > 0
-        Behavior on opacity { NumberAnimation { duration: 120 } }
+        Behavior on opacity { enabled: Theme.menuAnimations; NumberAnimation { duration: 120 } }
         enabled: !card.exitRequested && !card.pickMode && !card.iconOnly
-        Accessible.name: qsTr("Widget menu")
-        ToolTip.text: qsTr("Widget menu")
+        Accessible.name: qsTr("Widget menu · %1").arg(card.fullLabel)
+        ToolTip.text: Accessible.name
         onClicked: {
             card.selectedRequested();
             widgetContext.openAbove(menuBtn, card.menuHost);
@@ -419,6 +418,11 @@ Item {
         height: card.compactNavigation ? card.height : header.height
         z: 30
 
+        HoverHandler { id: titleHover }
+        ToolTip.visible: titleHover.hovered && !dragHandler.active && !card.compactNavigation
+                         && (!!card.sourceLabel || titleText.truncated)
+        ToolTip.text: card.fullLabel
+        ToolTip.delay: Theme.toolTipDelay
         // Focus only when clicking header (NOT the whole card, so widget content remains clickable)
         TapHandler {
             acceptedButtons: Qt.LeftButton
@@ -471,8 +475,8 @@ Item {
         id: grip
         anchors.rightMargin: 8
         objectName: "resizeHandle"
-        width: 26
-        height: 26
+        width: Theme.resizeGrip
+        height: Theme.resizeGrip
         anchors.right: parent.right
         anchors.bottom: parent.bottom
         z: 50
@@ -568,6 +572,11 @@ Item {
             return;
         _exitStarted = true;
         spawnAnim.stop();
+        if (!Theme.menuAnimations || !visible) {
+            opacity = 0;
+            Qt.callLater(card.exitFinished);
+            return;
+        }
         exitAnim.restart();
     }
 

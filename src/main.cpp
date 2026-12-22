@@ -10,6 +10,7 @@
 #include "app/WindowFrame.h"
 #include "updater/UpdateManager.h"
 #include "modules/haweb/HomeAssistantWeb.h"
+#include "modules/desktop/DesktopDocuments.h"
 #include <windows.h>
 #include <cstdio>
 #include <memory>
@@ -56,6 +57,7 @@ static bool acquireDevelopmentProfile(QLockFile &lock, qint64 owner, const QStri
 }
 
 int main(int argc, char **argv) {
+    if (const int result = DesktopDocuments::runHelper(argc, argv); result >= 0) return result;
     const auto stderrHandle = GetStdHandle(STD_ERROR_HANDLE);
     if ((!stderrHandle || stderrHandle == INVALID_HANDLE_VALUE) && AttachConsole(ATTACH_PARENT_PROCESS)) {
         FILE *stream;
@@ -79,7 +81,7 @@ int main(int argc, char **argv) {
     args.addOption({"test-mode", "Bind loopback only; disable discovery and startup changes"});
     args.addOption({"quit-after", "Exit after N seconds (test mode only)", "seconds"});
     args.addOption({"render-preview", "Save the GUI preview and exit (test mode only)", "path"});
-    args.addOption({"preview-page", "Page to render: 0-3 first four pages, 4 setup, 5 startup notice, 6 Specs, 7 Modules, 8 About (test mode only)", "index", "0"});
+    args.addOption({"preview-page", "Page to render: 0-3 first four pages, 4 setup, 5 startup notice, 6 Specs, 7 Modules, 8 About, 10 Wizard (test mode only)", "index", "0"});
     args.addOption({"restart-after", "Wait for the previous WHAT process to exit", "pid"});
     args.addOption({"restart-approval", "Wait for the previous WHAT process to approve restart", "token"});
     args.addOption({"toast-activated", "Started by Windows notification activation"});
@@ -139,7 +141,10 @@ int main(int argc, char **argv) {
         SetEnvironmentVariableW(L"WHAT_DIAGNOSTICS_DIR", reinterpret_cast<LPCWSTR>(diagnosticPath.utf16()));
         qputenv("WHAT_DIAGNOSTICS_VERSION", app.applicationVersion().toUtf8());
         LocalDiagnostics localDiagnostics(directory + "/diagnostics");
-        Controller controller(directory, args.isSet("test-mode"));
+        const bool testing = args.isSet("test-mode");
+        Controller controller(directory, testing, nullptr,
+                              args.isSet("data-dir") && !testing ? Controller::ProfileMode::Isolated
+                                                                 : Controller::ProfileMode::Standard);
         if (!packageFamily().isEmpty())
             controller.richNotifications->prepareActivation();
         QObject::connect(&controller, &Controller::activityRecorded, &app,
@@ -163,7 +168,7 @@ int main(int argc, char **argv) {
         QObject::connect(&controller, &Controller::diagnosticSettingsChanged, &diagnosticContext, syncDiagnostics);
         QObject::connect(&diagnosticTimer, &QTimer::timeout, &app, [&] {
             QJsonObject modules;
-            for (const auto *name : {"windows", "hwinfo", "coretemp", "flux", "icue", "nvidia", "beacn", "voicemeeter", "wallpaper"})
+            for (const auto *name : {"windows", "hwinfo", "obs", "network", "coretemp", "flux", "icue", "nvidia", "beacn", "voicemeeter", "wallpaper"})
                 modules[name] = controller.moduleEnabled(name);
             QJsonObject versions;
             const auto beacn = controller.beacnState();
@@ -412,7 +417,10 @@ int main(int argc, char **argv) {
         syncNoticeLogo();
         QObject::connect(&controller, &Controller::uiChanged, startupNotice.get(), syncNoticeLogo);
         if (!args.isSet("test-mode")) {
-            if (args.isSet("toast-activated") || !controller.uiInfo()["startMinimised"].toBool() ||
+            const bool showWizard = !args.isSet("toast-activated") &&
+                                    controller.wizardState().value("showOnLaunch").toBool();
+            if (showWizard) window->setProperty("previewPage", 10);
+            if (showWizard || args.isSet("toast-activated") || !controller.uiInfo()["startMinimised"].toBool() ||
                 !QSystemTrayIcon::isSystemTrayAvailable())
                 open();
             else if (controller.uiInfo()["startupNotice"].toBool())
@@ -426,6 +434,8 @@ int main(int argc, char **argv) {
         }
         if (args.isSet("test-mode") && args.isSet("render-preview")) {
             window->setProperty("previewPage", qBound(0, args.value("preview-page").toInt(), 3));
+            if (args.value("preview-page") == "10")
+                window->setProperty("previewPage", 10);
             if (args.value("preview-page") == "8")
                 window->setProperty("previewPage", 6);
             if (args.value("preview-page") == "7")

@@ -9,27 +9,18 @@ MillisInput {
     required property var controller
     required property string moduleKey
     objectName: moduleKey + "Polling"
-    property int pendingValue: value
-    readonly property int storedValue: moduleKey === "coretemp"
-        ? controller.info.coretempPollMs
+    readonly property int storedValue: ["coretemp", "obs", "network"].includes(moduleKey)
+        ? controller.info[moduleKey + "PollMs"]
         : moduleKey === "nvidia"
         ? controller.info.nvidiaPollMs
         : moduleKey === "hwinfo"
         ? controller.info.hwinfoCheckMs
         : controller.info.sampleSeconds * 1000
     Component.onCompleted: value = storedValue
-    onStoredValueChanged: if (!activeFocus && !pollingSave.running)
+    onStoredValueChanged: if (!activeFocus)
         value = storedValue
 
-    onValueModified: {
-        pendingValue = value;
-        pollingSave.restart();
-    }
-
-    Timer {
-        id: pollingSave
-
-        interval: 500
-        onTriggered: controller.setPollingInterval(polling.moduleKey, polling.pendingValue)
-    }
+    // The Wizard unloads its editors on navigation. Hand off every committed
+    // edit immediately and let the controller coalesce disk writes.
+    onValueModified: controller.setPollingInterval(moduleKey, value)
 }

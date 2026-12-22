@@ -14,7 +14,7 @@ ModuleCard {
     moduleKey: "windows"
     heading: "Windows"
     summary: "System sensors and optional personal data"
-    keywords: "windows security defender antivirus firewall updates display displays topology layout primary mirror extend disconnect system storage disk memory audio network power polling interval user session idle lock remote control reboot shutdown hibernate monitor sleep url web browser plans foreground application window titles privacy microphone camera bluetooth ble printers virtual desktop location signal levels events errors messages media track album art notifications contents speech tts speak announcements replies actions shell powershell pwsh cmd wsl command commands named saved yaml terminal output stream debugging debug"
+    keywords: "windows security defender antivirus firewall updates display displays topology layout primary mirror extend disconnect brightness contrast input source hdmi displayport DDC/CI system storage disk memory audio network power polling interval user session idle lock remote control reboot shutdown hibernate monitor sleep url web browser plans foreground application window titles privacy microphone camera bluetooth ble printers virtual desktop location signal levels events errors messages media track album art notifications contents speech tts speak announcements replies actions shell powershell pwsh cmd wsl command commands named saved yaml terminal output stream debugging debug"
 
     RowLayout {
         Layout.fillWidth: true
@@ -125,8 +125,16 @@ ModuleCard {
             {
                 "key": "windows_updates",
                 "title": "Windows Updates",
-                "detail": "Pending updates and restart requirement",
+                "detail": "Pending updates in the cached catalogue",
                 "help": "Reads the cached Windows Update catalogue every 15 minutes. WHAT does not search online, download or install updates. Windows must have completed its own update scan first.",
+                "settings": "windowsupdate",
+                "settingsTitle": "Update"
+            },
+            {
+                "key": "update_restart",
+                "title": "Windows Update restart status",
+                "detail": "Restart required, checked every minute",
+                "help": "Reads Windows Update’s restart flag independently of the cached update count. Look for Restart Required in the Sensor Browser to choose where to share it. This never restarts your PC.",
                 "settings": "windowsupdate",
                 "settingsTitle": "Update"
             },
@@ -280,13 +288,22 @@ ModuleCard {
     }
 
     ModuleSection {
+        id: displaysSection
+        objectName: "displaysModule"
         searchContext: "windows"
         title: "Displays"
-        detail: "Extend, mirror, disconnect and restore named monitor layouts"
-        keywords: "display primary topology layout monitor"
+        detail: qsTr("Monitor brightness, input sources and display layouts")
+        keywords: "display primary topology extend mirror disconnect layout monitor brightness contrast input source hdmi displayport DDC/CI"
         query: windowsSettings.query
         active: controller.displays.enabled === true
         onToggled: enabled => controller.setDisplaysEnabled(enabled)
+
+        Loader {
+            Layout.fillWidth: true
+            visible: active
+            active: displaysSection.contentExpanded
+            sourceComponent: MonitorSettings { controller: windowsSettings.controller }
+        }
 
         PermissionOption {
             help: "Allow paired Home Assistant clients to enable, disable, mirror and rearrange monitors. Local controls remain available separately."
@@ -296,7 +313,7 @@ ModuleCard {
         }
 
         HintLabel {
-            text: "Controls and saved layouts appear in the sensor browser. Display changes apply immediately with no confirmation or automatic rollback. Disconnect removes a screen from the desktop; it does not turn its power off. See documentation/DISPLAYS.md for setup and Home Assistant automation examples."
+            text: qsTr("Manage saved layouts in Sensors. Layout changes apply immediately. Disconnect removes a screen from the desktop and leaves its power on.")
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
         }

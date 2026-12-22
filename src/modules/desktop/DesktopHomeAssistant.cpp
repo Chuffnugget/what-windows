@@ -6,6 +6,7 @@
 #include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QJsonArray>
+#include <QRegularExpression>
 #include <utility>
 #include <QUuid>
 
@@ -122,7 +123,24 @@ void DesktopHomeAssistant::setInstallations(const QVariantList &entries, const Q
         house.enabled = row.value("enabled").toBool();
         house.connected = house.enabled && row.value("connected").toBool();
         house.lastSeen = row.value("state").toMap().value("lastCommunication", house.lastSeen).toLongLong();
-        if (!house.enabled && !house.route.isEmpty()) setRoute(id, {});
+        if (!house.enabled) {
+            // Disconnecting still permits verified offline PC readings. Disabling
+            // the installation must also invalidate those associations on disk.
+            if (origins_.remove(id)) {
+                if (settings_) settings_->setValue("desktop/local_origins", origins_);
+                emit localOriginsChanged();
+            }
+            if (!house.route.isEmpty()) {
+                setRoute(id, {});
+            } else {
+                const auto keys = house.readings.keys();
+                for (auto &reading : house.readings) {
+                    reading.origin.clear();
+                    reading.sample.clear();
+                }
+                for (const auto &key : keys) notifyReading(id, key);
+            }
+        }
     }
     for (const auto &id : std::as_const(order_)) {
         if (order.contains(id)) continue;
@@ -159,7 +177,10 @@ void DesktopHomeAssistant::setConnection(const QString &installation, const QVar
         const auto keys = it->readings.keys();
         const bool noRoute = it->route.isEmpty();
         emit installationsChanged();
-        if (noRoute) for (const auto &key : keys) notifyReading(installation, key);
+        if (noRoute) {
+            for (const auto &key : keys) notifyReading(installation, key);
+            emit readingsChanged(installation);
+        }
     }
 }
 
@@ -189,6 +210,7 @@ void DesktopHomeAssistant::setRoute(const QString &installation, const QString &
     }
     emit installationsChanged();
     for (const auto &key : keys) notifyReading(installation, key);
+    emit readingsChanged(installation);
 }
 
 void DesktopHomeAssistant::notifyReading(const QString &installation, const QString &key) {
@@ -286,17 +308,48 @@ QVariantMap DesktopHomeAssistant::state(const QString &installation, const QVari
     if (house == houses_.cend()) return {};
     const auto it = house->readings.constFind(bindingKey(binding));
     if (it == house->readings.cend()) return {};
-    if (house->enabled && (!house->route.isEmpty() || !house->connected)
-            && !it->sample.isEmpty() && !binding.value("remote_attributes").toBool()) {
-        auto data = it->row.isEmpty() ? it->origin : it->row;
-        data.insert("state", it->sample["state"]);
-        data.insert("unit", it->sample["unit"]);
+    return currentRow(*house, *it, binding.value(QStringLiteral("remote_attributes")).toBool());
+}
+
+QVariantMap DesktopHomeAssistant::currentRow(const House &house, const Watched &reading, bool remoteAttributes) {
+    if (house.enabled && (!house.route.isEmpty() || !house.connected)
+            && !reading.sample.isEmpty() && !remoteAttributes) {
+        auto data = reading.row.isEmpty() ? reading.origin : reading.row;
+        data.insert("state", reading.sample["state"]);
+        data.insert("unit", reading.sample["unit"]);
         data.insert("available", true);
         data.insert("local", true);
         return data;
     }
-    if (!it->row.isEmpty() || !house->route.isEmpty()) return it->row;
+    if (!reading.row.isEmpty() || !house.route.isEmpty()) return reading.row;
     return {{"available", false}, {"state", "unavailable"}};
+}
+
+// Only scalar states cross into QML for a plain state filter. Resolve each
+// handle afresh so removed watches cannot read a replacement or another home.
+QVariantList DesktopHomeAssistant::filterStates(const QString &installation, const QStringList &handles) const {
+    const auto house = houses_.constFind(installation);
+    if (house == houses_.cend() || !house->enabled || handles.size() > maximumWatches) return {};
+    const bool online = house->connected && !house->route.isEmpty();
+    QVariantList states;
+    states.reserve(handles.size());
+    for (const auto &handle : handles) {
+        states.append(QVariant{});
+        const auto watch = watches_.constFind(handle);
+        if (watch == watches_.cend() || watch->first != installation) continue;
+        const auto reading = house->readings.constFind(watch->second);
+        if (reading == house->readings.cend()) continue;
+        const auto row = currentRow(*house, *reading, attributeHandles_.contains(handle));
+        if ((!online && !row.value(QStringLiteral("local")).toBool())
+                || row.value(QStringLiteral("entity_id")).toString().isEmpty()) continue;
+        const auto value = row.value(QStringLiteral("state"));
+        if (value.typeId() == QMetaType::QString || value.typeId() == QMetaType::Bool
+                || value.typeId() == QMetaType::Double || value.typeId() == QMetaType::Float
+                || value.typeId() == QMetaType::LongLong || value.typeId() == QMetaType::ULongLong
+                || value.typeId() == QMetaType::Int || value.typeId() == QMetaType::UInt)
+            states.last() = value;
+    }
+    return states;
 }
 
 void DesktopHomeAssistant::scheduleSubscription(const QString &installation) {
@@ -370,7 +423,12 @@ void DesktopHomeAssistant::updateLocalReadings(const QSet<QString> &sampled, con
             changed.append({house.key(), watch.key()});
         }
     }
-    for (const auto &[home, key] : changed) notifyReading(home, key);
+    QSet<QString> refreshed;
+    for (const auto &[home, key] : changed) {
+        notifyReading(home, key);
+        refreshed.insert(home);
+    }
+    for (const auto &home : refreshed) emit readingsChanged(home);
 }
 
 void DesktopHomeAssistant::flushSubscriptions() {
@@ -418,6 +476,18 @@ QString DesktopHomeAssistant::send(const QString &installation, const QString &o
     parameters.insert("id", id);
     parameters.insert("op", op);
     parameters.insert("type", "desktop_request");
+    // A name-only binding must still refer to the row seen at the click,
+    // even if delivery or a queued detail read is delayed.
+    if (op == "action" || op == "detail") {
+        const auto binding = parameters.value("binding").toObject();
+        const auto entity = binding.value("entity_id").toString();
+        if (!entity.isEmpty() && !binding.contains("registry_id")) {
+            const auto it = house->readings.constFind(entity);
+            if (it != house->readings.cend() && it->row.value("entity_id").toString() == entity &&
+                it->row.contains("registry_id"))
+                parameters.insert("expected_registry_id", it->row.value("registry_id").toString());
+        }
+    }
     if (op == "detail") {
         if (house->detailQueue.size() >= maximumQueuedDetails)
             failLater(id, "Too many detail reads are waiting for this installation.", "busy");
@@ -476,12 +546,23 @@ void DesktopHomeAssistant::flushDetails() {
 
 QString DesktopHomeAssistant::search(const QString &installation, const QString &query, const QString &kind,
                                      int offset, const QString &area, const QString &domain) {
-    QJsonObject filters{{"query", query.left(128)}, {"kind", kind}, {"offset", qMax(0, offset)}, {"limit", 25}};
+    QJsonObject filters{{"query", query.left(128)}, {"kind", kind}, {"offset", qMax(0, offset)},
+                        {"limit", 25}, {"continuous", true}};
     if (!area.isEmpty())
         filters.insert("area", area.left(256));
     if (!domain.isEmpty())
         filters.insert("domain", domain.left(128));
     return send(installation, "search", filters);
+}
+
+QString DesktopHomeAssistant::searchDevice(const QString &installation, const QString &deviceId, int offset) {
+    static const QRegularExpression format(QStringLiteral("^[a-f0-9]{32}$"));
+    if (deviceId.size() != 32 || !format.match(deviceId).hasMatch()) {
+        const auto id = newId();
+        failLater(id, tr("Invalid Home Assistant device ID."));
+        return id;
+    }
+    return send(installation, "search", {{"device_id", deviceId}, {"offset", qMax(0, offset)}, {"limit", 25}});
 }
 
 QString DesktopHomeAssistant::act(const QString &installation, const QVariantMap &binding,
@@ -522,25 +603,26 @@ void DesktopHomeAssistant::acceptRows(const QString &installation, const QVarian
     auto house = houses_.find(installation);
     if (house == houses_.end()) return;
     QSet<QString> updated;
-    for (const auto &value : message.value("rows").toList()) {
+    const auto rows = message.value(QStringLiteral("rows")).toList();
+    for (const auto &value : rows) {
         auto row = value.toMap();
-        row.remove("local"); // Assigned only after a live PC sample has been found.
-        const auto entity = row.value("entity_id").toString();
-        const auto registry = row.value("registry_id").toString();
-        const auto state = row.value("state").toString();
-        if (!row.contains("available"))
-            row.insert("available", !state.isEmpty() && state != "unavailable" && state != "unknown");
-        QStringList rowKeys{entity, registry};
-        if (row.contains("template_id"))
-            rowKeys = {row.value("template_id").toString()};
-        for (const auto &key : rowKeys) {
+        // Only a live PC sample may supply this flag. A mutating call would
+        // detach the entire shared map even when the field is absent.
+        if (row.contains(QStringLiteral("local"))) row.remove(QStringLiteral("local"));
+        const auto registry = row.value(QStringLiteral("registry_id")).toString();
+        if (!row.contains(QStringLiteral("available"))) {
+            const auto state = row.value(QStringLiteral("state")).toString();
+            row.insert(QStringLiteral("available"), !state.isEmpty() && state != "unavailable" && state != "unknown");
+        }
+        const auto apply = [&](const QString &key) {
+            if (key.isEmpty()) return;
             auto it = house->readings.find(key);
-            if (it == house->readings.end() || key.isEmpty()) continue;
+            if (it == house->readings.end()) return;
             house->snapshotMissing.remove(key);
             QVariantMap origin;
-            const auto localId = row.value("local_reading_id").toString();
-            if (!pc_.isEmpty() && row.value("local_pc").toString() == pc_ && !registry.isEmpty()
-                    && row.value("integration") == "what" && !localId.isEmpty() && localId.size() <= 256
+            const auto localId = row.value(QStringLiteral("local_reading_id")).toString();
+            if (!pc_.isEmpty() && !localId.isEmpty() && localId.size() <= 256 && !registry.isEmpty()
+                    && row.value("local_pc").toString() == pc_ && row.value("integration") == "what"
                     && (row.value("domain") == "sensor" || row.value("domain") == "binary_sensor")) {
                 for (const auto *field : {"local_pc", "local_reading_id", "entity_id", "registry_id", "name", "domain", "integration", "icon"})
                     if (row.contains(field)) origin.insert(field, row.value(field));
@@ -549,10 +631,31 @@ void DesktopHomeAssistant::acceptRows(const QString &installation, const QVarian
                 it->origin = origin;
                 it->sample.clear();
             }
-            if (it->binding.contains("registry_id")) rememberOrigin(installation, key, origin);
-            if (it->row == row) continue;
+            if (it->binding.contains(QStringLiteral("registry_id"))) rememberOrigin(installation, key, origin);
+            if (it->row == row) return;
             it->row = row;
             updated.insert(key);
+        };
+        if (row.contains(QStringLiteral("template_id"))) {
+            apply(row.value(QStringLiteral("template_id")).toString());
+        } else {
+            // Older companions echo both keys on a failed registry lookup.
+            // That name can already belong to a different live entity. A
+            // resolved offline entity still has a domain, and oversized rows
+            // carry an explicit message instead of a lookup failure.
+            const bool unresolvedRegistry = !registry.isEmpty() && !row.value("available").toBool()
+                && !row.contains("domain") && !row.contains("message");
+            const auto name = row.value(QStringLiteral("entity_id")).toString();
+            // A legacy revocation for the current identity must also clear
+            // any history cached by the name-only watch.
+            if (!unresolvedRegistry) {
+                apply(name);
+            } else if (!name.isEmpty()) {
+                const auto named = house->readings.constFind(name);
+                if (named != house->readings.cend() && named->row.value("registry_id").toString() == registry)
+                    apply(name);
+            }
+            apply(registry);
         }
     }
     if (message.value("snapshot_complete").toBool()) {
@@ -570,6 +673,7 @@ void DesktopHomeAssistant::acceptRows(const QString &installation, const QVarian
         }
     }
     for (const auto &key : updated) notifyReading(installation, key);
+    if (!updated.isEmpty()) emit readingsChanged(installation);
 }
 
 void DesktopHomeAssistant::receiveMessage(const QString &installation, const QString &route,

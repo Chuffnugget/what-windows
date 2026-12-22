@@ -12,6 +12,8 @@ function object(value) {
 function container(card, section) {
     if (section) return "section";
     switch (card.type) {
+    case "horizontal-layout": case "vertical-layout": case "grid-layout": case "masonry":
+    case "expandable": case "tabs": case "slides":
     case "vertical-stack": case "horizontal-stack": case "grid": case "conditional":
     case "entities": case "glance": return card.type;
     case "heading":
@@ -77,7 +79,10 @@ function filterConditions(source, row) {
             return {entity: row.entity, condition: "legacy", attribute: value.attribute,
                     operator: value.operator, value: value.value};
         });
-        if (legacy.length) rules.push({condition: "or", conditions: legacy});
+        // A one-value filter already has a complete predicate. Avoid
+        // walking a one-element OR for every entity in every state batch.
+        if (legacy.length === 1) rules.push(legacy[0]);
+        else if (legacy.length) rules.push({condition: "or", conditions: legacy});
     }
     const visibility = row.visibility === undefined ? [] :
         row.visibility instanceof Array ? array(row.visibility) : [null];
@@ -86,7 +91,16 @@ function filterConditions(source, row) {
 
 // Keep the source coordinates intact. Flattened graph series and entity rows edit
 // the original card, so edits never replace a scalar entity ID with a synthetic card.
-function entries(mode, source, path) {
+function entries(mode, source, path, selected) {
+    if (mode === "tabs") {
+        const card = source.tabs?.[selected]?.card;
+        return card ? [{card, path: path.concat("tabs", selected, "card")}] : [];
+    }
+    if (mode === "slides") {
+        const card = source.cards?.[selected];
+        return card ? [{card, path: path.concat("cards", selected)}] : [];
+    }
+    if (mode === "expandable" && selected < 0) return [];
     if (mode === "header" || mode === "footer") {
         const card = source[mode]?.card;
         return card ? [{card, path: path.concat(mode, "card")}] : [];
@@ -129,7 +143,7 @@ function entries(mode, source, path) {
     }
     const cards = array(source.cards);
     return (mode === "panel" ? cards.slice(0, 1) : cards).map((card, index) =>
-        ({card: object(card), path: path.concat("cards", index)}));
+        ({card: object(card), path: source._whatDerived ? [] : path.concat("cards", index)}));
 }
 
 function bounded(value, fallback, maximum) {
@@ -142,6 +156,18 @@ function tracks(mode, source, items, width, gap) {
     const fit = minimum => Math.max(1, Math.floor((width + gap) / (minimum + gap)));
     let count = 1;
     switch (mode) {
+    case "horizontal-layout": case "vertical-layout": case "grid-layout": {
+        const options = object(source.layout);
+        const template = String(options["grid-template-columns"] || "").trim();
+        const repeat = /^repeat\(\s*(\d+)\s*,/.exec(template);
+        const explicit = repeat ? Number(repeat[1]) : template ? template.split(/\s+/).length : 0;
+        const columns = bounded(options.max_cols, 4, 12);
+        const minimum = Math.max(120, bounded(options.width, 300, 2400));
+        count = mode === "grid-layout" && explicit
+            ? Math.min(fit(110), bounded(explicit, columns, 24))
+            : Math.min(fit(minimum), columns, Math.max(1, items.length));
+        break;
+    }
     case "sections": count = Math.min(fit(330), bounded(source.max_columns, 4, 12)); break;
     case "masonry": count = Math.min(fit(330), bounded(source.max_columns, 8, 12), Math.max(1, items.length)); break;
     case "section": count = 12 * Math.min(fit(330), bounded(source.column_span, 1, 12)); break;
@@ -171,9 +197,10 @@ function tracks(mode, source, items, width, gap) {
         }
         const cellWidth = Math.max(0, Math.floor(unit * span - gap));
         if (mode === "grid" && source.square !== false) minimum = cellWidth;
-        return {width: cellWidth, span, minimum};
+        const column = bounded(card.view_layout?.column, 0, count);
+        return {width: cellWidth, span, minimum, column, split: card.type === "custom:layout-break"};
     });
-    return {unit, count, cells};
+    return {unit, count, cells, rtl: source.layout?.rtl === true};
 }
 
 function place(mode, tracks, heights, gap, dense) {
@@ -181,10 +208,19 @@ function place(mode, tracks, heights, gap, dense) {
     let cursor = 0;
     const boxes = heights.map((height, index) => {
         const cell = tracks.cells[index];
+        if (cell?.split && mode === "vertical-layout") {
+            cursor = Math.min(cursor + 1, tracks.count - 1);
+            return {x: 0, y: 0, height: 0};
+        }
         if (!height || !cell) return {x: 0, y: Math.min(...bottoms), height: 0};
         let column = 0;
         let y = 0;
-        if (mode === "masonry" || (mode === "sections" && dense)) {
+        if (mode === "horizontal-layout" || mode === "vertical-layout") {
+            column = cell.column ? cell.column - 1 : cursor;
+            cursor = mode === "horizontal-layout" ? (column + 1) % tracks.count : column;
+            if (tracks.rtl) column = tracks.count - column - 1;
+            y = bottoms[column];
+        } else if (mode === "masonry" || (mode === "sections" && dense)) {
             y = Infinity;
             for (let start = 0; start <= tracks.count - cell.span; ++start) {
                 const bottom = Math.max(...bottoms.slice(start, start + cell.span));
@@ -311,6 +347,7 @@ function testCondition(condition, states, width, height) {
                 !(type === "state" && condition.match === "any"))) return null;
     const ids = subjects(condition);
     if (!ids.length || !ids.every(entityReference)) return null;
+    if (ids.length === 1) return compareReading(condition, type, states.get(ids[0]), states);
     const results = ids.map(id => compareReading(condition, type, states.get(id), states));
     if (condition.match === "any" && results.includes(true)) return true;
     if (results.includes(null)) return null;

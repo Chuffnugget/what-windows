@@ -4,7 +4,29 @@
 #include <QJsonDocument>
 #include <QCryptographicHash>
 #include <QUuid>
+#include <algorithm>
 #include <openssl/crypto.h>
+
+namespace {
+QJsonObject installationIdentity(QJsonObject options) {
+    for (const auto *key : {"name", "type", "url", "endpoint", "mqtt", "transportFallback"})
+        options.remove(key);
+    return options;
+}
+} // namespace
+
+QString NetworkService::verifiedTransport(const QString &id) const {
+    QMutexLocker lock(&worker->control->mutex);
+    return worker->control->verifiedTransports.value(id);
+}
+
+void NetworkWorker::recordVerifiedTransport() {
+    if (installationId.isEmpty())
+        return;
+    QMutexLocker lock(&control->mutex);
+    if (installationAlive && installationAlive->load())
+        control->verifiedTransports[installationId] = activeInstallationTransport;
+}
 
 QString NetworkService::installationForSession(const QString &session) const {
     QMutexLocker lock(&worker->control->mutex);
@@ -30,8 +52,7 @@ void NetworkService::setInstallations(QJsonArray definitions) {
         const auto id = options["id"].toString();
         // Editing a route must leave the current route alive during handover.
         // Identity and permission changes still revoke commands synchronously.
-        for (const auto *key : {"name", "type", "url", "endpoint", "mqtt"})
-            options.remove(key);
+        options = installationIdentity(options);
         next.insert(id, options);
         if (!installationGuards.contains(id) || installationDefinitions.value(id) != options) {
             if (auto guard = installationGuards.value(id))
@@ -46,6 +67,13 @@ void NetworkService::setInstallations(QJsonArray definitions) {
     // Revoke accepted but not yet dispatched commands immediately on the GUI side.
     {
         QMutexLocker lock(&worker->control->mutex);
+        // Keep the verified route across permission changes, but never
+        // inherit it from a removed, disabled or re-paired installation.
+        for (const auto &id : worker->control->verifiedTransports.keys()) {
+            const auto current = next.value(id);
+            if (!current["enabled"].toBool() || current["token"] != installationDefinitions.value(id)["token"])
+                worker->control->verifiedTransports.remove(id);
+        }
         for (auto it = worker->control->installationLeases.cbegin();
              it != worker->control->installationLeases.cend(); ++it)
             if (!it.value()->load())
@@ -73,6 +101,30 @@ void NetworkService::setDirectHost(const QString &address) {
     });
 }
 
+void NetworkWorker::renewInstallationPermissions(std::shared_ptr<std::atomic_bool> guard) {
+    // The GUI already revoked the old leases. Change the session IDs as
+    // well, so commands still queued for dispatch cannot take a new lease.
+    installationAlive = std::move(guard);
+    QStringList retired;
+    {
+        QMutexLocker lock(&control->mutex);
+        for (auto &client : commandClients) {
+            retired.append(client.session);
+            *client.alive = false;
+            control->leases.remove(client.session);
+            control->leaseIdentities.remove(client.session);
+            control->installationLeases.remove(client.session);
+            client.session = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            client.alive = std::make_shared<std::atomic_bool>(true);
+            control->leases.insert(client.session, client.alive);
+            control->leaseIdentities.insert(client.session, appliedIdentity);
+            control->installationLeases.insert(client.session, installationAlive);
+        }
+    }
+    for (const auto &session : retired)
+        emit commandSessionEnded(session);
+}
+
 void NetworkWorker::setInstallations(QJsonArray definitions,
                                      QHash<QString, std::shared_ptr<std::atomic_bool>> guards) {
     if (!managedInstallations) {
@@ -84,8 +136,19 @@ void NetworkWorker::setInstallations(QJsonArray definitions,
         managedInstallations = true;
     }
     QSet<QString> wanted;
-    for (const auto &value : definitions)
-        wanted.insert(value.toObject()["id"].toString());
+    for (const auto &value : definitions) {
+        const auto options = value.toObject();
+        const auto id = options["id"].toString();
+        wanted.insert(id);
+        auto *child = installations.value(id);
+        if (child && child->installationAlive != guards.value(id) &&
+            child->installationOptions.value("controls") != options.value("controls")) {
+            auto previous = installationIdentity(child->installationOptions);
+            previous["controls"] = options["controls"];
+            if (previous == installationIdentity(options))
+                child->renewInstallationPermissions(guards.value(id));
+        }
+    }
     for (const auto &id : installations.keys()) {
         if (!wanted.contains(id) || installations[id]->installationAlive != guards.value(id)) {
             auto *old = installations.take(id);
@@ -174,10 +237,15 @@ void NetworkWorker::startInstallation() {
         return;
     }
     stopped = false;
+    const auto requested = installationOptions;
+    const auto fallback = requested["transportFallback"].toString();
+    if (!fallback.isEmpty())
+        installationOptions["type"] = fallback;
     activeInstallationTransport = installationOptions["type"].toString();
     timer->start();
     updateInstallationState({{"activeType", activeInstallationTransport}, {"switching", false}});
     if (installationOptions["type"] == "mqtt") {
+        mqttOptions = {}; // A stopped bridge must be configured even when the account is unchanged.
         auto options = installationOptions["mqtt"].toObject();
         options["enabled"] = true;
         options["preferred"] = true;
@@ -187,6 +255,8 @@ void NetworkWorker::startInstallation() {
         if (remoteUrl.isEmpty())
             updateInstallationState({{"status", "Waiting for Home Assistant"}, {"phase", "waiting"}});
     }
+    if (!fallback.isEmpty())
+        applyInstallationOptions(requested);
 }
 
 void NetworkWorker::updateInstallationState(QVariantMap changes) {
@@ -318,7 +388,8 @@ void NetworkWorker::acceptInstallation(QWebSocket *socket) {
                             continue;
                         // A matching credential remains valid while the installation is
                         // paused or full. Only a rejected token should trigger HA reauth.
-                        if (child->stopped || !child->installationAlive->load() || child->clients.size() >= 4) {
+                        if (child->stopped || !child->installationAlive->load() || child->clients.size() >= 4 ||
+                            !child->installationOptions.value("allowLan").toBool(true)) {
                             socket->close(QWebSocketProtocol::CloseCodeGoingAway,
                                           "Installation temporarily unavailable");
                             return;
@@ -378,6 +449,8 @@ QJsonObject NetworkWorker::installationSnapshot(QJsonObject value) const {
                 continue;
             auto module = value[key].toObject();
             module["control_enabled"] = false;
+            if (module.contains("ddc_control_enabled"))
+                module["ddc_control_enabled"] = false;
             if (QLatin1StringView(key) == QLatin1StringView("voicemeeter")) module.remove("channels");
             value[key] = module;
         }
@@ -421,7 +494,7 @@ QJsonObject NetworkWorker::installationConnectionConfig(WirePeer *peer) const {
             {"preferred", installationOptions["type"]},
             {"remote_enabled", !installationOptions["endpoint"].toString().isEmpty()},
             {"mqtt_enabled", !installationOptions["mqtt"].toObject()["host"].toString().isEmpty()},
-            {"direct_host", address},
+            {"direct_host", installationOptions["allowLan"].toBool(true) ? address : QString{}},
             {"direct_port", owner->server->serverPort()},
             {"fingerprint",
              QString::fromLatin1(
@@ -431,6 +504,11 @@ QJsonObject NetworkWorker::installationConnectionConfig(WirePeer *peer) const {
 void NetworkWorker::applyInstallationOptions(QJsonObject options) {
     auto before = installationOptions;
     installationOptions = options;
+    if (before.value("controls") != options.value("controls")) {
+        // Do not send a queued event, permissions or replies captured under
+        // the previous policy. Re-project the owner's unfiltered snapshot.
+        replaceSnapshot(qobject_cast<NetworkWorker *>(parent())->latest);
+    }
     before.remove("name");
     options.remove("name");
     if (before == options || stopped)
@@ -438,6 +516,12 @@ void NetworkWorker::applyInstallationOptions(QJsonObject options) {
     // An acknowledgement from an earlier edit must not activate obsolete settings.
     transportRevision = QUuid::createUuid().toString(QUuid::Id128);
     const auto requested = installationOptions["type"].toString();
+    // A new, unpaired home has no live transport to retain. Waiting for an
+    // activation here would silently undo the choice before pairing finishes.
+    if (requested != activeInstallationTransport && installationOptions.value("transportFallback").toString().isEmpty() &&
+        std::none_of(authenticated.cbegin(), authenticated.cend(),
+                     [this](WirePeer *peer) { return isActiveInstallationPeer(peer); }))
+        activeInstallationTransport = requested;
     const bool switching = requested != activeInstallationTransport;
     if (!transportDeadline) {
         transportDeadline = new QTimer(this);
@@ -449,6 +533,7 @@ void NetworkWorker::applyInstallationOptions(QJsonObject options) {
                 return;
             auto restored = installationOptions;
             restored["type"] = activeInstallationTransport;
+            restored.remove("transportFallback");
             applyInstallationOptions(restored);
             const auto message =
                 QString(
@@ -464,7 +549,7 @@ void NetworkWorker::applyInstallationOptions(QJsonObject options) {
     if (switching)
         transportDeadline->start();
     updateInstallationState(
-        {{"switching", switching},
+        {{"activeType", activeInstallationTransport}, {"switching", switching},
          {"switchError", ""},
          {"status", switching ? "Checking the new connection; current connection remains active"
                               : "Connection settings saved"}});
@@ -503,6 +588,8 @@ void NetworkWorker::activateInstallationTransport(WirePeer *peer, const QJsonObj
         {"message", valid ? "Connection activated" : "Connection selection changed; replacement cancelled"}};
     if (valid) {
         activeInstallationTransport = requested;
+        installationOptions.remove("transportFallback");
+        recordVerifiedTransport();
         if (transportDeadline)
             transportDeadline->stop();
         // Revoke old command leases at the same point that publication changes.

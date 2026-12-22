@@ -93,7 +93,7 @@ inline QString origin(const QString &address) {
         return {};
     QUrl url(address);
     url.setPath({});
-    url.setQuery({});
+    url.setQuery(QString{});
     url.setFragment({});
     if ((url.scheme() == "https" && url.port() == 443) || (url.scheme() == "http" && url.port() == 80))
         url.setPort(-1);

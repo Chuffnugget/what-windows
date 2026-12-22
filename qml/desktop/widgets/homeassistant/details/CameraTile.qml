@@ -6,10 +6,17 @@ import "../../../controls"
 DetailView {
     id: camera
     kind: tile?.displayRow?.domain === "image" ? "image" : "camera"
-    // Cameras provide snapshots through the same permission-checked route as other details.
-    // Start the next delay only after the last request and decode have finished.
+    // Keep one permission-checked request or decode in progress at a time.
+    readonly property int previewFps: [1, 5, 10, 15].includes(tile?.widgetSettings?.cameraFps)
+        ? tile.widgetSettings.cameraFps : 10
+    readonly property bool failed: !!message || frame.status === Image.Error
+    property double changedAt: 0
+    readonly property double quietMs: changedAt ? Math.max(0, requestedAt - changedAt) : 0
     autoRefresh: visible && !pending && frame.status !== Image.Loading
-    intervalMs: kind === "image" ? 60000 : (message || frame.status === Image.Error ? 5000 : 1000)
+    paceRefresh: kind === "camera" && !failed
+    // A cached JPEG or a still scene doesn't need a full-rate stream of identical requests.
+    intervalMs: kind === "image" ? 60000 : failed ? 5000
+        : Math.max(Math.round(1000 / previewFps), quietMs >= 4000 ? 1000 : quietMs >= 1000 ? 500 : 0)
     detailOptions: kind === "camera" && (unchanged || !!message || detailData.stream_frame === true)
                    ? {prefer_stream: true} : ({})
     showStatus: false
@@ -20,7 +27,8 @@ DetailView {
     property string receivedAt: ""
     property bool unchanged: false
     onSnapshotChanged: {
-        receivedAt = snapshot ? Qt.formatTime(new Date(), "hh:mm:ss") : "";
+        changedAt = snapshot ? Date.now() : 0;
+        receivedAt = snapshot ? Qt.formatTime(new Date(changedAt), "hh:mm:ss") : "";
         unchanged = false;
         if (snapshot && kind === "camera") unchangedTimer.restart();
         else unchangedTimer.stop();

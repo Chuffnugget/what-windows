@@ -54,6 +54,10 @@ inline QString validate(const QJsonObject &value) {
         return "Enter an installation name of 1 to 80 characters.";
     if (!value["enabled"].isBool() || !value["controls"].isBool())
         return "Invalid installation permissions.";
+    if (value.contains("allowLan") && !value["allowLan"].isBool())
+        return "Invalid local pairing option.";
+    if (!value["allowLan"].toBool(true) && value["url"].toString().trimmed().isEmpty())
+        return "Enter the Home Assistant HTTPS address for cloud-only access.";
     if (value["type"] != "api" && value["type"] != "mqtt")
         return "Choose Home Assistant API or MQTT.";
     {
@@ -90,6 +94,8 @@ inline QJsonObject sanitise(QJsonObject value) {
     QJsonObject result;
     for (const auto *key : {"id", "name", "type", "enabled", "controls", "url"})
         result[key] = value[key];
+    // Omitted means the original behaviour, including for older backups.
+    if (value.contains("allowLan") && value["allowLan"] != true) result["allowLan"] = value["allowLan"];
     QJsonObject mqtt;
     for (const auto *key : {"host", "port", "tls", "scope", "username", "ca", "certificate", "key"})
         if (value["mqtt"].toObject().contains(key))

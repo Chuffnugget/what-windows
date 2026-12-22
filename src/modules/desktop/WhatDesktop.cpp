@@ -41,8 +41,8 @@ WhatDesktop::WhatDesktop(QSettings &settings, const QString &directory, bool tes
         connect(app, &QGuiApplication::primaryScreenChanged, this, &WhatDesktop::refreshMonitors);
     }
     if (!testing_)
-        QTimer::singleShot(0, this, [this] {
-            if (enabled() && openOnStart() && !shuttingDown_)
+        QTimer::singleShot(0, this, [this, generation = canvasGeneration_] {
+            if (generation == canvasGeneration_ && !window_ && enabled() && openOnStart() && !shuttingDown_)
                 showCanvas(windowed(), false);
         });
 }
@@ -63,6 +63,7 @@ QString WhatDesktop::hotkey() const {
 }
 
 void WhatDesktop::releaseHotkey() {
+    ++hotkeyGeneration_;
 #ifdef Q_OS_WIN
     if (hotkeyId_) UnregisterHotKey(nullptr, hotkeyId_);
 #endif
@@ -265,7 +266,11 @@ bool WhatDesktop::addEntityWidget(const QString &installationId, const QVariantM
     return false;
 }
 
-void WhatDesktop::setEnabled(bool value) {
+void WhatDesktop::setEnabled(bool value) { configureEnabled(value, true); }
+
+void WhatDesktop::setEnabledFromWizard(bool value) { configureEnabled(value, false); }
+
+void WhatDesktop::configureEnabled(bool value, bool openNow) {
     if (value == enabled()) return;
     if (!value) {
         if (!flush()) return;
@@ -274,7 +279,7 @@ void WhatDesktop::setEnabled(bool value) {
     settings_.setValue("modules/desktop/enabled", value);
     registerHotkey(hotkey());
     emit configurationChanged();
-    if (value) showCanvas(windowed(), false);
+    if (value && openNow) showCanvas(windowed(), false);
 }
 void WhatDesktop::setOpenOnStart(bool value) {
     if (value == openOnStart()) return;
@@ -322,6 +327,8 @@ bool WhatDesktop::showCanvas(bool asWindow, bool activate) {
         }
         backend_ = std::make_unique<DesktopBackend>(nullptr, directory_, homeAssistant_);
         connect(backend_.get(), &DesktopBackend::persistenceError, this, &WhatDesktop::reportError);
+        connect(backend_.get(), &DesktopBackend::monitorCommand, this, &WhatDesktop::monitorCommand);
+        emit monitorStateRequested();
         engine_ = std::make_unique<QQmlApplicationEngine>();
         engine_->rootContext()->setContextProperty("backendManager", backend_.get());
         engine_->load(QUrl("qrc:/qt/qml/WHAT/Desktop/Main.qml"));
@@ -349,9 +356,7 @@ bool WhatDesktop::showCanvas(bool asWindow, bool activate) {
         updateMainWindowGlow();
         placement_ = std::make_unique<DesktopWindowPlacement>();
         placement_->setMainWindow(window_);
-        // Queued: never destroy the QML engine inside its close animation callback.
-        // The root signals closeRequested instead of Qt.quit(), which would quit WHAT.
-        connect(window_, SIGNAL(closeRequested()), this, SLOT(finishClose()), Qt::QueuedConnection);
+        connect(window_, SIGNAL(closeRequested()), this, SLOT(queueClose()));
         connect(window_, SIGNAL(dismissRequested()), this, SLOT(dismissOverlay()));
         if (auto *board = window_->property("workspaceBoard").value<QObject *>())
             connect(board, SIGNAL(widgetLimitReached(QString)), this, SLOT(reportError(QString)));
@@ -401,6 +406,13 @@ void WhatDesktop::minimise() {
 void WhatDesktop::close() {
     if (window_) QMetaObject::invokeMethod(window_, "beginGracefulQuit");
 }
+void WhatDesktop::queueClose() {
+    // Leave the QML animation callback before destroying its engine. A
+    // disable and reopen in the meantime must leave the new canvas alone.
+    QTimer::singleShot(0, this, [this, generation = canvasGeneration_] {
+        if (generation == canvasGeneration_) shutdown();
+    });
+}
 bool WhatDesktop::flush() {
     if (!window_) return !backend_ || backend_->flushPendingWrites();
     QVariant result;
@@ -425,9 +437,14 @@ bool WhatDesktop::prepareForExit() {
 void WhatDesktop::quitApplication() {
     if (prepareForExit()) QCoreApplication::exit(0);
 }
+void WhatDesktop::setDisplays(const QVariantMap &value) {
+    if (backend_) backend_->setDisplays(value);
+}
+
 void WhatDesktop::shutdown() {
     if (shuttingDown_) return;
     shuttingDown_ = true;
+    ++canvasGeneration_;
     if (window_) {
         flush();
         if (windowed_ && window_->visibility() != QWindow::Minimized)
@@ -514,7 +531,10 @@ bool WhatDesktop::nativeEventFilter(const QByteArray &, void *message, qintptr *
     if (event->message == WM_HOTKEY && hotkeyId_ && event->wParam == WPARAM(hotkeyId_)) {
         if (result) *result = 0;
         // Opening a closed canvas loads QML. Let the native dispatcher unwind first.
-        QTimer::singleShot(0, this, &WhatDesktop::toggleDesktop);
+        QTimer::singleShot(0, this, [this, generation = canvasGeneration_, shortcut = hotkeyGeneration_] {
+            if (generation == canvasGeneration_ && shortcut == hotkeyGeneration_)
+                toggleDesktop();
+        });
         return true;
     }
     if (!window_ || !mainWindow_ || glowUpdateQueued_) return false;

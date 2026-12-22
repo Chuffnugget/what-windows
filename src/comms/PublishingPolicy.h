@@ -20,6 +20,21 @@ class PublishingPolicy {
     QString lastPreset;
     int lastNormal = 0, lastFast = 0;
 
+    // The WHAT group also contains status readings owned by other modules.
+    // Check the same switch as the module payload before caching any value.
+    static bool cloudAllowed(const QJsonObject &frame, const QJsonObject &row, const QString &id) {
+        const auto source = row.value("source");
+        if (source == "beacn" || id == "app_beacn_connected")
+            return frame.value("beacn").toObject().value("cloud").toBool();
+        if (source == "voicemeeter" || id == "app_voicemeeter_connected")
+            return frame.value("voicemeeter").toObject().value("cloud").toBool();
+        if (source == "wallpaper" || id == "app_wallpaper_running" || id == "app_wallpaper_installed")
+            return frame.value("wallpaper").toObject().value("cloud").toBool();
+        if (source == "custom" || id == "app_custom_enabled")
+            return frame.value("custom").toObject().value("cloud").toBool();
+        return true;
+    }
+
 public:
     static constexpr qsizetype maximumWireReadings = 10000;
 
@@ -66,11 +81,7 @@ public:
                 break;
             auto row = value.toObject();
             const auto id = row["id"].toString();
-            if (row["source"] == "voicemeeter" && cloud && !frame["voicemeeter"].toObject()["cloud"].toBool())
-                continue;
-            if (row["source"] == "beacn" && cloud && !frame["beacn"].toObject()["cloud"].toBool())
-                continue;
-            if (row["source"] == "custom" && cloud && !frame["custom"].toObject()["cloud"].toBool())
+            if (cloud && !cloudAllowed(frame, row, id))
                 continue;
             const auto policy = policies[id].toObject();
             const int mask = policy["scope"].toInt(defaultScope);
@@ -151,6 +162,23 @@ public:
                 flux["actions"] = QJsonArray{};
             }
             frame["flux"] = flux;
+        }
+        auto displays = frame.value("displays").toObject();
+        if (displays.contains("ddc_enabled")) {
+            const bool allowCloud = displays.take("ddc_cloud").toBool();
+            const bool remote = displays.value("ddc_control_enabled").toBool() && (!cloud || allowCloud);
+            if (!remote) {
+                displays["ddc_control_enabled"] = false;
+                displays["ddc_busy"] = false;
+                auto monitors = displays.value("monitors").toArray();
+                for (qsizetype i = 0; i < monitors.size(); ++i) {
+                    auto row = monitors.at(i).toObject();
+                    row.remove("ddc");
+                    monitors[i] = row;
+                }
+                displays["monitors"] = monitors;
+            }
+            frame["displays"] = displays;
         }
         auto lighting = frame["dynamic_lighting"].toObject();
         if (cloud && !lighting["cloud"].toBool())

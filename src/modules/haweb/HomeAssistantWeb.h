@@ -22,6 +22,7 @@ class HomeAssistantWeb final : public QObject, public QAbstractNativeEventFilter
     Q_PROPERTY(QString status READ status NOTIFY browserChanged)
     Q_PROPERTY(bool loading READ loading NOTIFY browserChanged)
     Q_PROPERTY(bool ready READ ready NOTIFY browserChanged)
+    Q_PROPERTY(bool hasFrame READ hasFrame NOTIFY browserChanged)
     Q_PROPERTY(bool cacheBusy READ cacheBusy NOTIFY browserChanged)
     Q_PROPERTY(bool overlayVisible READ overlayVisible NOTIFY overlayChanged)
     Q_PROPERTY(QString overlayMode READ overlayMode NOTIFY overlayChanged)
@@ -53,6 +54,7 @@ public:
     QStringList issues() const;
     bool loading() const;
     bool ready() const;
+    bool hasFrame() const;
     bool cacheBusy() const;
     bool overlayVisible() const;
     QString overlayMode() const;
@@ -147,6 +149,8 @@ private:
     void stopBrowser();
     void attachBrowser();
     void syncBrowser();
+    void hostAttachmentFailed();
+    void queueBrowserFailure(const QString &message);
     void finishSuspension(bool success);
     void syncSidebar();
     void clearBrowsingData();

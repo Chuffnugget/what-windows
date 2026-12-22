@@ -80,8 +80,62 @@ hotkey, select **Clear** and then **Apply**.
 | Ctrl+wheel | Zoom |
 | Ctrl+Shift+A | Add a widget |
 | Ctrl+0 | Fit the board |
-| Ctrl+I | Toggle the widget inspector |
+| Ctrl+I | Toggle the widget inspector on a freeform board or edit the full YAML on an imported dashboard |
 | Escape | Cancel link selection or return a raised canvas to the desktop |
+
+### Fullscreen widget editor
+
+**Add widget in fullscreen** on the Desktop sidebar opens the gallery.
+Pick a category or search for a widget. Choose **Home Assistant entity** to
+browse a paired home. Select **Edit selected widget** to see an existing
+widget alongside its settings. **Done** returns to the board. The original
+**+** and side panel remain available.
+
+### Drop a document on the grid
+
+Drag a file from Explorer onto a freeform board. A viewer appears at the drop
+position, taking account of zoom and pan. Drag or resize it in Edit mode. The
+viewer remembers its page, zoom and text mode in the profile. Removing it leaves the file
+untouched. Use **Replace document** if the file moves.
+
+| File | Preview |
+| --- | --- |
+| PDF | One page at a time using Windows PDF rendering |
+| DOCX and PPTX | Simplified formatted text and embedded images, slide navigation and a text view |
+| XLSX | A text preview of each worksheet. Blank cells keep their column positions. |
+| DOC, PPT and XLS | Extracted text when the Windows indexing filter for the format is installed |
+| TXT, Markdown, logs, YAML, JSON, XML, CSV, source and config files | Plain text, up to 262,144 characters |
+
+Use a local drive or a mapped drive letter. A mapped drive needs to be
+connected when WHAT reads the file. Office and PDF previews accept files up to
+128 MiB. Complex layouts, fonts, charts, animations and password-protected
+documents may be unavailable. The viewer does not run macros or scripts.
+
+WHAT reads previews in a separate process. If a mapped drive or document
+filter stops responding, the viewer times out after 20 seconds. Closing the
+viewer or choosing another document cancels the old read. If the drive is
+unavailable, reconnect it under the same letter and click **Reload**. The
+viewer keeps the link, page and zoom. Use **Replace document** if the file
+has moved.
+
+The original file stays in place. Windows protects the reference for your
+account. Both **Export Profile** and a full Settings export replace the
+linked title with **Document** and remove the file reference. Importing an
+older export also clears these links in the imported copy. Use **Replace
+document** to link the file again.
+
+## Monitor controls
+
+Enable [DDC/CI under Windows → Displays](DISPLAYS.md) in Modules. On a board,
+choose **Add to board → Desktop → Monitor controls**, then choose the screen
+in the card or its properties. Add one card for each display you want to
+control. The card remembers the Windows monitor ID in `settings.monitorId`.
+An absent monitor leaves the card waiting until it returns or you choose a
+different monitor. Moving a cable to another port may change the ID.
+
+Brightness and contrast are applied on release. Choosing another input asks
+for confirmation because the screen may stop showing the PC. The widget
+works locally even when Home Assistant is offline.
 
 ## Lovelace dashboards and cards
 
@@ -89,6 +143,15 @@ hotkey, select **Clear** and then **Apply**.
 2. In WHAT Desktop, open **Profiles → Import Lovelace YAML**. You can also use the dashboard icon below **+** on the right sidebar.
 3. Paste the YAML and pick a paired home. If you haven't paired a home yet, you can save, edit and export a draft. The preview sends no commands and subscribes to no entities.
 4. For a dashboard, check the new profile name and choose **Create profile**. Your previous profile stays in **Profiles**. For one card, choose **Add card** on a freeform grid.
+
+Large YAML imports are checked in the background. If you edit the text
+again, the editor ignores results for earlier versions. Wait for the current
+preview to finish before saving.
+
+Some custom button cards inherit behaviour from a template or depend on a
+lock or protection rule. WHAT leaves those buttons read-only when it cannot
+apply the rule. Supported buttons ask for confirmation when the card or
+gesture requests it. Use Home Assistant Web for the original HACS controls.
 
 Try this dashboard with your own entity IDs.
 
@@ -132,7 +195,36 @@ WHAT renders supported cards with its native controls. Layouts adapt to the avai
 | Layout | Grids, horizontal and vertical stacks, headings with entity or button badges, conditional cards and common entity filters. State and numeric conditions support entity lists and comparisons against another entity in the same home. Unsupported visibility rules stay hidden outside Edit mode. |
 | Controls | Tiles, buttons, lights, climate, media and other entity controls use the actions granted to this PC. Tap, hold and double-tap can open details, navigate, toggle or call a supported action for one entity. |
 | Readings | Entities, glance, sensors, gauges, weather, camera snapshots, calendar and to-do cards. History and statistics graphs use WHAT's one-hour history and show each series separately. |
-| Web content | Markdown displays as plain text. Third-party cards keep their YAML and show a placeholder. WHAT does not run dashboard JavaScript, load external images or open arbitrary links. Use Home Assistant Web for the original frontend. |
+| Web content | Markdown displays as plain text. Unsupported cards keep their YAML and show a placeholder. WHAT does not run dashboard JavaScript, load external images or open arbitrary links. Use Home Assistant Web for the original frontend. |
+
+### Community dashboard cards
+
+Choose **Profiles → Import Lovelace YAML** and paste the complete dashboard
+so WHAT can find its views and reusable card definitions. Review the dashboard before connecting a home.
+WHAT draws supported parts locally. The dashboard keeps its YAML even when
+a particular card or option has no native equivalent.
+
+| Card family | Native interpretation |
+| --- | --- |
+| [layout-card](https://github.com/thomasloven/lovelace-layout-card) | Horizontal, vertical, grid and masonry layouts including `custom:horizontal-layout` as the view type. Column count adapts to the window. |
+| Stacks, [tabbed-card](https://github.com/kinghat/tabbed-card), swipe and expander cards | Stacks, tabs, pages and collapsible groups |
+| [Mushroom](https://github.com/piitaya/lovelace-mushroom), Bubble, mini-media-player, light and thermostat cards | Supported entity controls, chips, headings and permitted template captions. Bubble pop-ups require the web frontend. |
+| [button-card](https://github.com/custom-cards/button-card) | Common state rules, supported actions, labels, colours, icons and selected literal sensor references in custom fields. Dynamic JavaScript is never evaluated. |
+| Mini Graph, ApexCharts, Plotly, Uptime and WHAT Sensor Graph | Each named entity uses WHAT's one-hour history. The WHAT Display Layout card shows the linked entity and, with integration 0.0.6, a read-only diagram of enabled monitors. |
+| [state-switch](https://github.com/thomasloven/lovelace-state-switch) | Current shared entity state and a default card. Browser identity and user rules require the original frontend. |
+| [Decluttering](https://github.com/custom-cards/decluttering-card) and [Streamline](https://github.com/brunosabot/streamline-card) | One level of inline card templates with scalar variables and defaults |
+| Auto-entities, device-card and Volcano Hybrid | Fixed children, literal entity IDs, simple domain lists or shared device entities. Device lookup requires WHAT integration 0.0.6. |
+
+A button can call a named [Home Assistant script](https://www.home-assistant.io/integrations/script/)
+or use `script.turn_on` with a single script target and no variables. Both
+require the grant to run that script. Integration 0.0.6 supports an explicit
+toggle on a shared script with no fields when Home Assistant offers the
+toggle service. An unconfigured button never toggles a script by default.
+
+For exact CSS, browser scripting, custom charts or other frontend behaviour,
+open **Home Assistant Web**. Native rendering does not install HACS resources
+or modify the original dashboard. Custom fields, generated rows and expanded
+card definitions count towards the local rendering limits.
 
 **Large entity filters.** Use the arrows to check the next or previous group of entities. The range counts the rows being checked, including rows that don't match. Only the current page is evaluated. Each home can stream up to 128 distinct subscriptions at once. A filter can shrink its page to make room for a visible control. If results are partial, choose **Smaller pages** or free up subscriptions. A paused filter can be restarted with **Retry**.
 
@@ -224,7 +316,8 @@ can use up to 16 templated arguments. Literal values do not count towards this
 limit. Previewing only reads shared state.
 
 Use literal entity IDs with `states()`, `state_attr()`, `is_state()`,
-`is_state_attr()` and `has_value()`. The renderer supports conditions, numeric
+`is_state_attr()` and `has_value()`. Integration 0.0.6 also accepts
+`what_is_number('sensor.example')` for a numeric state check on a shared entity. The renderer supports conditions, numeric
 arithmetic and filters including `float`, `int`, `round`, `default` and `title`.
 For loops, dynamic entity discovery or time-driven calculations, define a template
 sensor in Home Assistant and share its result. Each expression can reference up to
@@ -261,6 +354,14 @@ Each Desktop profile holds up to 512 widgets.
 
 To change which entities a PC can see or operate, open **Settings > Devices & services > WHAT > Configure > Shared entities** for that PC in the relevant home. Existing pairings with saved restrictions keep them when you update. Pairings that have never had Desktop sharing configured use the default.
 
+The entity picker loads 25 results at a time as you scroll. It reuses the
+visible rows and keeps your position while the next results arrive. With
+integration 0.0.6 or later, the server can reuse the sorted list for up to 30 seconds.
+If Home Assistant is busy, the picker retries the same batch up to three times.
+Changing the search or leaving the picker cancels the retries.
+Start a fresh search to see newly added entities right away. Embedded
+entity-filter cards have their own limit for live subscriptions.
+
 Leave the search empty to browse entities. Choose an area or entity type to narrow
 the list, or type parts of the entity name, ID, device, area or integration in any
 order. For example, `kitchen ceiling` finds a light named Ceiling in the Kitchen.
@@ -280,11 +381,28 @@ to have history for that entity. Hover over the graph to see the nearest recorde
 reading, its unit when available, and its timestamp in your PC's time zone. This also works
 in the Sensor Browser's live widget preview. Device controls depend on the features the entity exposes.
 
-Camera widgets request a new snapshot one second after the last frame finishes loading.
-Hide or collapse the widget to stop requests. If a capture times out, WHAT keeps the last
-picture with a warning and retries every five seconds. After eight seconds without a
-different picture, the widget shows when the image last changed. A still scene can
-also trigger this notice.
+Select a camera widget and choose **Camera preview** in the visual editor. The target
+is 10 FPS by default. Choose 15 for faster motion, or 1 or 5 for slower cameras and
+lower bandwidth. Both camera widgets and Home Assistant entity widgets remember the
+setting (`cameraFps` in YAML). Imported Lovelace cards with `camera_view: live` target
+15 FPS. Other camera cards use 10.
+
+On a Lovelace `picture-entity` card, `camera_image` can show a different
+entity from the one named in `entity`. For example, a door sensor can show
+the front camera while keeping the door's status and tap actions. The home
+must allow access to each entity. Opening **More Info** for the camera
+already on the card keeps the same preview running.
+
+WHAT waits for each snapshot to arrive and decode before requesting another. Capture
+and decoding time count toward the frame interval. Actual motion depends on the camera,
+the Home Assistant provider and network latency. Cameras on the same home share the
+request budget with other widgets. Hide or collapse a widget to stop requests.
+
+Repeated identical images slow polling to at most 2 FPS after a second and 1 FPS
+after four seconds. A new picture restores the selected rate. If capture times out,
+WHAT keeps the last picture with a warning and retries every five seconds. After eight
+seconds without a different picture, the widget shows when the image last changed.
+A still scene can also trigger this notice.
 
 Some Creality cameras return an old snapshot even while live video is working. For
 go2rtc cameras, WHAT can then request a new frame from the same camera's Home Assistant

@@ -24,18 +24,19 @@ Item {
         anchors.fill: parent
         ColumnLayout {
             width: widgetScroll.availableWidth - 12
-            spacing: 12
+            spacing: Theme.spaceM
 
             Text {
                 font.family: Theme.fontFamily
                 visible: root.showHeading
-                text: "WHAT Desktop Settings"
+                text: qsTr("WHAT Desktop settings")
                 color: Theme.ink
                 font.pixelSize: Theme.fontSection
                 font.weight: Font.DemiBold
             }
 
             Rectangle {
+                visible: root.showHeading
                 Layout.fillWidth: true
                 Layout.preferredHeight: 1
                 color: Theme.separator
@@ -62,7 +63,7 @@ Item {
 
             Text {
                 font.family: Theme.fontFamily
-                text: "Use Board & navigation in the inspector for grid and zoom settings."
+                text: qsTr("Adjust the grid and zoom in Board & navigation.")
                 color: Theme.muted
                 font.pixelSize: Theme.fontCaption
                 wrapMode: Text.WordWrap

@@ -31,6 +31,9 @@ Rectangle {
     required property string heading
     required property string summary
     required property string keywords
+    // Editors with explicit Save or Apply actions can be hosted in the Wizard.
+    property bool dirty: false
+    signal discardRequested()
     property string toggleHelp: "Enable or disable " + heading + " collection. Saved sensor selections are retained when the module is disabled."
     property bool collapsed: true
     readonly property bool expanded: !collapsed

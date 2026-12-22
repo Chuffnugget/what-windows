@@ -20,12 +20,15 @@ Item {
     property var dashboardWidget: null
     readonly property bool isDashboard: dashboardWidget !== null
     readonly property var dashboardSettings: dashboardWidget?.settings || ({})
-    readonly property var dashboardData: isDashboard
-        ? backendManager.parseLovelaceYaml(dashboardSettings.lovelaceYaml || "") : null
+    LovelaceSource {
+        id: dashboardReader
+        source: board.isDashboard ? board.dashboardSettings.lovelaceYaml || "" : ""
+    }
+    readonly property var dashboardData: dashboardReader.result
     readonly property int dashboardView: dashboardLoader.item?.viewIndex ?? 0
     function openLovelace(mode, widgetId, path) {
         if (!profileReady || exiting || _applyingProfile || _exitRunning) return;
-        if (isDashboard && (mode === "edit" || mode === "append") && dashboardView < 0) {
+        if (isDashboard && (mode === "edit" || mode === "append") && (dashboardView < 0 || !dashboardData?.document?.views)) {
             mode = "dashboard";
             path = [];
         }
@@ -101,13 +104,14 @@ Item {
     clip: true
 
     // Layout locking is session-only: profiles always open ready to use.
+    readonly property var homes: backendManager.homeAssistant?.installations ?? []
     property bool editMode: false
     property bool editModifier: false
     readonly property bool profileReady: _activeProfileName.length > 0
     readonly property bool editing: profileReady && (editMode || editModifier)
     onEditingChanged: if (!editing) stopInteraction()
     property real editReveal: editing ? 1 : 0
-    Behavior on editReveal { NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
+    Behavior on editReveal { enabled: Theme.menuAnimations; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
     Rectangle {
         anchors.fill: parent
         z: 100
@@ -440,11 +444,11 @@ Item {
             || (!!source?.entityName && title === source.entityName.slice(0, 100));
     }
 
-    function updateWidgetTitle(id, title, followEntity) {
+    function updateWidgetTitle(id, title, followEntity, fromFile = false) {
         if (exiting)
             return;
         const idx = indexForWidgetId(id);
-        const value = String(title).trim().slice(0, Templates.expression(title) ? 1024 : 100);
+        const value = String(title).trim().slice(0, !fromFile && Templates.expression(title) ? 1024 : 100);
         if (idx < 0 || !value.length)
             return;
         const widget = cardsModel.get(idx);
@@ -452,6 +456,8 @@ Item {
             patchWidgetSettings(id, {followEntityName: followEntity === true});
         if (widget.cardTitle === value) return;
         cardsModel.setProperty(idx, "cardTitle", value);
+        if (!fromFile && widget.kind === "Document" && widget.settings?.documentRef)
+            patchWidgetSettings(id, {documentTitleTemplate: Templates.expression(value)});
         refreshJumpWidths();
         layoutRevision++;
         scheduleAutoSave("renameWidget");
@@ -518,6 +524,14 @@ Item {
         if (w.kind === current.kind && definition(w.kind).filter && w.title !== current.title
                 && w.settings.followEntityName === current.settings?.followEntityName)
             w.settings.followEntityName = false;
+        if (current.settings?.documentRef !== undefined || w.settings.documentRef !== undefined) {
+            if (w.kind !== "Document" || !w.settings.documentRef) {
+                if (w.title === current.title) w.title = _defaultTitleForKind(w.kind);
+                clearDocumentSettings(w.settings);
+            } else if (w.title !== current.title) {
+                w.settings.documentTitleTemplate = Templates.expression(w.title);
+            }
+        }
         cardsModel.set(index, {kind: w.kind, cardTitle: w.title, posX: w.posX, posY: w.posY, w: w.w, h: w.h});
         cardsModel.setProperty(index, "settings", w.settings);
         cardsModel.setProperty(index, "startCollapsed", !shortcut && nextState.collapsed);
@@ -889,7 +903,7 @@ Item {
         if (idx < 0)
             return "";
         const m = cardsModel.get(idx);
-        if (Templates.expression(m.cardTitle))
+        if (!Templates.literalTitle(m.kind, m.settings) && Templates.expression(m.cardTitle))
             return cardRepeater.itemAt(idx)?.item?.title || definition(m.kind).title || m.kind;
         return (m && m.cardTitle !== undefined) ? String(m.cardTitle) : "";
     }
@@ -1773,6 +1787,17 @@ Item {
             cb();
     }
 
+    function prepareStudio() {
+        closeWidgetContextMenu();
+        ctx.close();
+        inspectorOpen = false;
+        editMode = true;
+    }
+    function selectedCardItem() {
+        const index = indexForWidgetId(selectedWidgetId);
+        return index >= 0 ? cardRepeater.itemAt(index)?.item ?? null : null;
+    }
+
     function showWidgetMenu(anchor) {
         if (exiting || !profileReady)
             return;
@@ -1827,6 +1852,69 @@ Item {
 
     property point lastClick: Qt.point(0, 0)
 
+    function clearDocumentSettings(settings) {
+        for (const field of ["documentRef", "documentTitleTemplate", "documentPage", "documentScale", "documentText"])
+            delete settings[field];
+    }
+    function attachDocument(id, file) {
+        if (!id || !file?.reference || !patchWidgetSettings(id, {documentRef: file.reference,
+                documentTitleTemplate: false, documentPage: 0, documentScale: 0, documentText: false})) return false;
+        updateWidgetTitle(id, file.name, false, true);
+        return true;
+    }
+    function dropDocuments(urls, px, py) {
+        if (!profileReady || isDashboard || exiting || _applyingProfile || _exitRunning) return 0;
+        const at = Qt.point((px + offsetX) / zoom, (py + offsetY) / zoom);
+        let added = 0;
+        for (const url of urls) {
+            const file = backendManager.linkDocument(url);
+            if (!file.reference) continue;
+            const id = addWidget("Document", undefined, undefined, at, false);
+            if (!id) break;
+            if (attachDocument(id, file)) ++added;
+        }
+        return added;
+    }
+    DropArea {
+        id: files
+        objectName: "documentDropArea"
+        anchors.fill: parent
+        enabled: board.profileReady && !board.isDashboard && !board.exiting
+        z: 85
+        onEntered: drag => {
+            drag.accepted = drag.hasUrls && !!(drag.supportedActions & Qt.CopyAction)
+                && Array.from(drag.urls).some(url => backendManager.acceptsDocument(url));
+        }
+        onDropped: drop => {
+            if ((drop.supportedActions & Qt.CopyAction) && board.dropDocuments(drop.urls, drop.x, drop.y))
+                drop.accept(Qt.CopyAction);
+            else drop.accepted = false;
+        }
+        Rectangle {
+            visible: files.containsDrag
+            anchors.fill: parent
+            border.color: Theme.accent
+            border.width: 2
+            color: Qt.rgba(Theme.accent.r, Theme.accent.g, Theme.accent.b, 0.08)
+            Rectangle {
+                anchors.centerIn: parent
+                width: dropLabel.implicitWidth + 36
+                height: 52
+                radius: Theme.cardRadius
+                color: Theme.surface
+                border.color: Theme.accent
+                Text {
+                    id: dropLabel
+                    anchors.centerIn: parent
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontSection
+                    color: Theme.ink
+                    text: qsTr("Drop to add a document viewer")
+                }
+            }
+        }
+    }
+
     function addEntityWidget(installation, entity, worldPosition, inspect) {
         if (exiting || _exitRunning || _applyingProfile)
             return "";
@@ -1834,7 +1922,7 @@ Item {
         loadAfterSplash();
         if (isDashboard) {
             const binding = dashboardSettings.display;
-            if (dashboardData?.error || !binding?.installationId || binding.reviewRequired ||
+            if (!dashboardData?.document?.views || dashboardData.error || !binding?.installationId || binding.reviewRequired ||
                     binding.installationId !== installation.id || dashboardView < 0) {
                 widgetLimitReached(qsTr("Choose a dashboard for this home or switch to a freeform profile."));
                 return "";
@@ -2104,11 +2192,20 @@ Item {
                     }
                     modelId: idKey
                     readonly property var entityTile: contentLoader.item && "homeName" in contentLoader.item ? contentLoader.item : null
-                    readonly property var savedSource: settings?.display?.entityId ? settings.display : settings?.action
-                    title: Templates.expression(cardTitle) ? String(templateSet.resolved("name", board.definition(kind).title || kind))
+                    readonly property var savedSource: settings?.display?.entityId || kind === "HaLovelace"
+                        ? settings?.display : settings?.action
+                    title: Templates.literalTitle(kind, settings) ? cardTitle
+                        : Templates.expression(cardTitle) ? String(templateSet.resolved("name", board.definition(kind).title || kind))
                         : board.followsEntityName(kind, cardTitle, settings)
                         ? entityTile?.entityName || savedSource?.entityName || cardTitle : cardTitle
                     homeLabel: entityTile?.homeName || (savedSource?.entityId ? EntityBindings.homeLabel(backendManager.homeAssistant, savedSource) : "")
+                    // Keep the actual installation even when the reading is supplied by this PC.
+                    readonly property string sourceId: savedSource?.installationId || ""
+                    readonly property int homeIndex: sourceId ? board.homes.findIndex(site => site.id === sourceId) : -1
+                    sourceLabel: homeIndex >= 0 ? board.homes[homeIndex].displayName
+                        : homeLabel || savedSource?.installationName || (sourceId ? qsTr("Unpaired") : "")
+                    showSource: !!sourceLabel && (board.homes.length !== 1 || homeIndex < 0 || editable || entityTile?.separateTarget === true)
+                    sourceIndex: board.homes.length > 1 ? homeIndex + 1 : 0
                     iconName: displaySettings?.icon || board.defaultWidgetIcon(kind, displaySettings)
                     iconColor: Theme.widgetIconColor(displaySettings)
                     x: posX
@@ -2133,7 +2230,7 @@ Item {
                     pickBoard: world.boardRef
                     pickIdKey: idKey
 
-                    animateIn: true
+                    animateIn: Theme.menuAnimations
                     spawnDelayMs: (spawnDelayRoleMs !== undefined ? spawnDelayRoleMs : 0)
                     spawnDurationMs: world.boardRef.spawnDurationMs
 
@@ -2284,6 +2381,7 @@ Item {
         sourceComponent: LovelaceDashboard {
             board: dashboardLoader.owner
             document: board.dashboardData?.document || ({views: []})
+            expandedViews: board.dashboardData?.expandedViews || null
             dashboardPath: typeof board.dashboardSettings.dashboardPath === "string" ? board.dashboardSettings.dashboardPath : ""
             installationId: board.dashboardSettings.display?.installationId || ""
             reviewRequired: !!board.dashboardSettings.display?.reviewRequired || !installationId
@@ -2306,7 +2404,8 @@ Item {
         z: 11
         anchors.centerIn: parent
         visible: board.isDashboard && !dashboardLoader.active
-        text: qsTr("Repair dashboard YAML")
+        enabled: !dashboardReader.busy
+        text: dashboardReader.busy ? qsTr("Loading dashboard…") : qsTr("Repair dashboard YAML")
         onClicked: board.openLovelace("dashboard")
     }
     MouseArea {

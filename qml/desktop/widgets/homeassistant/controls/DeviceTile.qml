@@ -10,6 +10,8 @@ WidgetScroll {
     id: device
     reserveResizeHandle: !!tile?.inCard
     property var tile: null
+    readonly property bool compact: availableHeight < 102
+    readonly property bool spacious: availableHeight >= 134 && availableWidth >= 270
     readonly property var commands: tile?.actionRow?.actions || []
 
 
@@ -36,7 +38,10 @@ WidgetScroll {
         && Presentation.validNumber(temperatureField.min) && Presentation.validNumber(temperatureField.max)
         && temperatureField.max > temperatureField.min && Number(temperatureField.step ?? 1) > 0
     readonly property bool inlineSlider: !!chosen.id && Presentation.typeFor(chosen, tile?.actionRow || {}) === "slider" && !stepper
-    readonly property var alternatives: other.filter(action => Presentation.key(action) !== Presentation.key(chosen))
+    // Keep transport controls together. The inverse play/pause action and
+    // secondary services stay available in More with their original grants.
+    readonly property bool useMenu: quick.length > 0 && !inlineSlider && !stepper
+    readonly property var alternatives: useMenu ? other : other.filter(action => Presentation.key(action) !== Presentation.key(chosen))
     // Keep the open menu stable when a state update only replaces the action objects.
     readonly property string alternativesModel: JSON.stringify(alternatives.map(action => ({key: Presentation.key(action), label: action.label})))
     readonly property string quickKeys: JSON.stringify(quick.map(Presentation.key))
@@ -50,7 +55,8 @@ WidgetScroll {
     ColumnLayout {
         id: form
         width: Math.max(0,device.availableWidth - (device.contentHeight > device.availableHeight ? 10 : 0))
-        spacing: Theme.spaceS
+        spacing: device.compact ? 2 : device.spacious ? Theme.spaceL : Theme.spaceS
+        y: Math.max(0, (device.availableHeight - implicitHeight) / 2)
         RowLayout {
             Layout.fillWidth: true
             DeviceFace {
@@ -58,20 +64,28 @@ WidgetScroll {
                 Layout.minimumWidth: 0
                 tile: device.tile
                 stateObjectName: "desktopDeviceState"
+                compact: device.compact
+                spacious: device.spacious
                 showThermostatTarget: !device.stepper || !device.tile?.editsDisplayedState
                 showDeviceLevel: !device.inlineSlider || !device.tile?.editsDisplayedState
             }
             ChoiceBox {
                 id: moreControls
                 objectName: "desktopAdditionalControls"
-                Layout.preferredWidth: Math.min(84, form.width * 0.42)
+                readonly property bool iconOnly: form.width < 260
+                Layout.preferredWidth: iconOnly ? Theme.controlHeight : 80
+                leftPadding: iconOnly ? 0 : Theme.spaceM
+                rightPadding: iconOnly ? 0 : 28
                 implicitHeight: Theme.compactHeight
                 visible: device.alternatives.length > 0
                 model: JSON.parse(device.alternativesModel)
                 currentIndex: -1
                 textRole: "label"
-                displayText: qsTr("More")
-                Accessible.name: qsTr("More controls")
+                displayText: iconOnly ? "" : qsTr("More")
+                Accessible.name: qsTr("More controls · %1").arg(device.tile?.actionTargetName || device.tile?.entityName || "")
+                ToolTip.text: Accessible.name
+                ToolTip.visible: iconOnly && (hovered || visualFocus)
+                ToolTip.delay: Theme.toolTipDelay
                 enabled: !!device.tile?.canAct
                 popup.width: Math.min(230, form.width)
                 popup.x: moreControls.width - moreControls.popup.width
@@ -85,6 +99,8 @@ WidgetScroll {
         RowLayout {
             Layout.fillWidth: true
             visible: device.quick.length > 0
+            Layout.maximumWidth: Math.min(form.width, device.quick.length * (device.spacious ? 84 : 68))
+            Layout.alignment: Qt.AlignLeft
             spacing: Theme.spaceXs
             Repeater {
                 model: JSON.parse(device.quickKeys)
@@ -93,7 +109,8 @@ WidgetScroll {
                     readonly property var command: device.quick.find(action => Presentation.key(action) === modelData)
                     Layout.fillWidth: true
                     Layout.preferredWidth: 1
-                    compact: true
+                    compact: !device.spacious
+                    primary: !!command && ["media_player.media_pause", "media_player.media_play"].includes(command.id)
                     glyph: Presentation.actionIcon(command?.id)
                     text: device.quick.length === 1 ? command?.label || "" : ""
                     Accessible.name: command?.label || ""
@@ -113,7 +130,7 @@ WidgetScroll {
         RowLayout {
             Layout.fillWidth: true
             visible: device.stepper
-            PanelLabel { Layout.fillWidth: true; text: qsTr("Setpoint") }
+            PanelLabel { Layout.fillWidth: true; text: qsTr("Target"); elide: Text.ElideRight; maximumLineCount: 1 }
             ActionButton {
                 compact: true
                 text: "−"
@@ -122,6 +139,8 @@ WidgetScroll {
                 onClicked: device.adjustTemperature(-1)
             }
             PanelLabel {
+                font.pixelSize: device.compact ? Theme.fontCard : Theme.fontSection
+                font.features: ({"tnum": 1})
                 text: device.stepper ? Presentation.displayNumber(device.tile.actionRow, "temperature", device.targetTemperature) : ""
                 font.weight: Font.DemiBold
                 color: Theme.ink
@@ -135,8 +154,9 @@ WidgetScroll {
             }
         }
         ActionButton {
-            Layout.fillWidth: true
-            visible: !!device.chosen.id && !device.stepper && !device.inlineSlider
+            Layout.alignment: Qt.AlignLeft
+            Layout.maximumWidth: form.width
+            visible: !device.useMenu && !!device.chosen.id && !device.stepper && !device.inlineSlider
             compact: true
             glyph: Presentation.actionIcon(device.chosen.id)
             text: device.chosen.label || ""

@@ -47,10 +47,12 @@ public:
     QString profileDirectory() const { return directory_; }
     DesktopHomeAssistant *homeAssistant() const { return homeAssistant_; }
     DesktopIconLibrary *iconLibrary();
+    void setDisplays(const QVariantMap &value);
     Q_INVOKABLE bool addEntityWidget(const QString &installationId, const QVariantMap &entity);
     QQuickWindow *window() const;
     void setMainWindow(QQuickWindow *window);
     void setEnabled(bool enabled);
+    Q_INVOKABLE void setEnabledFromWizard(bool enabled);
     void setOpenOnStart(bool enabled);
     void setWindowed(bool enabled);
     Q_INVOKABLE bool open();
@@ -65,15 +67,18 @@ public:
 public slots:
     void quitApplication();
 signals:
+    void monitorCommand(const QVariantMap &arguments);
+    void monitorStateRequested();
     void configurationChanged();
     void stateChanged();
     void monitorsChanged();
     void diagnostic(const QString &message);
 private slots:
     void dismissOverlay();
-    void finishClose() { shutdown(); }
+    void queueClose();
     void reportError(const QString &message);
 private:
+    void configureEnabled(bool value, bool openNow);
     bool eventFilter(QObject *watched, QEvent *event) override;
     bool nativeEventFilter(const QByteArray &type, void *message, qintptr *result) override;
     bool registerHotkey(const QString &text);
@@ -81,6 +86,9 @@ private:
     void toggleDesktop();
     QString hotkeyError_;
     int hotkeyId_ = 0;
+    // A queued callback can outlive the canvas or a shortcut registration.
+    quint64 canvasGeneration_ = 0;
+    quint64 hotkeyGeneration_ = 0;
     bool glowUpdateQueued_ = false;
     void updateMainWindowGlow();
     void watchScreen(QScreen *screen);

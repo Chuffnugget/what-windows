@@ -90,6 +90,7 @@ ApplicationWindow {
         || setupDialog.blocksWebView
         || reportDialog.blocksWebView
         || rotateDialog.blocksWebView
+        || wizardLoader.item?.blocksWebView === true
         || overviewPage.blocksWebView
 
     function openModule(key) {
@@ -741,6 +742,9 @@ ApplicationWindow {
                     return;
                 }
                 window.previewPage = page;
+                // Only automatic startup should open the short new-features flow.
+                if (page === 10 && wizardLoader.status === Loader.Ready && wizardLoader.item.updatesOnly)
+                    wizardLoader.item.fullSetup();
                 if (page === 4)
                     controller.ensureSpecs();
             }
@@ -944,6 +948,35 @@ ApplicationWindow {
                     }
                 }
 
+                AppPage {
+                    title: "Wizard"
+                    subtitle: "Set up this PC and connect your home."
+
+                    contentItem: Loader {
+                        id: wizardLoader
+                        // A sidebar or tray visit must not destroy unsubmitted form fields.
+                        property bool keepDraft: false
+                        active: window.previewPage === 10 || mainPageStack.shownIndex === 10 || keepDraft
+                        sourceComponent: WizardPage {
+                            controller: window.controller
+                            backdropSource: applicationSurface
+                            onDraftChanged: wizardLoader.keepDraft = !!draft
+                            onNotify: message => window.notify(message)
+                            onLeave: destination => window.previewPage = destination
+                            onAction: name => {
+                                switch (name) {
+                                case "certificate": window.openCertificateRenewal(); break;
+                                case "portable": window.openPortableSettings(); break;
+                                case "commands": window.previewPage = 8; break;
+                                case "hwinfo": setupDialog.open(); break;
+                                case "clearWeb": clearWebDataDialog.open(); break;
+                                case "custom": window.previewPage = 1; sensorLibrary.open(); break;
+                                case "wallpaper": window.previewPage = 1; wallpaperControls.open(); break;
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             Item {
@@ -957,9 +990,12 @@ ApplicationWindow {
 
                     HintLabel {
                         objectName: "connectionModeFooter"
-                        text: (controller.installationConfiguration.some(entry => entry.enabled && (entry.type === "api" ? !!entry.url : entry.mqtt.scope === "cloud"))
-                            ? "LOCAL + CLOUD ENABLED"
-                            : "LOCAL ONLY") + (window.status.connectionTransport === "cloud"
+                        readonly property bool cloud: controller.installationConfiguration.some(entry =>
+                            entry.enabled && (entry.type === "api" ? !!entry.url : entry.mqtt.scope === "cloud"))
+                        readonly property bool local: controller.installationConfiguration.some(entry =>
+                            entry.enabled && (entry.type === "api" ? entry.allowLan !== false : entry.mqtt.scope === "local"))
+                        text: (cloud ? (local ? "LOCAL + CLOUD ENABLED" : "CLOUD ONLY")
+                            : local ? "LOCAL ONLY" : "NO ACTIVE ROUTES") + (window.status.connectionTransport === "cloud"
                             ? " · CLOUD CONNECTED"
                             : window.status.connectionTransport === "local"
                             ? " · LOCAL CONNECTED"
