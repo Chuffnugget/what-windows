@@ -19395,6 +19395,20 @@ private slots:
             QVERIFY(!WindowsCommands::validate("open_url", {{"value", url}}).isEmpty());
         QVERIFY(WindowsCommands::validate("open_url", {{"value", "https://example.org/path?a=b"}}).isEmpty());
         QVERIFY(!WindowsCommands::validate("seek", {{"value", -1}}).isEmpty());
+        for (const auto &action : {"play", "pause", "stop", "next", "previous", "seek", "shuffle", "repeat"})
+            QCOMPARE(WindowsCommands::permission(action), QString("media"));
+        for (const auto &action : {"play", "pause", "stop", "next", "previous"})
+            QVERIFY(!WindowsCommands::validate(action, {{"value", 1}}).isEmpty());
+        QVERIFY(WindowsCommands::validate("seek", {{"value", 0}}).isEmpty());
+        QVERIFY(WindowsCommands::validate("seek", {{"value", 604800}}).isEmpty());
+        QVERIFY(!WindowsCommands::validate("seek", {{"value", 604801}}).isEmpty());
+        QVERIFY(!WindowsCommands::validate("seek", {}).isEmpty());
+        QVERIFY(WindowsCommands::validate("shuffle", {{"value", true}}).isEmpty());
+        QVERIFY(!WindowsCommands::validate("shuffle", {{"value", 1}}).isEmpty());
+        for (const auto &mode : {"off", "one", "all"})
+            QVERIFY(WindowsCommands::validate("repeat", {{"value", mode}}).isEmpty());
+        QVERIFY(!WindowsCommands::validate("repeat", {{"value", "track"}}).isEmpty());
+        QVERIFY(WindowsCommands::execute("play", {}, [] { return true; }).contains("cancelled"));
     }
 
     void haFeedbackIsNegotiatedAndRejectsStaleReplies() {
@@ -20538,6 +20552,37 @@ private slots:
             QVERIFY(find(id)["value"].isNull());
             QVERIFY(!QJsonDocument(c->snapshot()).toJson().contains("PRIVATE FIXTURE"));
         }
+    }
+
+    // The media panel's transport capabilities are control metadata: they must
+    // survive per-sensor publishing denials so HA can offer the transport
+    // buttons, while content readings keep honouring explicit denials.
+    void mediaCapabilitiesReachControlValuesWhenUnshared() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        local.stopService();
+        local.setModuleEnabled("windows", true);
+        local.setControlPermission("media", true);
+        local.saveSources({{"media", true}, {"media_titles", true}});
+        local.mediaClock.restart();
+        local.mergeReadings("windows",
+                            {row("win_media_state", "Playing", "text"),
+                             row("win_media_can_play", true, "binary"),
+                             row("win_media_can_seek", true, "binary"),
+                             row("win_media_title", "Fixture", "text")},
+                            7);
+        local.setSensorPublishing("win_media_can_play", 0, false, -1);
+        local.setSensorPublishing("win_media_can_seek", 0, false, -1);
+        local.setSensorPublishing("win_media_title", 0, false, -1);
+        const QJsonObject frame{{"_publishing", local.publishingPolicies}, {"controls", local.controlState()}};
+        const auto values =
+            PublishingPolicy{}.apply(frame, false, 0)["controls"].toObject()["values"].toObject();
+        QVERIFY2(values.contains("win_media_can_play"), qPrintable(QJsonDocument(values).toJson()));
+        QVERIFY(values.value("win_media_can_play").toBool());
+        QVERIFY(values.value("win_media_can_seek").toBool());
+        // Explicit denials still apply to content readings copied from sensors.
+        QVERIFY(!values.contains("win_media_title"));
+        QVERIFY(values.contains("win_media_state"));
     }
 
     // Regression guard: win_media_album_art matches the win_media_ prefix but
