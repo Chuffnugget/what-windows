@@ -5,7 +5,7 @@ project(
     LANGUAGES C CXX RC
 )
 # Leave empty for stable releases; use beta.1, beta.2, etc. for prereleases.
-set(WHAT_PRERELEASE "beta.17")
+set(WHAT_PRERELEASE "beta.24")
 if(WHAT_PRERELEASE AND NOT WHAT_PRERELEASE MATCHES "^beta\\.[1-9][0-9]*$")
     message(FATAL_ERROR "WHAT_PRERELEASE must be empty or beta.N")
 endif()
@@ -157,6 +157,7 @@ qt_add_executable(
     src/modules/beacn/ControllerBeacn.cpp
     src/app/SensorTrayManager.cpp
     src/app/SensorTrayManager.h
+    src/app/SensorSearch.h
     src/app/DesktopIconOptions.h
     src/app/TaskbarIconManager.cpp
     src/app/TaskbarIconManager.h
@@ -351,7 +352,7 @@ set(WHAT_QML_FILES
     qml/sensors/BrowserColour.qml
     qml/sensors/BrowserDeviceControls.qml
     qml/sensors/BrowserFlux.qml
-    qml/sensors/FluxActionAccess.qml
+    qml/sensors/BrowserControlAccess.qml
     qml/sensors/BrowserAudioMeter.qml
     qml/sensors/BrowserMeter.qml
     qml/sensors/SensorDeliveryEditor.qml
@@ -361,6 +362,7 @@ set(WHAT_QML_FILES
     qml/pages/SettingsPage.qml
     qml/pages/SpecsPage.qml
     qml/pages/TaskbarPage.qml
+    qml/pages/TraySensorPicker.qml
 )
 # Compile Direct3D bytecode during the build when the SDK tool is available.
 # Other toolchains can still package HLSL for Qt's normal runtime compilation.
@@ -516,6 +518,7 @@ if(BUILD_TESTING)
         src/modules/beacn/ControllerBeacn.cpp
         src/app/SensorTrayManager.cpp
         src/app/SensorTrayManager.h
+        src/app/SensorSearch.h
         src/app/DesktopIconOptions.h
         src/app/TaskbarIconManager.cpp
         src/app/TaskbarIconManager.h

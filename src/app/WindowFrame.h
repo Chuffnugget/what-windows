@@ -3,6 +3,7 @@
 #include <dwmapi.h>
 #include "WindowActivation.h"
 #include <functional>
+#include <optional>
 #include <QAbstractNativeEventFilter>
 #include <QCoreApplication>
 
@@ -10,6 +11,7 @@
 // No ToolWindow flag: the ordinary taskbar button and Alt+Tab entry are retained.
 class WindowFrame final : public QAbstractNativeEventFilter {
     HWND handle;
+    std::optional<bool> appliedAnimations;
 
 public:
     std::function<void()> openRequested;
@@ -29,8 +31,13 @@ public:
     }
 
     void setAnimationsEnabled(bool enabled) {
+        // UI refreshes include every sensor update. Only cross into the
+        // desktop compositor when this window's preference actually changes.
+        if (appliedAnimations == enabled)
+            return;
         const BOOL disabled = !enabled;
-        DwmSetWindowAttribute(handle, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled));
+        if (SUCCEEDED(DwmSetWindowAttribute(handle, DWMWA_TRANSITIONS_FORCEDISABLED, &disabled, sizeof(disabled))))
+            appliedAnimations = enabled;
     }
 
     ~WindowFrame() override {
@@ -43,6 +50,8 @@ public:
         auto *msg = static_cast<MSG *>(message);
         if (msg->hwnd != handle)
             return false;
+        if (msg->message == WM_DWMCOMPOSITIONCHANGED)
+            appliedAnimations.reset();
         if (msg->message == whatInstallerQuitMessage()) {
             // Finish this native callback before exiting the event loop. Normal
             // stack destruction still saves settings and disposes the workers.

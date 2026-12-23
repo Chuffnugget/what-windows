@@ -9,12 +9,14 @@ Item {
     required property string mode
     required property var source
     required property var path
+    property var navigationPath: path
     required property var board
     required property string installationId
     required property bool live
     property bool reviewRequired: false
     property int depth: 0
     property var viewport: null
+    property real originX: 0
     property real originY: 0
     signal navigate(string path)
     signal editCard(var path)
@@ -29,6 +31,8 @@ Item {
     readonly property bool plainRows: !!currentFilter && mode === "entities" && depth < 32
         && source.entities instanceof Array && source.entities.every(row => typeof row === "string")
     ListModel { id: shown }
+    signal syncRowsRequested()
+    onSyncRowsRequested: syncRows()
     function syncRows() {
         if (!plainRows) return;
         const indices = [];
@@ -64,12 +68,12 @@ Item {
             }
         }
         if (shown.count > indices.length) shown.remove(indices.length, shown.count - indices.length);
-        Qt.callLater(measure);
+        Qt.callLater(measureRequested);
     }
     function resetRows() {
         measuredTracks = null;
         if (shown.count) shown.clear();
-        if (plainRows) Qt.callLater(syncRows);
+        if (plainRows) Qt.callLater(syncRowsRequested);
     }
     onPlainRowsChanged: resetRows()
     Connections {
@@ -79,7 +83,7 @@ Item {
         }
         function onOffsetChanged() { group.resetRows(); }
         // A one-row page has identical bounds in Use and Edit.
-        function onEditingChanged() { Qt.callLater(group.syncRows); }
+        function onEditingChanged() { Qt.callLater(group.syncRowsRequested); }
     }
     // A plain row has a name and a state. Reserve their space even when the
     // control is far outside the scroll area. A visible row measures itself.
@@ -94,7 +98,20 @@ Item {
         id: selector
         width: group.width
         active: group.mode === "tabs" || group.mode === "slides" || group.mode === "expandable"
-        sourceComponent: CommunitySelector { mode: group.mode; source: group.source }
+        sourceComponent: CommunitySelector {
+            mode: group.mode
+            source: group.source
+            choices: group.viewport?.selectorChoices ?? null
+            choiceKey: choices && group.navigationPath[0] === "views" ? JSON.stringify(group.navigationPath) : ""
+        }
+    }
+    // Read-only wrappers have no YAML edit path. Keep navigation beneath the
+    // nearest real card so deleting or replacing it also clears its choices.
+    function childNavigation(entry, index) {
+        if (entry.path?.[0] === "views" || navigationPath[0] !== "views") return entry.path ?? [];
+        const position = mode === "tabs" || mode === "slides"
+            ? selector.item?.selected ?? 0 : (currentFilter?.offset ?? 0) + index;
+        return navigationPath.concat("@" + mode, position);
     }
     readonly property bool retainOffscreen: {
         for (let i = 0; i < cards.count; ++i)
@@ -125,6 +142,10 @@ Item {
     // Coalesce size changes from sibling loaders before placing the next row.
     // Reading height directly from the loaded items would also measure the
     // extra space assigned by square grids and explicit grid_options.rows.
+    // A parent can collapse before this event runs. Queue the signal so Qt
+    // can detach the handler when it clears the Loader's QML context.
+    signal measureRequested()
+    onMeasureRequested: measure()
     function measure() {
         const heights = [];
         for (let i = 0; i < cards.count; ++i)
@@ -144,15 +165,15 @@ Item {
     }
     onEntriesChanged: {
         placed = false;
-        if (plainRows) Qt.callLater(syncRows);
+        if (plainRows) Qt.callLater(syncRowsRequested);
     }
     onSourceChanged: resetRows()
     onInstallationIdChanged: resetRows()
-    onTracksChanged: Qt.callLater(measure)
+    onTracksChanged: Qt.callLater(measureRequested)
     Repeater {
         id: cards
         model: group.plainRows ? shown : group.entries
-        onItemRemoved: Qt.callLater(group.measure)
+        onItemRemoved: Qt.callLater(group.measureRequested)
         delegate: Loader {
             id: slot
             required property int index
@@ -164,8 +185,12 @@ Item {
             y: group.headerHeight + (box?.y ?? 0)
             width: group.tracks.cells[index]?.width ?? 0
             height: box?.height ?? 0
+            readonly property bool inColumn: group.viewport?.contentX === undefined
+                || (group.originX + x < group.viewport.contentX + group.viewport.width
+                    && group.originX + x + Math.max(1, width) > group.viewport.contentX)
             readonly property bool nearView: {
                 if (!group.plainRows || !group.viewport) return true;
+                if (!inColumn) return false;
                 const top = group.originY + group.headerHeight
                     + (box?.height ? box.y : index * (group.rowHeight + group.gap));
                 const start = group.viewport.contentY ?? 0;
@@ -192,6 +217,7 @@ Item {
                 setSource(Qt.resolvedUrl("LovelaceCard.qml"), {
                     card: Qt.binding(() => slot.entry.card),
                     path: Qt.binding(() => slot.entry.path),
+                    navigationPath: Qt.binding(() => group.childNavigation(slot.entry, slot.index)),
                     section: Qt.binding(() => !!slot.entry.section),
                     board: Qt.binding(() => group.board),
                     installationId: Qt.binding(() => group.installationId),
@@ -200,6 +226,7 @@ Item {
                     live: Qt.binding(() => group.live && group.placed && !group.currentFilter?.editing),
                     reviewRequired: Qt.binding(() => group.reviewRequired),
                     viewport: Qt.binding(() => group.viewport),
+                    originX: Qt.binding(() => group.originX + slot.x),
                     originY: Qt.binding(() => group.originY + slot.y),
                     depth: group.depth + 1
                 });
@@ -216,17 +243,17 @@ Item {
                     readonly property bool preview: !!group.currentFilter?.editing
                     onPreviewChanged: clearInteraction()
                     onRetainOffscreenChanged: slot.retaining = retainOffscreen
-                    live: group.live && group.placed && !group.currentFilter?.editing
+                    live: group.live && group.placed && slot.inColumn && !group.currentFilter?.editing
                           && (!group.viewport || (rowY < group.viewport.contentY + group.viewport.height
                               && rowY + Math.max(1, slot.height) > group.viewport.contentY))
                 }
             }
-            onLoaded: Qt.callLater(group.measure)
-            onActiveChanged: Qt.callLater(group.measure)
+            onLoaded: Qt.callLater(group.measureRequested)
+            onActiveChanged: Qt.callLater(group.measureRequested)
             Connections {
                 target: slot.item
                 ignoreUnknownSignals: true // A direct leaf has no editCard signal.
-                function onImplicitHeightChanged() { Qt.callLater(group.measure); }
+                function onImplicitHeightChanged() { Qt.callLater(group.measureRequested); }
                 function onNavigate(path) { group.navigate(path); }
                 function onEditCard(path) { group.editCard(path); }
             }

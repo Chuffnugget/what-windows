@@ -7,15 +7,13 @@
 #include <QUuid>
 #include <QRegularExpression>
 
-namespace {
 // win_media_album_art matches the win_media_ prefix but is metadata, not a
 // control: mirroring its Base64 value into controls.values would exceed the
 // 512-character control-value limit and invalidate the entire controls frame.
-bool isMediaControlId(const QString &id) {
+bool Controller::isMediaControlId(const QString &id) {
     return id != "win_media_album_art" &&
            (id.startsWith("win_media_") || id == "win_audio_volume" || id == "win_audio_muted");
 }
-} // namespace
 
 QJsonObject Controller::controlPermissions() const {
     QJsonObject result;

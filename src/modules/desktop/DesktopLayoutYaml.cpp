@@ -3,6 +3,7 @@
 #include "DesktopLovelace.h"
 #include "app/ConfigurationFile.h"
 #include "app/SettingsStore.h"
+#include "comms/NetworkServiceCamera.h"
 #include <QFile>
 #include <QHash>
 #include <QJsonArray>
@@ -82,7 +83,7 @@ QJsonObject settingDefaults(const QString &kind) {
             if (!entry.value("navigation").toBool()) options["caption"] = "";
             if (QStringList{"HaGauge","HaValue","HaEntity","HaSlider","HaNumber"}.contains(kind))
                 options["decimals"] = QJsonValue::Null;
-            if (kind == "HaEntity" || kind == "HaCamera") options["cameraFps"] = 10;
+            if (kind == "HaEntity" || kind == "HaCamera") options["cameraFps"] = 24;
             if (entry.value("navigation").toBool()) {
                 options["iconOnly"] = false;
                 options["panAnimated"] = true;
@@ -186,9 +187,11 @@ QJsonObject DesktopLayoutYaml::decodeWidget(const QJsonObject &doc, QString &err
         if (!target.isString() || (!target.toString().isEmpty() && !id.match(target.toString()).hasMatch()))
             return fail("Use a monitor ID from this PC or leave monitorId empty.");
     }
-    if (defaults.contains("cameraFps") && settings.contains("cameraFps")
-            && !QJsonArray{1, 5, 10, 15}.contains(settings.value("cameraFps")))
-        return fail("Use 1, 5, 10 or 15 for settings.cameraFps.");
+    if (defaults.contains("cameraFps") && settings.contains("cameraFps")) {
+        const int fps = settings.value("cameraFps").toInt();
+        if (fps != 1 && !DesktopCameraFlow::validRate(fps))
+            return fail("Use 1, 5, 10, 15, 24 or 30 for settings.cameraFps.");
+    }
     if (kind == "HaLovelace") {
         if (settings.contains("lovelaceYaml") && !settings["lovelaceYaml"].isString())
             return fail("Lovelace YAML must be text.");

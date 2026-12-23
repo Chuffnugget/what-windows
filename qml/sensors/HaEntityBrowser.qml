@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
@@ -38,6 +39,7 @@ GridLayout {
         externalSearch: browser.searchText
         selectedEntityId: browser.selected?.row.entity_id ?? ""
         onChosen: (installation, row) => browser.choose(installation, row)
+        onOnlineChanged: if (!online) browser.choose(null, null)
         onInstallationIdChanged: browser.choose(null, null)
         onDomainChanged: if (visible) browser.choose(null, null)
         onAreaIdChanged: if (visible) browser.choose(null, null)
@@ -78,7 +80,7 @@ GridLayout {
                 font.pixelSize: Theme.fontCaption
                 wrapMode: Text.Wrap
                 textFormat: Text.PlainText
-                text: preview.item?.actionRow?.actions?.length && browser.selected
+                text: (preview.item as Desktop.EntityWidget)?.actionRow?.actions?.length && browser.selected
                       ? qsTr("Controls operate the device in %1.").arg(browser.selected.installation.displayName) : ""
                 visible: !!text
             }

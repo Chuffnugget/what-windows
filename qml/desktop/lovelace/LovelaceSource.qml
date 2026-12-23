@@ -8,12 +8,21 @@ QtObject {
     property string source: ""
     property string ticket: ""
     property var result: null
+    property var prepared: null
     readonly property bool busy: ticket.length > 0
     signal settled()
 
     onSourceChanged: {
         if (ticket) backendManager.cancelLovelaceYaml(ticket);
         ticket = "";
+        // Only a matching, prevalidated card edit may skip the empty state.
+        // A different source still drops all previous actions before parsing.
+        const next = prepared;
+        prepared = null;
+        if (next && next.source === source) {
+            result = next.result;
+            return;
+        }
         result = null;
         if (!source) return;
         const reply = backendManager.requestLovelaceYaml(source);

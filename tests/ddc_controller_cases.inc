@@ -6,7 +6,7 @@
         QTRY_VERIFY(!local.displayJob.isRunning());
         local.windowsJobsTimer.stop();
         const QString monitor(24, 'a');
-        const QJsonObject row{{"id", monitor}, {"name", "Screen"}, {"connected", true}, {"enabled", true}};
+        const QJsonObject row{{"id", monitor}, {"name", "DELL P2319H"}, {"connected", true}, {"enabled", true}};
         const QJsonObject topology{{"available", true}, {"monitors", QJsonArray{row}}};
         const QJsonObject panel{{"brightness", 0}, {"contrast", 75}, {"input", 17},
             {"inputs", QJsonArray{QJsonObject{{"value", 17}, {"label", "HDMI 1"}},
@@ -20,22 +20,47 @@
         const auto snapshot = [&](bool shared) {
             return local.displaysState(shared)["monitors"].toArray().at(0).toObject()["ddc"].toObject();
         };
+        const auto controls = [&](bool shared) {
+            const auto index = Controller::indexBrowserRows(local.captureBrowserInput()().rows);
+            const auto filtered = Controller::filterBrowserIndex(
+                index, {{"query", "dell"}, {"selected", shared}, {"unshared", !shared}});
+            QSet<QString> result;
+            for (const auto &entry : filtered.rows) {
+                const auto control = entry.toMap().value("control").toString();
+                if (!control.isEmpty())
+                    result.insert(control);
+            }
+            return result;
+        };
         QCOMPARE(snapshot(false), panel);
         QVERIFY(snapshot(true).isEmpty());
+        QVERIFY(controls(true).isEmpty());
+        const QSet<QString> both{"ddc", "display"};
+        QCOMPARE(controls(false), both);
         local.setDisplayControl(true);
         QVERIFY(snapshot(true).isEmpty());
-        local.setDisplayControl(false);
+        QCOMPARE(controls(true), QSet<QString>{"display"});
+        QCOMPARE(controls(false), QSet<QString>{"ddc"});
         local.setDdcControl(true);
+        QCOMPARE(controls(true), both);
+        QVERIFY(controls(false).isEmpty());
+        local.setDisplayControl(false);
+        QCOMPARE(controls(true), QSet<QString>{"ddc"});
+        QCOMPARE(controls(false), QSet<QString>{"display"});
         QCOMPARE(snapshot(true), panel);
         QVERIFY(!local.displaysState(true)["control_enabled"].toBool());
         const auto prefix = "win_display_" + monitor + "_";
         QCOMPARE(local.catalog.value(prefix + "brightness").value("value").toInt(-1), 0);
         QCOMPARE(local.catalog.value(prefix + "input").value("value").toString(), QString("HDMI 1"));
+        const auto index = Controller::indexBrowserRows(local.captureBrowserInput()().rows);
+        const auto matches = Controller::filterBrowserIndex(index, {{"query", "dell brightness"}});
         bool found = false;
-        for (const auto &item : local.captureBrowserInput()().rows) {
+        for (const auto &item : matches.rows) {
             auto r = item.toMap();
             if (r["control"] == "ddc") {
                 QCOMPARE(r["monitor"].toString(), monitor);
+                QCOMPARE(r["value"].toString(), QStringLiteral("Brightness, Contrast, Input source"));
+                QVERIFY(r["available"].toBool());
                 QVERIFY(r["haAllowed"].toBool());
                 QVERIFY(!r["cloudAllowed"].toBool());
                 found = true;
@@ -108,6 +133,12 @@
         const QVariantMap args{{"operation", "ddc"}, {"monitor", monitor}, {"feature", "brightness"}, {"value", 40}};
         local.localDisplayCommand(args);
         QVERIFY(local.ddcBusy());
+        const auto busyRows = local.captureBrowserInput()().rows;
+        QVERIFY(std::any_of(busyRows.cbegin(), busyRows.cend(), [](const QVariant &entry) {
+            const auto row = entry.toMap();
+            return row["control"] == "ddc" && row["busy"].toBool() && !row["available"].toBool()
+                && row["value"] == "Brightness";
+        }));
         local.setDdcEnabled(false);
         QVERIFY(!local.ddcBusy());
         release->release();

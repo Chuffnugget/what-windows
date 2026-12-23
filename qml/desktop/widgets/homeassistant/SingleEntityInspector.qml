@@ -20,11 +20,12 @@ ColumnLayout {
     onWidgetIdChanged: {
         picking = false;
         editingLegacy = false;
-        const id = widgetId;
-        Qt.callLater(() => {
-            if (id && id === widgetId && !display.entityId && !oldAction.entityId)
-                picking = true;
-        });
+        Qt.callLater(pickerRequested, widgetId);
+    }
+    signal pickerRequested(targetId: string)
+    onPickerRequested: targetId => {
+        if (targetId && targetId === widgetId && !display.entityId && !oldAction.entityId)
+            picking = true;
     }
     function setEntity(installation, row) {
         if (!board || !widgetId || board.exiting || board.selectedWidgetId !== widgetId) return;

@@ -31,6 +31,8 @@ The sensor table has Local, Cloud and Fast updates columns. No route ticks means
 
 Selected readings without an existing route choice start Local-only, including when upgrading an older profile. Review Cloud choices before using a cloud-classified route. A sensor withheld on the active route becomes unavailable in HA; its entity identity/history remain. Module and command permissions remain separate controls on the Modules page. Disabling sensor sharing does not revoke permission to control the PC. Explicit sensor denials also remove copies of those readings from media-control attributes.
 
+With media control enabled, a reading without a saved route can supply the player on Local without creating a sensor entity. To show playback buttons over a Cloud broker, enable Cloud for the corresponding **Media** readings, such as **Play supported** and **Pause supported**. Clearing both routes also hides the value from the player.
+
 Percentages are rounded to at most **two decimal places before delta comparison and serialization**, on both transports. Precision is handled internally; there is no precision selector. Other numeric readings retain their existing source/precision policy. Trailing zeros are not added to wire values. HA also limits percentage entity states to two decimals for compatibility with older WHAT senders.
 
 ## Performance

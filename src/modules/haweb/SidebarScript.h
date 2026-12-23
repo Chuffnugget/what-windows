@@ -5,11 +5,13 @@ namespace SidebarScript {
 // shell roots; dashboard cards and sensor updates never trigger a DOM scan.
 // These selectors and CSS variables belong to HA's frontend, so leave other
 // sites and mobile/modal menus alone when that shell is absent.
+// Split the injected script into adjacent literals for MSVC's per-literal size limit.
 inline constexpr auto source = LR"JS(
 (() => {
     if (window !== window.top) return;
     let width = 256;
     let current = null;
+    let attachment = 0;
     let dispose = () => {};
     const send = value => window.chrome.webview.postMessage(value);
     function applyWidth(main) {
@@ -33,13 +35,46 @@ inline constexpr auto source = LR"JS(
     });
 
     async function attach(main) {
+        // A router can detach and remount the same element before its
+        // updateComplete resolves. Only the newest attachment owns a grip.
+        const version = ++attachment;
         dispose();
         dispose = () => {};
         current = main;
         if (!main) return;
         await customElements.whenDefined('home-assistant-main');
         await main.updateComplete;
-        if (current !== main || !main.isConnected || !main.shadowRoot?.querySelector('ha-sidebar')) return;
+        if (version !== attachment || current !== main || !main.isConnected || !main.shadowRoot) return;
+        const root = main.shadowRoot;
+        if (root.querySelector('ha-sidebar')) {
+            install(main);
+            return;
+        }
+
+        // A replacement shell can finish its first update before its drawer
+        // is populated. Watch only the shell and drawer until the rail exists.
+        const wait = new MutationObserver(() => {
+            if (version !== attachment || current !== main || !main.isConnected) return;
+            if (!root.querySelector('ha-sidebar')) {
+                watchDrawer();
+                return;
+            }
+            wait.disconnect();
+            install(main);
+        });
+        const watchDrawer = () => {
+            const drawer = root.querySelector('ha-drawer');
+            if (drawer) wait.observe(drawer, {childList: true});
+        };
+        wait.observe(root, {childList: true});
+        watchDrawer();
+        dispose = () => {
+            wait.disconnect();
+            main.style.removeProperty('--what-sidebar-width');
+        };
+    }
+
+    function install(main) {
 
         const style = document.createElement('style');
         style.textContent = `
@@ -59,6 +94,7 @@ inline constexpr auto source = LR"JS(
             #what-sidebar-grip[data-dragging] {
                 background: var(--primary-color); opacity: .65;
             }`;
+)JS" LR"JS(
         const grip = document.createElement('div');
         grip.id = 'what-sidebar-grip';
         grip.tabIndex = 0;
@@ -123,8 +159,9 @@ inline constexpr auto source = LR"JS(
         grip.addEventListener('keydown', event => {
             const rtl = getComputedStyle(main).direction === 'rtl';
             if (event.key === 'Enter' || event.key === ' ') menu(!expanded());
-            else if (event.key === (rtl ? 'ArrowRight' : 'ArrowLeft')) resizeTo(width <= 180 ? 56 : width - 20);
-            else if (event.key === (rtl ? 'ArrowLeft' : 'ArrowRight')) resizeTo(expanded() ? width + 20 : width);
+            else if (event.key === (rtl ? 'ArrowRight' : 'ArrowLeft')) {
+                if (expanded()) resizeTo(width <= 180 ? 56 : width - 20);
+            } else if (event.key === (rtl ? 'ArrowLeft' : 'ArrowRight')) resizeTo(expanded() ? width + 20 : width);
             else return;
             event.preventDefault();
             send('what:sidebar-width:' + width);

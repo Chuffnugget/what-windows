@@ -10,30 +10,56 @@
 void Controller::requestHaEntity(const QVariantMap &row) {
     const auto id = row.value("id").toString();
     QStringList keys;
-    if (!id.isEmpty() && id.size() <= 256) {
+    // The integration accepts up to 16 registry keys, each at most 512 characters.
+    constexpr int maxKeyLength = 512;
+    if (!id.isEmpty() && id.size() <= maxKeyLength) {
         keys.append(id);
+        if (id == "app_logging_enabled")
+            keys.append("app_logging");
+        if (id == "app_normal_interval")
+            keys.append("app_publish_interval");
         if (row.value("control") == "beacn")
             keys.append("beacn_" + row.value("beacn").toMap().value("id").toString());
         if (id.startsWith("icue_auto_"))
             keys.append("icue_automation_" + id.mid(10));
-        if (id.startsWith("icue_lighting_control_"))
-            keys.append("icue_lighting_" + id.mid(22));
+        if (id.startsWith("icue_lighting_control_")) {
+            const auto parameter = id.mid(QStringLiteral("icue_lighting_control_").size());
+            // Colour 1 belongs to the effect light. Colour 2 is a separate light.
+            const auto suffix = parameter == "Color1" ? QStringLiteral("effect")
+                              : parameter == "Color2" ? QStringLiteral("colour_2")
+                                                      : parameter.toLower();
+            keys.append("icue_lighting_" + suffix);
+            if (parameter == "effect")
+                keys.append("icue_lighting_stop");
+        }
         if (row.contains("icueProperty")) {
             const auto prefix = id.left(id.lastIndexOf('_') + 1);
             const auto property = row.value("icueProperty").toInt();
             keys.append(prefix + (property == 5 ? "equalizer" : "control_" + QString::number(property)));
         }
-        if (row.value("control") == "display")
-            keys.append("windows_displays_arrangement");
-        if (row.value("control") == "ddc") {
-            const auto prefix = "windows_displays_" + row.value("monitor").toString() + "_";
+        const auto monitor = row.value("monitor").toString();
+        const auto prefix = "windows_displays_" + monitor + "_";
+        if (row.value("control") == "display") {
+            for (const auto *suffix : {"arrangement", "layout", "keep", "revert"})
+                keys.append("windows_displays_" + QString::fromLatin1(suffix));
+            if (!monitor.isEmpty())
+                keys << prefix + "mode" << prefix + "primary";
+        }
+        if (row.value("control") == "ddc" && !monitor.isEmpty()) {
             for (const auto *feature : {"brightness", "contrast", "input"})
                 keys.append(prefix + feature);
         }
+        if (id.startsWith("win_display_") && (row.value("ddc").toBool() || id.endsWith("_mode") ||
+                                               id.endsWith("_primary")))
+            keys.append("windows_displays_" + id.mid(QStringLiteral("win_display_").size()));
+        if (id.startsWith("voicemeeter_") && (id.endsWith("_gain") || id.endsWith("_mute")))
+            keys.append("voicemeeter_control_" + id.mid(QStringLiteral("voicemeeter_").size()));
         if (row.value("control") == "wallpaper") {
-            for (const auto *suffix : {"current", "pause", "play", "stop", "mute", "nextWallpaper", "hideIcons", "showIcons"})
+            for (const auto *suffix : {"status", "current", "pause", "play", "stop", "mute", "unmute",
+                                       "nextWallpaper", "hideIcons", "showIcons"})
                 keys.append("wallpaper_engine_" + QString::fromLatin1(suffix));
         }
+        keys.removeIf([](const QString &key) { return key.size() > maxKeyLength; });
     }
     haEntityLookup = {{"reading", id}, {"entities", QStringList{}},
         {"message", haFeedbackAvailable ? "Looking up the Home Assistant entity ID…"

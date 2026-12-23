@@ -60,7 +60,7 @@ QVariantMap DesktopBackend::chooseDocument() const {
     return file.isEmpty() ? QVariantMap{} : linkDocument(QUrl::fromLocalFile(file));
 }
 
-QString DesktopBackend::requestDocument(const QString &reference, int page) {
+QString DesktopBackend::requestDocument(const QString &reference, int page, const QFont &worksheetFont) {
     static QThreadPool readers;
     static const auto configured = [] { readers.setMaxThreadCount(2); return true; }();
     Q_UNUSED(configured);
@@ -73,9 +73,12 @@ QString DesktopBackend::requestDocument(const QString &reference, int page) {
     });
     // A fast pan or profile change can queue more work than is visible.
     // Allow the pool to skip stale jobs before opening a PDF or a mapped file.
-    auto future = QtConcurrent::run(&readers, [reference, page](QPromise<QVariantMap> &promise) {
+    auto future = QtConcurrent::run(&readers, [reference, page, worksheetFont](QPromise<QVariantMap> &promise) {
         if (promise.isCanceled()) return;
         auto result = DesktopDocuments::read(reference, page, [&promise] { return promise.isCanceled(); });
+        // Measuring every Excel cell on the GUI thread can stall the whole board.
+        if (!promise.isCanceled() && result.value("mode") == "Worksheet")
+            result.insert("grid", DesktopDocuments::worksheetGrid(result.value("text").toString(), worksheetFont));
         if (!promise.isCanceled()) promise.addResult(std::move(result));
     });
     connect(watcher, &QObject::destroyed, [future]() mutable {

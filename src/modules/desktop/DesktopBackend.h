@@ -6,6 +6,7 @@
 #include "DesktopIconLibrary.h"
 #include "DesktopHomeAssistant.h"
 #include <QColor>
+#include <QFont>
 #include <QUrl>
 #include <QString>
 #include <QVariant>
@@ -51,7 +52,7 @@ public:
     Q_INVOKABLE bool acceptsDocument(const QUrl &url) const;
     Q_INVOKABLE QVariantMap linkDocument(const QUrl &url) const;
     Q_INVOKABLE QVariantMap chooseDocument() const;
-    Q_INVOKABLE QString requestDocument(const QString &reference, int page);
+    Q_INVOKABLE QString requestDocument(const QString &reference, int page, const QFont &worksheetFont = QFont());
     Q_INVOKABLE void cancelDocument(const QString &request);
     Q_INVOKABLE QString widgetYaml(const QVariantMap &widget) const;
     Q_INVOKABLE QString entityDataYaml(const QVariantMap &data) const;

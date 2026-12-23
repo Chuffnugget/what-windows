@@ -13,9 +13,12 @@ on the PC before using its controls.
    **Contrast** and release to apply. The percentages use the monitor's own
    range. Zero is the lowest setting. Use **Rescan monitors** to check again
    after changing a cable or a monitor setting.
-3. In **Sensors**, filter by Windows and search for your monitor. Open
-   **Monitor settings** to adjust it. The separate brightness, contrast and
-   input readings follow your normal sensor sharing choices.
+3. In **Sensors**, choose **All Readings**, filter by Windows and search for
+   your monitor model or a setting such as `brightness`. Expand the monitor
+   and open **Monitor settings** to use the sliders. The row lists the controls
+   your monitor reported. **Updating…** means a display change is in progress.
+   The separate brightness, contrast and input readings follow your normal
+   sensor sharing choices.
 4. To keep a control on your board, add [Monitor controls](DESKTOP.md#monitor-controls)
    in WHAT Desktop and choose the monitor.
 

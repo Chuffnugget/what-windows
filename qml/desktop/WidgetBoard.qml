@@ -25,7 +25,8 @@ Item {
         source: board.isDashboard ? board.dashboardSettings.lovelaceYaml || "" : ""
     }
     readonly property var dashboardData: dashboardReader.result
-    readonly property int dashboardView: dashboardLoader.item?.viewIndex ?? 0
+    readonly property LovelaceDashboard activeDashboard: dashboardLoader.item as LovelaceDashboard
+    readonly property int dashboardView: activeDashboard?.viewIndex ?? 0
     function openLovelace(mode, widgetId, path) {
         if (!profileReady || exiting || _applyingProfile || _exitRunning) return;
         if (isDashboard && (mode === "edit" || mode === "append") && (dashboardView < 0 || !dashboardData?.document?.views)) {
@@ -44,7 +45,7 @@ Item {
         const widget = cardsModel.get(index);
         return widget.kind === "HaLovelace" && !widget.removing ? widget.settings : null;
     }
-    function saveLovelace(profile, mode, id, original, yaml, installationId, newName, dashboardPath = "") {
+    function saveLovelace(profile, mode, id, original, yaml, installationId, newName, dashboardPath = "", editPath = []) {
         if (!profileReady || exiting || _applyingProfile || _exitRunning ||
                 profile !== _activeProfileName || profile !== currentProfileName())
             return qsTr("The profile changed. Reopen the editor and try again.");
@@ -83,6 +84,12 @@ Item {
             if (!settings.dashboardPath) return qsTr("Enter the dashboard path only, for example /dashboard-home.");
         }
         if (mode !== "import") {
+            // A local card save has already validated this exact source. Swap it
+            // in place so the page, Back history and board camera stay attached.
+            if ((mode === "edit" || mode === "append") && yaml !== original) {
+                activeDashboard?.prepareCardEdit(editPath, parsed.document);
+                dashboardReader.prepared = {source: yaml, result: parsed};
+            }
             dashboardWidget = Object.assign({}, dashboardWidget, {settings: settings});
             scheduleAutoSave("lovelace");
             return "";
@@ -108,7 +115,8 @@ Item {
     property bool editMode: false
     property bool editModifier: false
     readonly property bool profileReady: _activeProfileName.length > 0
-    readonly property bool editing: profileReady && (editMode || editModifier)
+    // Ctrl+wheel must not reveal hidden HA cards and move the zoom target.
+    readonly property bool editing: profileReady && (editMode || (editModifier && !isDashboard))
     onEditingChanged: if (!editing) stopInteraction()
     property real editReveal: editing ? 1 : 0
     Behavior on editReveal { enabled: Theme.menuAnimations; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
@@ -602,6 +610,10 @@ Item {
     }
 
     function fitToWidgets() {
+        if (activeDashboard) {
+            activeDashboard.resetPage();
+            return;
+        }
         const area = BoardLayout.bounds(getWidgetsSnapshot(true));
         if (!area) {
             recenterView();
@@ -738,6 +750,45 @@ Item {
 
     function cancelNavigation() {
         navigationAnimation.stop();
+        wheelPan.running = false;
+    }
+
+    // Wheel and touchpad deltas are screen pixels. Keep one exact destination
+    // across both axes, even when several events arrive between rendered frames.
+    readonly property bool wheelPanning: wheelPan.running
+    function queueWheelPan(dx, dy, precise) {
+        if ((!dx && !dy) || !isFinite(dx) || !isFinite(dy)) return;
+        if (!wheelPan.running) {
+            cancelZoom();
+            wheelPan.toX = offsetX;
+            wheelPan.toY = offsetY;
+        }
+        wheelPan.toX += dx;
+        wheelPan.toY += dy;
+        wheelPan.remaining = precise ? 0.065 : 0.12;
+        wheelPan.running = wheelPan.toX !== offsetX || wheelPan.toY !== offsetY;
+    }
+
+    FrameAnimation {
+        id: wheelPan
+        property real toX
+        property real toY
+        property real remaining
+        onTriggered: {
+            // Sample the remaining cubic ease-out at the display's frame rate.
+            // A new delta can retarget it without restarting the frame clock.
+            const dt = Math.min(frameTime, 0.04);
+            if (dt >= remaining || Math.max(Math.abs(toX - board.offsetX), Math.abs(toY - board.offsetY)) < 0.05) {
+                board.offsetX = toX;
+                board.offsetY = toY;
+                running = false;
+                return;
+            }
+            const step = 1 - Math.pow(1 - dt / remaining, 3);
+            remaining -= dt;
+            board.offsetX += (toX - board.offsetX) * step;
+            board.offsetY += (toY - board.offsetY) * step;
+        }
     }
 
     // Smooth zoom (wheel only)
@@ -1140,11 +1191,11 @@ Item {
             centerOnWorldPoint(0, 0, {});
     }
 
-    function applyDefaultView() {
+    function applyDefaultView(pageX = 0) {
         cancelZoom();
         zoom = clamp(defaultZoom, minZoom, maxZoom);
         targetZoom = zoom;
-        offsetX = 0;
+        offsetX = pageX * zoom;
         offsetY = 0;
     }
 
@@ -2378,8 +2429,11 @@ Item {
         z: 10
         active: !board._applyingProfile && board.isDashboard && !!board.dashboardData?.document?.views
         property var owner: board
+        // Replacing the YAML opens the first view, which can be much shorter.
+        onLoaded: board.recenterView()
         sourceComponent: LovelaceDashboard {
-            board: dashboardLoader.owner
+            canvasBoard: dashboardLoader.owner
+            board: canvasBoard
             document: board.dashboardData?.document || ({views: []})
             expandedViews: board.dashboardData?.expandedViews || null
             dashboardPath: typeof board.dashboardSettings.dashboardPath === "string" ? board.dashboardSettings.dashboardPath : ""
@@ -2412,9 +2466,11 @@ Item {
         id: panArea
         z: -100
         anchors.fill: parent
-        acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
-        hoverEnabled: true
-        enabled: !board.exiting && !board.isDashboard
+        // Imported profiles use the same wheel and drag handlers. Their cards
+        // own clicks, including context actions, instead of the freeform menu.
+        acceptedButtons: board.isDashboard ? Qt.NoButton : Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
+        hoverEnabled: !board.isDashboard
+        enabled: !board.exiting
 
         property bool panning: false
         property real lx: 0
@@ -2458,7 +2514,14 @@ Item {
 
         onWheel: function (w) {
             if (!(w.modifiers & Qt.ControlModifier)) {
-                panBy(-w.angleDelta.x / 2, -w.angleDelta.y / 2);
+                const pixels = w.pixelDelta;
+                const precise = !!(pixels && (pixels.x || pixels.y));
+                const dx = precise ? -pixels.x : -w.angleDelta.x / 2;
+                const dy = precise ? -pixels.y : -w.angleDelta.y / 2;
+                if (!dx && (w.modifiers & Qt.ShiftModifier))
+                    board.queueWheelPan(dy, 0, precise);
+                else
+                    board.queueWheelPan(dx, dy, precise);
                 w.accepted = true;
                 return;
             }

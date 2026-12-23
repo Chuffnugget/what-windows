@@ -47,7 +47,7 @@ Item {
     signal interactionEnded
     signal expanding
     signal expansionFinished
-    property Item viewport: null
+    property WidgetBoard viewport: null
     property bool interactionCancelled: false
     readonly property bool interacting: (dragHandler.active || resizeHandler.active) && !interactionCancelled
     readonly property bool resizing: resizeHandler.active
@@ -171,11 +171,6 @@ Item {
         onRemoveRequested: card.closeRequested()
     }
 
-    TapHandler {
-        acceptedButtons: Qt.LeftButton
-        enabled: !card.pickMode && !card.exitRequested
-        onTapped: card.selectedRequested()
-    }
     function reportDragPosition() {
         if (dragHandler.active)
             liveMoved(x, y);
@@ -210,6 +205,10 @@ Item {
         } else {
             collapseAnim.stop();
             card.height = targetH;
+            if (animated && card.stateReady && !card.collapsed) {
+                card.expanding();
+                card.expansionFinished();
+            }
         }
     }
 
@@ -235,6 +234,15 @@ Item {
         anchors.fill: parent
         color: card.compactNavigation && (card.hovered || card.activeChrome) ? Theme.wash(card.iconColor) : card.bodyColor
         radius: card.cornerRadius
+
+        // Select on bare space behind the controls. Do not pass the click to
+        // a covered title bar on another card.
+        TapHandler {
+            acceptedButtons: Qt.LeftButton
+            enabled: !card.pickMode && !card.exitRequested
+            gesturePolicy: TapHandler.WithinBounds
+            onTapped: card.selectedRequested()
+        }
     }
     Rectangle {
         id: outline
@@ -375,18 +383,20 @@ Item {
             anchors.right: parent.right
             anchors.top: parent.top
             anchors.topMargin: card.compactNavigation ? 0 : card.headerHeight + Theme.spaceXs
-                + (captionLabel.visible ? captionLabel.implicitHeight + Theme.spaceXs : 0)
-            anchors.bottom: parent.bottom
+                + (card.caption ? captionLabel.implicitHeight + Theme.spaceXs : 0)
             anchors.leftMargin: 12
             anchors.rightMargin: card.compactNavigation && !card.iconOnly ? 42 : 12
-            anchors.bottomMargin: card.compactNavigation ? 0 : Theme.cardBottom
+            // The outer clipper reveals the same layout throughout a fold.
+            // Only an actual resize should reflow a chart, document or camera.
+            height: card.compactNavigation ? card.height
+                : Math.max(0, (card.resizing ? card.height : card.expandedHeight) - y - Theme.cardBottom)
             clip: true
             z: 5
             visible: card.compactNavigation || !card.collapsed
         }
     }
 
-    // ---- Menu button (left of minimise) ----
+    // ---- Menu button ----
     QuietButton {
         id: menuBtn
         objectName: "cardMenuButton"
@@ -403,35 +413,48 @@ Item {
         enabled: !card.exitRequested && !card.pickMode && !card.iconOnly
         Accessible.name: qsTr("Widget menu · %1").arg(card.fullLabel)
         ToolTip.text: Accessible.name
-        onClicked: {
-            card.selectedRequested();
-            widgetContext.openAbove(menuBtn, card.menuHost);
-        }
+        onClicked: widgetContext.openAbove(menuBtn, card.menuHost)
     }
 
-    // ---- DRAG + right-click menu on title bar ----
+    // ---- Title bar: toggle, move and open the menu ----
     Item {
         id: dragZone
         anchors.left: parent.left
-        anchors.right: card.iconOnly ? parent.right : menuBtn.left
+        anchors.right: parent.right
         anchors.top: parent.top
         height: card.compactNavigation ? card.height : header.height
-        z: 30
+        z: 15 // Under the menu button, including when the board is zoomed.
 
-        HoverHandler { id: titleHover }
-        ToolTip.visible: titleHover.hovered && !dragHandler.active && !card.compactNavigation
-                         && (!!card.sourceLabel || titleText.truncated)
+        property bool hintDismissed: false
+        HoverHandler {
+            id: titleHover
+            cursorShape: card.editable ? Qt.OpenHandCursor : Qt.PointingHandCursor
+            onHoveredChanged: if (!hovered) dragZone.hintDismissed = false
+        }
+        ToolTip.visible: titleHover.hovered && !dragZone.hintDismissed && !dragHandler.active && !card.compactNavigation
+                         && (titleText.truncated || (!!card.sourceLabel && (!headerHome.visible || headerHome.truncated))
+                             || (!!card.homeLabel && card.homeLabel !== card.sourceLabel))
         ToolTip.text: card.fullLabel
         ToolTip.delay: Theme.toolTipDelay
-        // Focus only when clicking header (NOT the whole card, so widget content remains clickable)
         TapHandler {
             acceptedButtons: Qt.LeftButton
+            acceptedModifiers: Qt.NoModifier
+            // Grab just the top title bar. A passive tap would also toggle
+            // every card behind it. DragHandler can still take over to move.
+            gesturePolicy: TapHandler.WithinBounds
             enabled: !card.exitRequested && !card.pickMode
-            onTapped: {
+            onPressedChanged: if (pressed) dragZone.hintDismissed = true
+            onTapped: point => {
+                const start = point.scenePressPosition;
+                const end = point.scenePosition;
+                if (Math.hypot(end.x - start.x, end.y - start.y) > dragThreshold)
+                    return;
                 card.forceActiveFocus();
                 card.selectedRequested();
                 if (card.compactNavigation)
                     card.activated();
+                else
+                    card.toggleCollapsed();
             }
         }
 
@@ -463,6 +486,7 @@ Item {
             enabled: !card.exitRequested && !card.pickMode
             onPressed: function (m) {
                 m.accepted = true;
+                dragZone.hintDismissed = true;
                 Qt.callLater(function () {
                     widgetContext.openAbove(header, card.menuHost);
                 });
@@ -538,10 +562,9 @@ Item {
         onEntered: card._pickHover = true
         onExited: card._pickHover = false
 
-        onPressed: function (mouse) {
-            mouse.accepted = true;
-            console.log("[WidgetCard] pickOverlay pressed idKey=", card.pickIdKey, "button=", mouse.button);
-
+        // Keep the overlay in place through release. Disabling it on press
+        // lets the same click reach the newly enabled title or body.
+        onClicked: function (mouse) {
             if (mouse.button === Qt.RightButton) {
                 if (card.pickBoard && card.pickBoard.cancelLinkPick)
                     card.pickBoard.cancelLinkPick();

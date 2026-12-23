@@ -32,6 +32,19 @@ public:
         return GetAncestor(foreground ? foreground : GetActiveWindow(), GA_ROOT);
     }
 
+    static bool isAbove(HWND upper, HWND lower) {
+        if (!upper || !lower || upper == lower) return false;
+        // Both callers compare existing top-level windows. Stop at the first
+        // match, even if Explorer is rearranging other windows during startup.
+        struct Order { HWND upper, lower; bool found; } order{upper, lower, false};
+        EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
+            auto &state = *reinterpret_cast<Order *>(data);
+            if (hwnd == state.upper) state.found = true;
+            return !state.found && hwnd != state.lower;
+        }, reinterpret_cast<LPARAM>(&order));
+        return order.found;
+    }
+
     bool raised() const {
         if (!overlay) return false;
         const auto current = foregroundWindow();
@@ -52,17 +65,24 @@ public:
     void dismiss() {
         if (!overlay) return;
         const auto target = previous;
-        const bool restore = belongsToCanvas(foregroundWindow()) && previousThread &&
-            GetWindowThreadProcessId(target, nullptr) == previousThread &&
+        const auto thread = previousThread;
+        const bool restore = belongsToCanvas(foregroundWindow()) && thread &&
+            GetWindowThreadProcessId(target, nullptr) == thread &&
             IsWindowVisible(target) && !IsIconic(target) && IsWindowEnabled(target);
         clearOverlay();
         place();
-        if (restore && belongsToCanvas(foregroundWindow())) {
-            if (GetWindowThreadProcessId(target, nullptr) == GetCurrentThreadId())
-                SetActiveWindow(target);
-            else
-                SetForegroundWindow(target);
-        }
+        if (!restore || !belongsToCanvas(foregroundWindow()) || GetWindowThreadProcessId(target, nullptr) != thread)
+            return;
+        // A private desktop can have a shared active window but no system
+        // foreground. Restore only within that existing input queue. Do not
+        // attach threads or try to regain focus after a switch to another app.
+        GUITHREADINFO gui{sizeof(GUITHREADINFO)};
+        const bool shared = !GetForegroundWindow() && GetGUIThreadInfo(thread, &gui) &&
+            belongsToCanvas(gui.hwndActive) && gui.hwndActive == GetActiveWindow();
+        if (thread == GetCurrentThreadId() || shared)
+            SetActiveWindow(target);
+        else
+            SetForegroundWindow(target);
     }
 
     void attach(QWindow *target) {
@@ -144,15 +164,7 @@ private:
             (GetWindowLongPtrW(previous, GWL_EXSTYLE) & WS_EX_TOPMOST))
             return false;
 
-        // Stop at the first of the two windows. Avoid following a chain of
-        // changing HWNDs indefinitely while other applications rearrange.
-        struct Order { HWND canvas, app; bool appFirst; } order{own, previous, false};
-        EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
-            auto &state = *reinterpret_cast<Order *>(data);
-            if (hwnd == state.app) state.appFirst = true;
-            return !state.appFirst && hwnd != state.canvas;
-        }, reinterpret_cast<LPARAM>(&order));
-        return order.appFirst;
+        return isAbove(previous, own);
     }
 
     void repairOverlayOrder() {
@@ -225,21 +237,34 @@ private:
             // The user switched apps. Never activate the previous app here.
             clearOverlay();
         }
-        // A private desktop or a restarting Explorer may have no local shell.
-        // Only use an Explorer handle found on this window's own desktop.
+        // Collect the shell and both insertion points in one enumeration.
+        // At sign-in, walking the changing HWND chain with GetWindow can
+        // revisit the same windows indefinitely on the GUI thread.
         struct ShellSearch {
             HWND candidate = GetShellWindow();
             HWND local = nullptr;
+            HWND above = nullptr;
+            HWND lastVisible = nullptr;
+            HWND lastTopmost = HWND_TOP;
+            bool inTopmostBand = true;
         } search;
         EnumWindows(
             [](HWND hwnd, LPARAM result) -> BOOL {
                 auto &search = *reinterpret_cast<ShellSearch *>(result);
-                if (FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr)) {
+                const bool hasDesktop = FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr);
+                if (hasDesktop || hwnd == search.candidate) {
                     search.local = hwnd;
-                    return FALSE;
+                    search.above = search.lastVisible;
+                    if (hasDesktop) return FALSE;
                 }
-                if (hwnd == search.candidate)
-                    search.local = hwnd;
+                if (search.inTopmostBand) {
+                    if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST)
+                        search.lastTopmost = hwnd;
+                    else
+                        search.inTopmostBand = false;
+                }
+                if (IsWindowVisible(hwnd) && !IsIconic(hwnd))
+                    search.lastVisible = hwnd;
                 return TRUE;
             },
             reinterpret_cast<LPARAM>(&search));
@@ -262,11 +287,7 @@ private:
             ShowWindow(own, SW_SHOWNOACTIVATE);
         // Explorer raises its desktop for Win+D. Follow that desktop without
         // activating WHAT or putting it above any of the remaining app windows.
-        auto above = GetWindow(shell, GW_HWNDPREV);
-        // Hidden shell utility windows can retain a topmost style at the bottom
-        // of the order. Inserting behind one would promote our desktop to topmost.
-        while (above && (!IsWindowVisible(above) || IsIconic(above)))
-            above = GetWindow(above, GW_HWNDPREV);
+        auto above = search.above;
         // For the widget canvas, only follow Win+D up to the topmost band
         // when no ordinary app is still visible above Explorer.
         const bool followShell = showingDesktop && (!supportsOverlay || !above ||
@@ -278,13 +299,7 @@ private:
                 // HWND_TOP requires foreground activation permission. Instead
                 // insert just below the topmost band, keeping the taskbar above
                 // us without activating WHAT or making the desktop topmost.
-                above = HWND_TOP;
-                for (auto candidate = GetTopWindow(nullptr); candidate;
-                     candidate = GetWindow(candidate, GW_HWNDNEXT)) {
-                    if (!(GetWindowLongPtrW(candidate, GWL_EXSTYLE) & WS_EX_TOPMOST))
-                        break;
-                    above = candidate;
-                }
+                above = search.lastTopmost;
             }
             SetWindowPos(own, above, 0, 0, 0, 0,
                          SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);

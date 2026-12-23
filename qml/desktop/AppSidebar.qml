@@ -82,7 +82,6 @@ Rectangle {
     }
     Column {
         id: navigationGroup
-        visible: !sidebar.board.isDashboard
         objectName: "sidebarNavigationGroup"
         anchors.horizontalCenter: parent.horizontalCenter
         y: Math.max(topGroup.y + topGroup.height + 12, Math.min((sidebar.height - height) / 2, settingsGroup.y - height - 12))
@@ -90,6 +89,7 @@ Rectangle {
         RailButton {
             height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             objectName: "sidebarHomeButton"
+            visible: !sidebar.board.isDashboard
             glyph: "home"
             text: qsTr("Return home")
             onClicked: sidebar.board.returnHome()
@@ -97,7 +97,7 @@ Rectangle {
         RailButton {
             height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             glyph: "fit"
-            text: qsTr("Fit board · Ctrl+0")
+            text: sidebar.board.isDashboard ? qsTr("Reset dashboard view · Ctrl+0") : qsTr("Fit board · Ctrl+0")
             onClicked: sidebar.board.fitToWidgets()
         }
         RailButton {
@@ -126,6 +126,7 @@ Rectangle {
         RailButton {
             height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             objectName: "tidyLayoutButton"
+            visible: !sidebar.board.isDashboard
             glyph: "tidy"
             text: qsTr("Tidy layout")
             enabled: sidebar.board.editing && sidebar.board.widgetCount > 0

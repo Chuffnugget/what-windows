@@ -102,6 +102,7 @@ void Controller::setIcueControl(bool enabled) {
     icueData["control_enabled"] = moduleEnabled("icue") && enabled;
     pollIcue();
     publishPolicy();
+    emit sensorsChanged();
     log(enabled ? "iCUE remote control enabled" : "iCUE remote control disabled; returning lighting to iCUE");
 }
 
@@ -311,8 +312,10 @@ QVariantList Controller::icueBrowserRows(QVariantList rows) const {
 }
 
 QVariantList Controller::makeIcueBrowserRows(QVariantList rows, QJsonObject icueData, bool directEnabled,
-                                             bool available, QJsonObject state, QSet<QString> favourites) {
-    if (state["enabled"].toBool()) {
+                                            bool available, QJsonObject state, QSet<QString> favourites,
+                                            bool readingsOnly) {
+    if (!readingsOnly && state["enabled"].toBool()) {
+        const bool automationShared = state["control_enabled"].toBool();
         const auto lighting = state["lighting"].toObject();
         const auto active = lighting["effect"].toString();
         const auto params = lighting["parameters"].toObject();
@@ -344,7 +347,8 @@ QVariantList Controller::makeIcueBrowserRows(QVariantList rows, QJsonObject icue
                 {"value", value},
                 {"options", options},
                 {"available", state["connected"].toBool() && lighting["available"].toBool()},
-                {"enabled", false},
+                {"enabled", automationShared},
+                {"cloudAllowed", automationShared},
                 {"favourite", favourites.contains(id)},
                 {"tooltip",
                  "iCUE renders this Lighting Link override across supported devices. Stop override returns control to profile lighting."}};
@@ -352,6 +356,8 @@ QVariantList Controller::makeIcueBrowserRows(QVariantList rows, QJsonObject icue
                 row["rgb"] = QVariantList{colour.isValid() ? colour.red() : 255,
                                           colour.isValid() ? colour.green() : 255,
                                           colour.isValid() ? colour.blue() : 255};
+            else
+                row["choicePrompt"] = parameter == "effect" ? tr("No override") : tr("Choose value…");
             rows.append(row);
         };
         if (!effectOptions.isEmpty())
@@ -392,9 +398,11 @@ QVariantList Controller::makeIcueBrowserRows(QVariantList rows, QJsonObject icue
                 {"control", "automation"},
                 {"automationId", control["id"].toString()},
                 {"options", control["options"].toArray().toVariantList()},
+                {"choicePrompt", control["id"] == "profile" ? tr("Choose profile…") : tr("Choose preset…")},
                 {"value", control["current"].toString()},
                 {"available", state["connected"].toBool()},
-                {"enabled", false},
+                {"enabled", automationShared},
+                {"cloudAllowed", automationShared},
                 {"favourite", favourites.contains(key)},
                 {"tooltip",
                  control["confirmed"].toBool()
@@ -402,8 +410,20 @@ QVariantList Controller::makeIcueBrowserRows(QVariantList rows, QJsonObject icue
                      : "Apply an existing iCUE preset. Current preset cannot be read back by this API."}});
         }
     }
-    if (!directEnabled)
+    if (!directEnabled || icueData["devices"].toArray().isEmpty())
         return rows;
+    const bool directShared = icueData["control_enabled"].toBool();
+    // Index the original readings once. Appending a device's LEDs must never
+    // increase the amount of work needed to label the next device.
+    QHash<QString, QList<qsizetype>> deviceRows;
+    for (qsizetype n = 0; n < rows.size(); ++n) {
+        const auto id = rows.at(n).toMap().value("id").toString();
+        if (!id.startsWith("icue_"))
+            continue;
+        const auto separator = id.indexOf('_', 5);
+        if (separator > 5)
+            deviceRows[id.left(separator)].append(n);
+    }
     QMap<QString, int> modelCounts;
     for (auto item : icueData["devices"].toArray())
         ++modelCounts[item.toObject()["model"].toString()];
@@ -418,29 +438,30 @@ QVariantList Controller::makeIcueBrowserRows(QVariantList rows, QJsonObject icue
             deviceName = "Corsair device";
         if (modelCounts[device["model"].toString()] > 1)
             deviceName += " · " + prefix.right(6);
-        for (auto &entry : rows) {
-            auto row = entry.toMap();
-            if (row.value("id").toString().startsWith(prefix + "_")) {
-                row["categoryKey"] = prefix;
-                row["categoryName"] = deviceName;
-                row["group"] = deviceName;
-                row["deviceName"] = deviceName;
-                entry = row;
-            }
+        const auto indexes = deviceRows.value(prefix);
+        for (const auto n : indexes) {
+            auto row = rows.at(n).toMap();
+            row["categoryKey"] = prefix;
+            row["categoryName"] = deviceName;
+            row["group"] = deviceName;
+            row["deviceName"] = deviceName;
+            rows[n] = row;
         }
+        if (readingsOnly)
+            continue;
         for (auto value : device["properties"].toArray()) {
             const auto property = value.toObject();
             const int number = property["id"].toInt();
             if (!property["writable"].toBool() || number < 2 || number > 5)
                 continue;
-            for (auto &entry : rows) {
-                auto row = entry.toMap();
+            for (const auto n : indexes) {
+                auto row = rows.at(n).toMap();
                 if (row.value("id") != prefix + "_" + QString::number(number))
                     continue;
                 row["control"] = number == 5 ? "preset" : "toggle";
                 row["icueDevice"] = id;
                 row["icueProperty"] = number;
-                entry = row;
+                rows[n] = row;
                 break;
             }
         }
@@ -462,7 +483,8 @@ QVariantList Controller::makeIcueBrowserRows(QVariantList rows, QJsonObject icue
                                           : QString()},
                             {"rgb", rgb.toVariantList()},
                             {"favourite", favourites.contains(key)},
-                            {"enabled", false}};
+                            {"enabled", directShared},
+                            {"cloudAllowed", directShared}};
             row["categoryKey"] = led.isValid() ? prefix + "/leds" : prefix;
             row["categoryName"] = led.isValid() ? "Individual LEDs" : deviceName;
             row["deviceName"] = deviceName;

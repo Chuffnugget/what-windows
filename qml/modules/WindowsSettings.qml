@@ -220,6 +220,12 @@ ModuleCard {
             enabled: windowsSettings.controller.info.sources.media
         }
 
+        HintLabel {
+            text: qsTr("Media controls share playback state and supported buttons on Local by default. In Sensors, choose which readings to share with Cloud or unshare a reading to hide it from the player too.")
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+        }
+
         SourceOption {
             controller: windowsSettings.controller
             query: windowsSettings.query

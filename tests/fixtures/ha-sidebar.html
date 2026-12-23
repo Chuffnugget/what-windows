@@ -61,6 +61,9 @@ window.chrome.webview.addEventListener('message', async event => {
             key('Enter');
             await frame();
             checkWidth(56, 'collapse did not use native icon rail');
+            key('ArrowLeft');
+            await frame();
+            checkWidth(56, 'shrinking the collapsed sidebar reopened it');
             key('ArrowRight');
             await frame();
             checkWidth(330, 'expand forgot width');
@@ -68,11 +71,40 @@ window.chrome.webview.addEventListener('message', async event => {
             key('ArrowLeft');
             await frame();
             checkWidth(350, 'RTL resize failed');
+            key(' ');
+            await frame();
+            key('ArrowRight');
+            await frame();
+            checkWidth(56, 'RTL shrink on collapsed sidebar reopened it');
+            key('ArrowLeft');
+            await frame();
+            checkWidth(350, 'RTL reopen lost the saved width');
             main.setAttribute('modal', '');
             assert(getComputedStyle(grip).display === 'none', 'mobile drawer has an unwanted grip');
-            shell.shadowRoot.replaceChildren(document.createElement('home-assistant-main'));
+            // HA may render the next shell before its sidebar data is ready.
+            const replacement = document.createElement('home-assistant-main');
+            const lateSidebar = replacement.shadowRoot.querySelector('ha-sidebar');
+            lateSidebar.remove();
+            let finishUpdate;
+            replacement.updateComplete = new Promise(resolve => finishUpdate = resolve);
+            shell.shadowRoot.replaceChildren(replacement);
             await frame();
             assert(!grip.isConnected, 'old grip was retained');
+            // The router can detach and remount the same element while its
+            // first asynchronous render is still pending.
+            shell.shadowRoot.replaceChildren();
+            await frame();
+            shell.shadowRoot.replaceChildren(replacement);
+            await frame();
+            finishUpdate();
+            await frame();
+            const drawer = document.createElement('ha-drawer');
+            replacement.shadowRoot.append(drawer);
+            await frame();
+            drawer.append(lateSidebar);
+            await frame();
+            await frame();
+            assert(replacement.shadowRoot.querySelector('#what-sidebar-grip'), 'late sidebar never received its grip');
         } else {
             checkWidth(350, 'replacement forgot saved width');
             assert(main.shadowRoot.querySelectorAll('#what-sidebar-grip').length === 1, 'duplicate grips');
@@ -102,6 +134,13 @@ window.chrome.webview.addEventListener('message', async event => {
             assert(mutations === 0, 'redundant sidebar writes ' + mutations);
             assert(resizes === 0, 'unexpected viewport resize ' + resizes);
             watcher.disconnect();
+            // Leaving through the top edge and returning to it should reveal
+            // the toolbar even if no move further down the page intervenes.
+            const pointer = (type, y) => window.dispatchEvent(new PointerEvent(type, {clientY: y}));
+            pointer('pointermove', 100);
+            pointer('pointermove', 5);
+            pointer('pointerout', -1);
+            pointer('pointermove', 6);
             fetch('/result?ok=1');
         }
     } catch (error) {

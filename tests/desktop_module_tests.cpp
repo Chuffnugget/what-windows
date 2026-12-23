@@ -25,6 +25,8 @@
 #ifdef Q_OS_WIN
 #include <windows.h>
 #include <commctrl.h>
+#include <QSemaphore>
+#include <thread>
 #include "modules/haweb/GlobalHotkey.h"
 
 static bool stackedAbove(HWND top, HWND bottom) {
@@ -150,6 +152,108 @@ views:
         for (int i = 0; i < DesktopArchive::maximumWidgets; ++i) rows.append("sensor.power");
         QVERIFY(!DesktopLovelace::validate({{"type", "entities"}, {"entities", rows}}, error));
         QVERIFY(!DesktopLovelace::validate({{"type", "button"}, {"extra", QJsonObject{{"prototype", true}}}}, error));
+    }
+
+    void cameraStreamsAreScopedToNegotiatedRoute() {
+        DesktopHomeAssistant bridge;
+        bridge.setInstallations({QVariantMap{{"id", "home"}, {"enabled", true}},
+                                 QVariantMap{{"id", "away"}, {"enabled", true}}});
+        bridge.setRoute("home", "old");
+        bridge.setRoute("away", "remote");
+        const QVariantMap camera{{"entity_id", "camera.k2"}};
+        QSignalSpy requests(&bridge, &DesktopHomeAssistant::request);
+        QSignalSpy results(&bridge, &DesktopHomeAssistant::result);
+        QSignalSpy frames(&bridge, &DesktopHomeAssistant::cameraFrame);
+        QSignalSpy released(&bridge, &DesktopHomeAssistant::cameraSlotReleased);
+        QVERIFY(bridge.openCamera("home", camera, 10).isEmpty());
+        const QVariantMap ready{{"type", "desktop_ready"}, {"camera_stream", true}};
+        bridge.receiveMessage("home", "old", ready);
+        QVERIFY(bridge.cameraStreaming("home"));
+        QVERIFY(!bridge.cameraStreaming("away"));
+        QVERIFY(bridge.openCamera("home", camera, 120).isEmpty());
+        QVERIFY(bridge.openCamera("home", {{"entity_id", "image.poster"}}, 30).isEmpty());
+        QVERIFY(requests.isEmpty());
+
+        const auto handle = bridge.watch("home", camera)["handle"].toString();
+        QTRY_COMPARE(requests.size(), 1);
+        const auto sub = requests.takeFirst()[2].toJsonObject()["id"].toString();
+        const QVariantMap row{{"entity_id", "camera.k2"}, {"registry_id", "original"}, {"state", "streaming"}};
+        bridge.receiveMessage("home", "old", {{"type", "desktop_result"}, {"id", sub},
+                                               {"ok", true}, {"rows", QVariantList{row}}});
+        const auto id = bridge.openCamera("home", camera, 15);
+        QVERIFY(!id.isEmpty());
+        QCOMPARE(requests.first()[2].toJsonObject()["expected_registry_id"].toString(), "original");
+        const auto additional = bridge.openCamera("home", camera, 30);
+        QVERIFY(!additional.isEmpty());
+        QVERIFY(bridge.openCamera("home", camera, 30).isEmpty());
+        QCOMPARE(requests.size(), 2);
+        QVERIFY(!bridge.cameraSlotAvailable("home"));
+        bridge.cancel(additional);
+        QVERIFY(bridge.cameraSlotAvailable("home"));
+        QCOMPARE(released.size(), 1);
+        QCOMPARE(released.first().first().toString(), "home");
+        QCOMPARE(requests.last()[2].toJsonObject()["target"].toString(), additional);
+        requests.clear();
+
+        // JPEG header and dimension checks run on the network worker. Here
+        // the UI sees only the already filtered data URI and sequence.
+        QVariantMap image{{"type", "desktop_camera"}, {"id", id}, {"seq", 1},
+                          {"image", "data:image/jpeg;base64,/9j/2Q=="}};
+        bridge.receiveMessage("home", "stale", image);
+        bridge.receiveMessage("away", "remote", image);
+        QVERIFY(frames.isEmpty());
+        bridge.receiveMessage("home", "old", image);
+        bridge.receiveMessage("home", "old", image);
+        QCOMPARE(frames.size(), 1);
+        bridge.ackCamera(id, 2);
+        bridge.ackCamera(id, 1);
+        bridge.ackCamera(id, 1);
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(requests.first()[2].toJsonObject()["seq"].toInt(), 1);
+        bridge.receiveMessage("home", "old", {{"type", "desktop_result"}, {"id", id},
+                                               {"ok", false}, {"code", "forbidden"}});
+        QCOMPARE(results.size(), 1);
+        QCOMPARE(results.last()[2].toMap()["code"].toString(), "forbidden");
+        QCOMPARE(released.size(), 2);
+        image["seq"] = 2;
+        bridge.receiveMessage("home", "old", image);
+        QCOMPARE(frames.size(), 1);
+
+        const auto revoked = bridge.openCamera("home", camera, 24);
+        bridge.receiveMessage("home", "old", {{"type", "desktop_ready"}});
+        QVERIFY(!bridge.cameraStreaming("home"));
+        QCOMPARE(requests.last()[2].toJsonObject()["target"].toString(), revoked);
+        QTRY_COMPARE(results.size(), 2);
+        bridge.receiveMessage("home", "old", ready);
+        const auto stale = bridge.openCamera("home", camera, 24);
+        bridge.setRoute("home", "next");
+        QVERIFY(!bridge.cameraStreaming("home"));
+        QTRY_COMPARE(results.size(), 3);
+        QCOMPARE(results.last()[0].toString(), stale);
+        image["id"] = stale;
+        bridge.receiveMessage("home", "next", ready);
+        bridge.receiveMessage("home", "old", image);
+        bridge.receiveMessage("home", "next", image);
+        QCOMPARE(frames.size(), 1);
+        bridge.unwatch(handle);
+    }
+
+    void cameraStreamTimeoutCancelsReader() {
+        DesktopHomeAssistant bridge;
+        bridge.setInstallations({QVariantMap{{"id", "home"}, {"enabled", true}}});
+        bridge.setRoute("home", "api");
+        bridge.receiveMessage("home", "api", {{"type", "desktop_ready"}, {"camera_stream", true}});
+        QSignalSpy requests(&bridge, &DesktopHomeAssistant::request);
+        QSignalSpy results(&bridge, &DesktopHomeAssistant::result);
+        const auto id = bridge.openCamera("home", {{"entity_id", "camera.k2"}}, 5);
+        QVERIFY(bridge.pending_.contains(id));
+        bridge.pending_[id].deadline = QDeadlineTimer(0);
+        QTRY_COMPARE_WITH_TIMEOUT(results.size(), 1, 2000);
+        QCOMPARE(results.last()[0].toString(), id);
+        QCOMPARE(results.last()[2].toMap()["code"].toString(), "timeout");
+        QCOMPARE(requests.last()[2].toJsonObject()["op"].toString(), "cancel");
+        QCOMPARE(requests.last()[2].toJsonObject()["target"].toString(), id);
+        QVERIFY(!bridge.deadlineTimer_.isActive());
     }
 
     void widgetDetailsQueuePerHomeAndRetryOnlyBusyReads() {
@@ -1084,6 +1188,46 @@ views:
             QVERIFY(!(GetWindowLongPtrW(canvas, GWL_EXSTYLE) & WS_EX_TOPMOST));
         }
 
+        if (qEnvironmentVariableIsSet("WHAT_TEST_DESKTOP") && !GetForegroundWindow()) {
+            // The private desktop has no system foreground. Reproduce a
+            // second GUI thread sharing the active window and key focus.
+            placement.dismiss();
+            QSemaphore ready;
+            HWND peer = nullptr;
+            std::thread app([&] {
+                peer = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"Private focus fixture",
+                                       WS_OVERLAPPEDWINDOW, 20, 20, 420, 280, nullptr, nullptr,
+                                       GetModuleHandleW(nullptr), nullptr);
+                if (peer) ShowWindow(peer, SW_SHOWNOACTIVATE);
+                ready.release();
+                if (!peer) return;
+                MSG message{};
+                while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+                    TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+                DestroyWindow(peer);
+            });
+            ready.acquire();
+            const DWORD thread = peer ? GetWindowThreadProcessId(peer, nullptr) : 0;
+            const auto close = qScopeGuard([&] {
+                if (thread) PostThreadMessageW(thread, WM_QUIT, 0, 0);
+                app.join();
+            });
+            QVERIFY(thread && AttachThreadInput(GetCurrentThreadId(), thread, TRUE));
+            const auto separate = qScopeGuard([&] { AttachThreadInput(GetCurrentThreadId(), thread, FALSE); });
+            SetActiveWindow(peer);
+            QTRY_COMPARE(GetFocus(), peer);
+            placement.bringToFront();
+            const auto canvas = reinterpret_cast<HWND>(window.winId());
+            QTRY_COMPARE(GetFocus(), canvas);
+            QTRY_VERIFY(stackedAbove(canvas, peer));
+            placement.dismiss();
+            QTRY_COMPARE(GetFocus(), peer);
+            QTRY_VERIFY(stackedAbove(peer, canvas));
+            QVERIFY(!placement.raised());
+        }
+
         // The private desktop has no Explorer. Exercise its placement branch
         // with a local shell stand-in, without sending Win+D to the user's PC.
         if (qEnvironmentVariableIsSet("WHAT_TEST_DESKTOP")) {
@@ -1175,13 +1319,49 @@ views:
         QVERIFY(stackedAbove(canvas, activeApp));
         QVERIFY(module.open());
         checkPinned("dismiss overlay");
-        QVERIFY(module.open(true));
-        QTRY_COMPARE(GetFocus(), canvas);
-        QVERIFY(!(window->flags() & Qt::FramelessWindowHint));
-        front.requestActivate();
-        QTRY_COMPARE(GetFocus(), activeApp);
-        QVERIFY(module.open(false));
-        checkPinned("return to pinned mode");
+        // A stale Qt frame can report the expected geometry even when the
+        // HWND has lost its title bar or its usable client area has shrunk.
+        QRect saved;
+        for (int cycle = 0; cycle < 3; ++cycle) {
+            QVERIFY(module.open(true));
+            QTRY_COMPARE(GetFocus(), canvas);
+            QVERIFY(!(window->flags() & Qt::FramelessWindowHint));
+            if (cycle == 0) saved = window->geometry();
+            QCOMPARE(window->geometry(), saved);
+            RECT client{}, outer{};
+            QVERIFY(GetClientRect(canvas, &client));
+            QVERIFY(GetWindowRect(canvas, &outer));
+            QVERIFY(outer.bottom - outer.top > client.bottom);
+            const auto pixels = saved.size() * window->devicePixelRatio();
+            QVERIFY2(qAbs(client.right - pixels.width()) <= 1 && qAbs(client.bottom - pixels.height()) <= 1,
+                     qPrintable(QString("Expected a %1 x %2 client, got %3 x %4 on restore %5")
+                         .arg(pixels.width()).arg(pixels.height()).arg(client.right).arg(client.bottom).arg(cycle + 1)));
+            front.requestActivate();
+            QTRY_COMPARE(GetFocus(), activeApp);
+            QVERIFY(module.open(false));
+            checkPinned("return to pinned mode");
+        }
+        // Closing or pinning from another window state must preserve a
+        // resize made since the last save, even on a small work area.
+        for (const auto state : {QWindow::Maximized, QWindow::Minimized}) {
+            QVERIFY(module.open(true));
+            window = module.window();
+            QVERIFY(window);
+            const auto normal = window->geometry();
+            const auto size = (normal.size() - QSize(83, 41)).expandedTo(window->minimumSize());
+            const QRect resized(normal.topLeft(), size);
+            window->setGeometry(resized);
+            QTRY_COMPARE(window->geometry(), resized);
+            window->setVisibility(state);
+            QTRY_COMPARE(window->visibility(), state);
+            if (state == QWindow::Maximized)
+                module.shutdown();
+            else
+                QVERIFY(module.open(false));
+            QVERIFY(module.open(true));
+            QVERIFY(module.window());
+            QTRY_COMPARE(module.window()->geometry(), resized);
+        }
 #else
         QSKIP("Windows desktop placement");
 #endif

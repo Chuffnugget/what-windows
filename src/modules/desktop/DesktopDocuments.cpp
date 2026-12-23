@@ -4,6 +4,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QFontMetricsF>
 #include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -12,6 +13,7 @@
 #include <QSet>
 #include <QStringConverter>
 #include <QXmlStreamReader>
+#include <cmath>
 #include <cstring>
 #include <iterator>
 #include <thread>
@@ -55,7 +57,8 @@ QByteArray protect(QByteArray bytes, bool seal) {
 
 QVariantMap textResult(QString text, const QString &mode, int page = 0, int count = 1) {
     if (text.size() > maxText) {
-        text.truncate(maxText);
+        // Keep supplementary characters intact at the UTF-16 preview boundary.
+        text.truncate(text.at(maxText - 1).isHighSurrogate() ? maxText - 1 : maxText);
         text += "\n\n[… Preview limited to 256 Ki characters …]";
     }
     if (text.trimmed().isEmpty()) text = "(No readable text)";
@@ -65,7 +68,9 @@ QVariantMap textResult(QString text, const QString &mode, int page = 0, int coun
 QVariantMap plain(const QString &path) {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly)) return error("Cannot open this file. Check its permissions.");
-    const auto data = file.read(maxText * 2 + 4);
+    // A UTF-32 file can need four bytes per character plus a BOM. Read
+    // through one extra character so the size warning is accurate.
+    const auto data = file.read((maxText + 1) * 4 + 4);
     if (file.error() != QFileDevice::NoError)
         return error("The document read was interrupted. Check the drive and reload.");
     auto encoding = QStringConverter::encodingForData(data).value_or(QStringConverter::Utf8);
@@ -192,11 +197,27 @@ QString documentText(const QByteArray &part) {
         const auto token = nextToken(xml);
         if (token == QXmlStreamReader::StartElement) {
             if (xml.name() == u"t") text += xml.readElementText();
+            else if (xml.name() == u"tabs" || xml.name() == u"tabLst") xml.skipCurrentElement();
             else if (xml.name() == u"tab") text += '\t';
-            else if (xml.name() == u"br") text += '\n';
+            else if (xml.name() == u"br" || xml.name() == u"cr") text += '\n';
         } else if (token == QXmlStreamReader::EndElement && xml.name() == u"p") text += '\n';
     }
     if (xml.hasError()) throw winrt::hresult_error(E_INVALIDARG);
+    return text;
+}
+
+// Shared and inline strings both contain plain text or rich text runs.
+// Formatting whitespace and phonetic annotations are not cell values.
+QString cellText(QXmlStreamReader &xml) {
+    const auto end = xml.name().toString();
+    QString text;
+    while (!xml.atEnd()) {
+        const auto token = nextToken(xml);
+        if (token == QXmlStreamReader::EndElement && xml.name() == end) break;
+        if (token != QXmlStreamReader::StartElement) continue;
+        if (xml.name() == u"rPh") xml.skipCurrentElement();
+        else if (xml.name() == u"t") text += xml.readElementText();
+    }
     return text;
 }
 
@@ -209,19 +230,29 @@ QString worksheet(const Package &package, const QString &name) {
         while (!table.atEnd()) {
             if (nextToken(table) == QXmlStreamReader::StartElement && table.name() == u"si") {
                 if (strings.size() >= 100000) throw winrt::hresult_error(E_INVALIDARG);
-                strings.append(table.readElementText(QXmlStreamReader::IncludeChildElements));
+                strings.append(cellText(table));
             }
         }
         if (table.hasError()) throw winrt::hresult_error(E_INVALIDARG);
     }
     QXmlStreamReader xml(package.part(name));
     QString text, type;
-    int column = 0;
+    int row = 0, column = 0;
     while (!xml.atEnd() && text.size() <= maxText) {
         const auto token = nextToken(xml);
         if (token == QXmlStreamReader::StartElement) {
-            if (xml.name() == u"row") column = 0;
-            else if (xml.name() == u"c") {
+            if (xml.name() == u"row") {
+                // Excel omits unused rows. Preserve ordinary gaps without
+                // allocating a million empty lines for a distant last cell.
+                const auto number = xml.attributes().value("r");
+                const int next = number.isEmpty() ? row + 1 : number.toInt();
+                if (next <= row || next > 1048576) throw winrt::hresult_error(E_INVALIDARG);
+                const int gap = next - row - 1;
+                if (gap > 32) text += QStringLiteral("[%1 blank rows]\n").arg(gap);
+                else text += QString(gap, QLatin1Char('\n'));
+                row = next;
+                column = 0;
+            } else if (xml.name() == u"c") {
                 type = xml.attributes().value("t").toString();
                 // A cell at C2 may immediately follow A2 in the XML. Leave
                 // a blank field at B2 so it still lines up with its header.
@@ -236,8 +267,8 @@ QString worksheet(const Package &package, const QString &name) {
                 if (target <= column || target > 16384) throw winrt::hresult_error(E_INVALIDARG);
                 text += QString(target - column - 1, QLatin1Char('\t'));
                 column = target;
-            } else if (xml.name() == u"v" || xml.name() == u"t") {
-                auto raw = xml.readElementText();
+            } else if (xml.name() == u"v" || xml.name() == u"is") {
+                auto raw = xml.name() == u"is" ? cellText(xml) : xml.readElementText();
                 if (type == "s") {
                     bool ok = false;
                     const int index = raw.toInt(&ok);
@@ -309,6 +340,35 @@ QVariantMap legacy(const QString &path) {
     }
     return textResult(text, "Office · text");
 }
+}
+
+QVariantMap DesktopDocuments::worksheetGrid(const QString &text, const QFont &font) {
+    const QFontMetricsF metrics(font);
+    // The views only live for this pass over the immutable preview. Hashing
+    // avoids repeated shaping without keeping copies of thousands of cells.
+    QSet<QStringView> measured;
+    qreal widest = 0, noteWidth = 0;
+    qsizetype columns = 1;
+    for (const auto row : QStringView(text).tokenize(u'\n')) {
+        if (row.isEmpty()) continue;
+        // A truncation notice or a compressed gap spans the sheet. It must
+        // not widen every column or push the last column out of reach.
+        if (!row.contains(u'\t')) {
+            noteWidth = qMax(noteWidth, metrics.horizontalAdvance(row.toString()));
+            continue;
+        }
+        qsizetype count = 0;
+        for (const auto cell : row.tokenize(u'\t')) {
+            ++count;
+            if (cell.isEmpty() || measured.contains(cell)) continue;
+            measured.insert(cell);
+            widest = qMax(widest, metrics.horizontalAdvance(cell.toString()));
+        }
+        columns = qMax(columns, count - (row.endsWith(u'\t') ? 1 : 0));
+    }
+    const qreal gap = 2 * metrics.height();
+    const qreal step = std::ceil(widest + gap);
+    return {{"step", step}, {"width", qMax(step * columns, std::ceil(noteWidth + gap))}};
 }
 
 QString DesktopDocuments::filters() {

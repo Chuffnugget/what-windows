@@ -14,6 +14,7 @@ Column {
     required property bool live
     required property bool reviewRequired
     required property var viewport
+    property real originX: 0
     required property real originY
     required property int depth
     signal navigate(string path)
@@ -42,8 +43,10 @@ Column {
         offset = 0;
         error = "";
         entities = [];
-        Qt.callLater(load);
+        Qt.callLater(loadRequested);
     }
+    signal loadRequested()
+    onLoadRequested: load()
     function load() {
         if (!active || pending || error || (total >= 0 && !more)) return;
         pending = source.device ? bridge.searchDevice(installationId, source.device, offset)
@@ -52,9 +55,9 @@ Column {
     onIdentityChanged: reset()
     onActiveChanged: {
         if (!active) cancel();
-        else if (total < 0) Qt.callLater(load);
+        else if (total < 0) Qt.callLater(loadRequested);
     }
-    Component.onCompleted: Qt.callLater(load)
+    Component.onCompleted: Qt.callLater(loadRequested)
     Component.onDestruction: cancel()
     Connections {
         target: root.bridge
@@ -94,6 +97,7 @@ Column {
         live: root.active
         reviewRequired: root.reviewRequired
         viewport: root.viewport
+        originX: root.originX
         originY: root.originY
         depth: root.depth
         onNavigate: path => root.navigate(path)

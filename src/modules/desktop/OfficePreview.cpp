@@ -296,6 +296,8 @@ void OfficePreview::word(QVariantMap &result, const QByteArray &content, const Q
             if (ink.isValid()) run.setForeground(ink);
         } else if (name == u"t") {
             cursor.insertText(xml.readElementText(),run);
+        } else if (name == u"tabs") {
+            xml.skipCurrentElement(); // Paragraph tab stops are formatting.
         } else if (name == u"tab") {
             cursor.insertText("\t",run);
         } else if (name == u"br" || name == u"cr") {

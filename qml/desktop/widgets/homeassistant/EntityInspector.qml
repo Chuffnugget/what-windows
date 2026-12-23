@@ -25,11 +25,12 @@ ColumnLayout {
     readonly property var descriptor: !actionChanged && actions.find(item => Bindings.matchesAction(item, actionBinding)) || ({})
     onWidgetIdChanged: {
         picking = ""; candidate = null; candidateInstall = null;
-        const id = widgetId;
-        Qt.callLater(() => {
-            if (id && id === widgetId && !displayBinding.entityId && !actionBinding.entityId)
-                picking = definition.control ? "action" : "display";
-        });
+        Qt.callLater(pickerRequested, widgetId);
+    }
+    signal pickerRequested(targetId: string)
+    onPickerRequested: targetId => {
+        if (targetId && targetId === widgetId && !displayBinding.entityId && !actionBinding.entityId)
+            picking = definition.control ? "action" : "display";
     }
     function patch(key, value) {
         if (!board || !widgetId || board.exiting || board.selectedWidgetId !== widgetId) return;

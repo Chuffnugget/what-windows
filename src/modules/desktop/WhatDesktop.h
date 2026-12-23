@@ -101,6 +101,7 @@ private:
     mutable QHash<QScreen *, QString> monitorIds_;
     QPointer<QScreen> placedScreen_;
     QRect placedArea_;
+    QRect normalBounds_;
     bool showCanvas(bool asWindow, bool activate);
     QPointer<QQuickWindow> mainWindow_;
     QSettings &settings_;

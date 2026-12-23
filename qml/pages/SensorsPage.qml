@@ -1,3 +1,4 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
@@ -32,8 +33,9 @@ ColumnLayout {
         expanded: sensorsPage.expandedId.length > 0
     }
     property string expandedId: ""
+    readonly property bool readingsActive: active && visible && !browsingHomeAssistant
     onExpandedIdChanged: if (!expandedId) controller.requestHaEntity({})
-    onVisibleChanged: if (!visible) controller.requestHaEntity({})
+    onReadingsActiveChanged: if (!readingsActive && ready) controller.requestHaEntity({})
     property bool bulkOpen: false
     property bool displaysOpen: false
     property var pendingColours: ({})
@@ -200,6 +202,47 @@ ColumnLayout {
             : row.name;
     }
 
+    // A control may accept changes without reporting a current selection or colour.
+    // Return null for controls with a normal reading (e.g. a headset switch).
+    function controlSummary(row, value, available) {
+        if (row.control === "flux")
+            return row.localOnly ? qsTr("This PC only")
+                : !status.fluxControlsAvailable ? qsTr("Unavailable")
+                : row.haAllowed ? qsTr("HA button") : qsTr("HA control off");
+        if (row.control === "custom")
+            return available ? qsTr("Run Command") : qsTr("Disabled");
+        if (!available)
+            return row.busy ? qsTr("Updating…")
+                : row.pending ? qsTr("Review display change") : qsTr("Unavailable");
+        if (row.control === "beacn") {
+            const control = row.beacn;
+            if (control.kind === "button")
+                return qsTr("Action");
+            if (control.value === undefined || control.value === null || control.value === "") {
+                if (control.kind === "select")
+                    return control.options?.length ? qsTr("Choose…") : qsTr("No choices");
+                return qsTr("Value unknown");
+            }
+            if (control.kind === "switch")
+                return control.value ? qsTr("On") : qsTr("Off");
+            return String(control.value);
+        }
+        if (row.control === "rgb")
+            return value ? String(value).toUpperCase() : qsTr("Set colour…");
+        if (row.control === "release")
+            return qsTr("Clear Override");
+        if (row.control === "wallpaper")
+            return qsTr("Playback");
+        if (row.options) {
+            const option = row.options.find(o => o.id === value);
+            if (option)
+                return option.name;
+            if (row.choicePrompt)
+                return row.choicePrompt;
+        }
+        return null;
+    }
+
     function showValue(row) {
         if (!row.available || row.value === null || row.value === undefined)
             return {
@@ -281,6 +324,7 @@ ColumnLayout {
             id: search
 
             objectName: "sensorSearch"
+            maximumLength: 512
             compact: true
             Layout.fillWidth: true
             leftPadding: 10
@@ -328,7 +372,7 @@ ColumnLayout {
             objectName: "sharingFilter"
             implicitWidth: 117
             model: ["All Readings", "Shared", "Unshared"]
-            ToolTip.text: "Filter by sharing state without changing your selection."
+            ToolTip.text: qsTr("Filter readings by their sharing settings and control-only rows by their Home Assistant permissions.")
             onActivated: sensorsPage.applyFilters()
         }
 
@@ -467,7 +511,7 @@ ColumnLayout {
         BrowserButton {
             id: voicemeeterFilter
             objectName: "voicemeeterFilter"
-            visible: controller.voicemeeter.enabled === true
+            visible: sensorsPage.controller.voicemeeter.enabled === true
             text: "Voicemeeter"
             checkable: true
             checked: true
@@ -479,7 +523,7 @@ ColumnLayout {
             id: beacnFilter
 
             objectName: "beacnFilter"
-            visible: controller.beacn.enabled === true
+            visible: sensorsPage.controller.beacn.enabled === true
             text: "BEACN"
             checkable: true
             checked: true
@@ -503,7 +547,7 @@ ColumnLayout {
             id: wallpaperFilter
 
             objectName: "wallpaperFilter"
-            visible: controller.wallpaper.enabled === true
+            visible: sensorsPage.controller.wallpaper.enabled === true
             text: "Wallpaper"
             checkable: true
             checked: true
@@ -514,7 +558,7 @@ ColumnLayout {
         BrowserButton {
             id: customFilter
             objectName: "customFilter"
-            visible: controller.customSources.enabled
+            visible: sensorsPage.controller.customSources.enabled
             text: "Custom"
             checkable: true
             checked: true
@@ -539,7 +583,7 @@ ColumnLayout {
         }
 
         BrowserButton {
-            visible: controller.displays.enabled && windowsFilter.checked
+            visible: sensorsPage.controller.displays.enabled && windowsFilter.checked
             text: "Display Layouts"
             selected: sensorsPage.displaysOpen
             help: "Manage saved monitor arrangements or rescan connected monitors."
@@ -568,9 +612,9 @@ ColumnLayout {
                 onClicked: {
                     // Only the applied filter defines the result set, including collapsed groups.
                     if (index < 2)
-                        controller.selectFiltered(index === 0);
+                        sensorsPage.controller.selectFiltered(index === 0);
                     else
-                        controller.selectSensors(["recommended", "all", "none"][index - 2]);
+                        sensorsPage.controller.selectSensors(["recommended", "all", "none"][index - 2]);
                 }
             }
         }
@@ -692,6 +736,9 @@ ColumnLayout {
             id: sensorList
 
             objectName: "sensorList"
+            // Keep the last frame visible while new filters run, but never let
+            // clicks change a reading belonging to the previous result set.
+            enabled: !filterDelay.running && !sensorsPage.listLoading
             anchors.fill: parent
             anchors.topMargin: columns.height
             anchors.margins: 1
@@ -714,7 +761,7 @@ ColumnLayout {
                 onTriggered: sensorList.displayMarginEnd = 180 + Math.max(0, sensorList.editorSpace)
             }
 
-            model: sensorsPage.ready ? controller.sensorModel : null
+            model: sensorsPage.ready ? sensorsPage.controller.sensorModel : null
             boundsBehavior: Flickable.StopAtBounds
             flickableDirection: Flickable.VerticalFlick
             acceptedButtons: Qt.LeftButton
@@ -806,9 +853,9 @@ ColumnLayout {
 
             // Defer live refreshes while scrolling so incoming samples do not disturb the gesture.
             readonly property bool browserBusy: visible && (moving || sensorBar.pressed || wheelQuiet.running)
-            onBrowserBusyChanged: controller.setBrowserInteracting(browserBusy)
+            onBrowserBusyChanged: sensorsPage.controller.setBrowserInteracting(browserBusy)
             onVisibleChanged: if (!visible)
-                controller.setBrowserInteracting(false)
+                sensorsPage.controller.setBrowserInteracting(false)
 
             ScrollBar.vertical: WideScrollBar {
                 id: sensorBar
@@ -843,14 +890,24 @@ ColumnLayout {
 
                 readonly property bool expanded: !modelData.header && sensorsPage.expandedId === modelData.id
                 readonly property bool automaticDiagnostic: modelData.automaticDiagnostic === true
-                readonly property string metadataNotice: !modelData.header && modelData.source === "what"
-                    && ["app_version", "app_logging_enabled", "app_normal_interval", "app_high_interval"].includes(modelData.id)
-                    ? qsTr("Local and Cloud control the optional sensor. Every paired home also receives this value in WHAT app status.")
-                    : ""
+                readonly property string metadataNotice: {
+                    if (modelData.header)
+                        return "";
+                    if (modelData.mediaControlScope !== undefined) {
+                        if (!modelData.enabled && modelData.mediaControlScope > 0) {
+                            const routes = [ "", qsTr("Local"), qsTr("Cloud"), qsTr("Local and Cloud") ];
+                            return qsTr("With media control enabled, the player receives this value on %1 even without a sensor entity.").arg(routes[modelData.mediaControlScope]);
+                        }
+                        return qsTr("Local and Cloud also control where the media player receives this value. Playback commands have a separate permission.");
+                    }
+                    if (modelData.source === "what" && ["app_version", "app_logging_enabled", "app_normal_interval", "app_high_interval"].includes(modelData.id))
+                        return qsTr("Local and Cloud control the optional sensor. Every paired home also receives this value in WHAT app status.");
+                    return "";
+                }
                 // Measure the complete editor before starting its reveal.
                 property real expansion: expanded && !pooled && detail.status === Loader.Ready ? 1 : 0
                 property real cachedSpace: 0
-                readonly property real editorHeight: detail.item ? detail.item.implicitHeight + 18 : 0
+                readonly property real editorHeight: detail.item ? detail.implicitHeight + 18 : 0
                 readonly property real detailHeight: expansion * editorHeight
                 // Reserve the complete editor through its opening and closing.
                 // The animated height must not resize ListView's cache each frame.
@@ -876,9 +933,15 @@ ColumnLayout {
                         kind: modelData.kind,
                         unit: modelData.unit
                     })
-                ListView.onRemove: retiring = true
+                ListView.onRemove: {
+                    retiring = true;
+                    if (expanded)
+                        sensorsPage.expandedId = "";
+                }
                 ListView.onPooled: {
                     pooled = true;
+                    if (expanded && sensorsPage.controller.haEntity.reading === modelData.id)
+                        sensorsPage.controller.requestHaEntity({});
                     if (sensorsPage.expansionScroll.targetItem === sensorRow)
                         sensorsPage.expansionScroll.targetItem = null;
                 }
@@ -1100,6 +1163,10 @@ ColumnLayout {
                                     : "The API entries matching your filters in this category only provide readings."
                                 : !writable
                                     ? "This API entry only provides a reading."
+                                    : sensorRow.modelData.busy
+                                        ? qsTr("An update is in progress. Wait for it to finish before making another change.")
+                                    : sensorRow.modelData.pending
+                                        ? qsTr("Keep or restore the previous display change before making another change.")
                                     : sensorRow.readingAvailable
                                         ? "The API supports changing this value or running an action. Expand the entry to use its controls."
                                         : "The API supports this control, but it is currently unavailable. Check its device connection and control requirements.")
@@ -1129,43 +1196,11 @@ ColumnLayout {
                                     value: row.controlOnly ? "Controls" : row.selected + " / " + row.total + " shared",
                                     unit: ""
                                 };
-                            if (row.control === "beacn")
-                                return {
-                                    value: row.beacn.kind === "button"
-                                        ? "Action"
-                                        : String(row.beacn.value === undefined ? "Unavailable" : row.beacn.value),
-                                    unit: ""
-                                };
-                            if (row.options) {
-                                const option = row.options.find(o => o.id === sensorRow.readingValue);
-                                if (option)
-                                    return {
-                                        value: option.name,
-                                        unit: ""
-                                    };
+                            if (row.control) {
+                                const label = sensorsPage.controlSummary(row, sensorRow.readingValue, sensorRow.readingAvailable);
+                                if (label !== null)
+                                    return {value: label, unit: ""};
                             }
-
-                            if (row.control === "release")
-                                return {
-                                    value: "Clear Override",
-                                    unit: ""
-                                };
-                            if (row.control === "custom")
-                                return {value: row.available ? "Run Command" : "Disabled", unit: ""};
-                            if (row.control === "flux")
-                                return {value: row.localOnly ? qsTr("This PC only")
-                                    : !sensorsPage.status.fluxControlsAvailable ? qsTr("Unavailable")
-                                    : row.haAllowed ? qsTr("HA button") : qsTr("HA control off"), unit: ""};
-                            if (row.control === "wallpaper")
-                                return {
-                                    value: "Playback",
-                                    unit: ""
-                                };
-                            if (row.control === "rgb")
-                                return {
-                                    value: String(sensorRow.readingValue || "Unavailable").toUpperCase(),
-                                    unit: ""
-                                };
                             return sensorsPage.humanValue(sensorRow.liveReading)
                                 || sensorsPage.showValue(sensorRow.liveReading);
                         }
@@ -1259,9 +1294,9 @@ ColumnLayout {
 
                             onClicked: {
                                 if (row.header)
-                                    controller.setCategoryPublishing(row.category, modelData, checked);
+                                    sensorsPage.controller.setCategoryPublishing(row.category, modelData, checked);
                                 else
-                                    controller.setSensorSharing(row.id, modelData, checked);
+                                    sensorsPage.controller.setSensorSharing(row.id, modelData, checked);
                                 sensorsPage.stopScrolling();
                             }
                         }
@@ -1278,9 +1313,9 @@ ColumnLayout {
                             anchors.left: parent.left
                             anchors.leftMargin: 2
                             anchors.verticalCenter: parent.verticalCenter
-                            active: (sensorRow.modelData.control === "flux" || sensorRow.modelData.control === "ddc")
-                                && !sensorRow.modelData.localOnly
-                            sourceComponent: FluxActionAccess {
+                            active: sensorRow.modelData.controlOnly === true && !sensorRow.modelData.header
+                                    && sensorRow.modelData.control !== "custom" && !sensorRow.modelData.localOnly
+                            sourceComponent: BrowserControlAccess {
                                 row: sensorRow.modelData
                             }
                         }
@@ -1314,7 +1349,7 @@ ColumnLayout {
                         ToolTip.text: "Add or remove this reading from favourites. Sharing is unchanged."
 
                         onClicked: {
-                            controller.setFavourite(sensorRow.modelData.id, checked);
+                            sensorsPage.controller.setFavourite(sensorRow.modelData.id, checked);
                             sensorsPage.stopScrolling();
                         }
                     }
@@ -1347,7 +1382,7 @@ ColumnLayout {
                             controller: sensorsPage.controller
                             visible: sensorRow.modelData.localOnly !== true
                             row: sensorRow.modelData.localOnly ? ({}) : sensorRow.modelData
-                            active: sensorRow.expanded && sensorsPage.visible
+                            active: sensorRow.expanded && !sensorRow.pooled && !sensorRow.retiring && sensorsPage.readingsActive
                         }
 
                         RowLayout {
@@ -1367,7 +1402,7 @@ ColumnLayout {
                             sourceComponent: BrowserAudioMeter {
                                 source: sensorsPage.controller.optionalWindows
                                 readingId: sensorRow.modelData.id
-                                active: sensorRow.expanded && sensorsPage.visible
+                                active: sensorRow.expanded && !sensorRow.pooled && !sensorRow.retiring && sensorsPage.readingsActive
                             }
                         }
 
@@ -1381,6 +1416,14 @@ ColumnLayout {
                             font.pixelSize: Theme.fontCaption
                             Layout.fillWidth: true
                             wrapMode: Text.Wrap
+                        }
+
+                        BrowserButton {
+                            objectName: "unshareMediaControl"
+                            visible: !sensorRow.modelData.enabled && sensorRow.modelData.mediaControlScope > 0
+                            text: qsTr("Stop Sharing with Player")
+                            help: qsTr("Hide this value from media controls on both routes. Select Local or Cloud to share it again.")
+                            onClicked: sensorsPage.controller.setSensorEnabled(sensorRow.modelData.id, false)
                         }
 
                         // The collapsed command row already shows this exact group.
@@ -1539,8 +1582,8 @@ ColumnLayout {
     Text {
         textFormat: Text.PlainText
         objectName: "beacnCommandResult"
-        text: controller.beacn.last_command || ""
-        visible: !sensorsPage.browsingHomeAssistant && controller.beacn.enabled === true && text.length > 0
+        text: sensorsPage.controller.beacn.last_command || ""
+        visible: !sensorsPage.browsingHomeAssistant && sensorsPage.controller.beacn.enabled === true && text.length > 0
         color: Theme.muted
         Layout.fillWidth: true
         wrapMode: Text.Wrap

@@ -1,5 +1,6 @@
 #include "app/Architecture.h"
 #include "app/AppRuntime.h"
+#include "app/SensorSearch.h"
 #include "app/SettingsStore.h"
 #include "modules/windows/media/MediaSessions.h"
 #include "app/Controller.h"
@@ -64,27 +65,47 @@ bool sameReadingMetadata(const QJsonObject &before, const QJsonObject &after) {
 // multiplying the same condition across every filter.
 const QStringList mediaMetadataIds{"win_media_title", "win_media_artist", "win_media_album_art"};
 
-QString searchText(const QVariantMap &row) {
-    const auto name = row.value("name").toString();
-    QString text = row.value("source").toString() + " / " + row.value("group").toString() + " " + name;
-    if (row.value("control") == "flux")
-        text += " extended controls " + row.value("id").toString() + " " + row.value("keywords").toString();
-    const auto unit = row.value("unit").toString().trimmed();
-    text += " " + unit;
-    if (unit == QString::fromUtf8("°C") || unit == QString::fromUtf8("°F"))
-        text += " temperature temp";
-    if (name.contains("usage", Qt::CaseInsensitive) || name.contains("utilization", Qt::CaseInsensitive) ||
-        name.contains("utilisation", Qt::CaseInsensitive) || name.contains("load", Qt::CaseInsensitive))
-        text += " usage load utilization utilisation";
-    return text;
-}
-
-bool matchesSearch(const QString &text, const QStringList &words) {
-    for (const auto &word : words)
-        if (!text.contains(word, Qt::CaseInsensitive))
-            return false;
+// Use one policy for samples, the browser, sharing actions and cached values.
+bool windowsReadingPermitted(const QString &id, const QJsonObject &options) {
+    if (id.startsWith("win_opt_"))
+        return OptionalWindows::permitted(id, options);
+    if (id.startsWith("win_net_") && (id.endsWith("_wifi_signal") || id.endsWith("_ssid")) &&
+        !options["wifi"].toBool())
+        return false;
+    if (id.startsWith("win_foreground_") && !options["foreground"].toBool())
+        return false;
+    if (id == "win_foreground_title" && !options["window_titles"].toBool())
+        return false;
+    if (id.startsWith("win_microphone_") && !options["microphone"].toBool())
+        return false;
+    if (id.startsWith("win_events_") && !options["events"].toBool())
+        return false;
+    if (id.startsWith("win_events_") && id.endsWith("_message") && !options["event_messages"].toBool())
+        return false;
+    if (id.startsWith("win_security_") && !options["security"].toBool())
+        return false;
+    if (id.startsWith("win_media_") && !options["media"].toBool())
+        return false;
+    if (mediaMetadataIds.contains(id) && !options["media_titles"].toBool())
+        return false;
+    if (id.startsWith("win_notifications_") && !options["notifications"].toBool())
+        return false;
+    if ((id == "win_notifications_title" || id == "win_notifications_body") &&
+        !options["notification_contents"].toBool())
+        return false;
+    if ((id == "win_user" || id == "win_idle" || id == "win_locked" || id == "win_remote") &&
+        !options["session"].toBool())
+        return false;
     return true;
 }
+
+template <typename Row>
+bool windowsBrowserRowAllowed(const Row &row, const QJsonObject &options, bool displays, bool ddc) {
+    const auto id = row.value("id").toString();
+    return (!id.startsWith("win_display_") || displays) && (!row.value("ddc").toBool() || ddc) &&
+           windowsReadingPermitted(id, options);
+}
+
 } // namespace
 
 bool Controller::startService() {
@@ -154,26 +175,17 @@ bool Controller::restartService() {
 }
 
 void Controller::selectFiltered(bool enabled) {
-    // Use the filter predicates directly so collapsed rows remain included.
+    // Use the same device names, permissions and filters as the list, before folding.
     const auto filters = browserFilters();
-    const auto query = filters.value("query").toString().trimmed();
-    const auto words = query.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
-    const auto source = filters.value("source", "all").toString();
-    for (const auto &value : allReadings()) {
-        const auto row = value.toObject();
+    const auto rows = browserInputCache && browserInputCache->metadataRevision == catalogMetadataRevision &&
+                              browserPolicyMatches(*browserInputCache, sourceOptions())
+                          ? filterBrowserIndex(browserInputCache->index, filters).rows
+                          : formatBrowser(browserInput(), filters, {});
+    for (const auto &value : rows) {
+        const auto row = value.toMap();
+        if (row["header"].toBool() || row["controlOnly"].toBool() || row["automaticDiagnostic"].toBool())
+            continue;
         const auto id = row["id"].toString();
-        if (!readingBrowserEnabled(row) || AppUsage::automaticDiagnostic(id))
-            continue;
-        if (source != "all" && !source.split(',').contains(row["source"].toString()))
-            continue;
-        if (filters.value("selected", false).toBool() && !selected.contains(id))
-            continue;
-        if (filters.value("unshared", false).toBool() && selected.contains(id))
-            continue;
-        if (filters.value("favourites", false).toBool() && !favourites.contains(id))
-            continue;
-        if (!matchesSearch(searchText(row.toVariantMap()), words))
-            continue;
         if (enabled) {
             selected.insert(id);
             restoreSharingScope(id);
@@ -221,46 +233,8 @@ bool Controller::readingModuleEnabled(const QJsonObject &row) const {
 }
 
 bool Controller::readingBrowserEnabled(const QJsonObject &row) const {
-    if (!readingModuleEnabled(row))
-        return false;
-    if (row["source"] != "windows")
-        return true;
-    const auto id = row["id"].toString();
-    const auto options = sourceOptions();
-    if (!OptionalWindows::permitted(id, options))
-        return false;
-    if (id.startsWith("win_display_") && !displaysEnabled())
-        return false;
-    if (row.value("ddc").toBool() && !ddcEnabled())
-        return false;
-    if (id.startsWith("win_net_") && (id.endsWith("_wifi_signal") || id.endsWith("_ssid")) &&
-        !options["wifi"].toBool())
-        return false;
-    if (id.startsWith("win_foreground_") && !options["foreground"].toBool())
-        return false;
-    if (id == "win_foreground_title" && !options["window_titles"].toBool())
-        return false;
-    if (id.startsWith("win_microphone_") && !options["microphone"].toBool())
-        return false;
-    if (id.startsWith("win_events_") && !options["events"].toBool())
-        return false;
-    if (id.startsWith("win_events_") && id.endsWith("_message") && !options["event_messages"].toBool())
-        return false;
-    if (id.startsWith("win_security_") && !options["security"].toBool())
-        return false;
-    if (id.startsWith("win_media_") && !options["media"].toBool())
-        return false;
-    if (mediaMetadataIds.contains(id) && !options["media_titles"].toBool())
-        return false;
-    if (id.startsWith("win_notifications_") && !options["notifications"].toBool())
-        return false;
-    if ((id == "win_notifications_title" || id == "win_notifications_body") &&
-        !options["notification_contents"].toBool())
-        return false;
-    if ((id == "win_user" || id == "win_idle" || id == "win_locked" || id == "win_remote") &&
-        !options["session"].toBool())
-        return false;
-    return true;
+    return readingModuleEnabled(row) &&
+           (row["source"] != "windows" || windowsBrowserRowAllowed(row, sourceOptions(), displaysEnabled(), ddcEnabled()));
 }
 
 void Controller::setModuleEnabled(const QString &module, bool enabled) {
@@ -491,20 +465,33 @@ void Controller::saveSources(const QVariantMap &options) {
     const auto valid = sourceOptions();
     if (options.contains("media") && !options.value("media").toBool())
         ++*commandEpoch;
-    if ((options.contains("media") && !options.value("media").toBool()) ||
-        (options.contains("media_titles") && !options.value("media_titles").toBool())) {
-        // If access is restored before the next poll, wait for new values.
-        for (const auto &id : mediaMetadataIds) {
-            if (!catalog.contains(id))
-                continue;
+    auto updated = valid;
+    for (auto it = options.cbegin(); it != options.cend(); ++it)
+        if (valid.contains(it.key())) {
+            settings.setValue("sources/" + it.key(), it.value().toBool());
+            updated[it.key()] = it.value().toBool();
+        }
+    ++collectionGeneration;
+    QSet<QString> revoked;
+    if (updated != valid) {
+        for (auto it = catalog.cbegin(); it != catalog.cend(); ++it)
+            if (it.value().value("source") == "windows" && !windowsReadingPermitted(it.key(), updated) &&
+                windowsReadingPermitted(it.key(), valid))
+                revoked.insert(it.key());
+    }
+    if (!revoked.isEmpty()) {
+        // Revocation takes effect even during a scroll or when the browser is hidden.
+        // Keep the saved choices, but require a fresh sample if access is restored.
+        for (const auto &id : revoked) {
             catalog[id]["available"] = false;
             catalog[id]["value"] = QJsonValue::Null;
         }
+        if (revoked.contains(haEntityLookup.value("reading").toString()))
+            requestHaEntity({});
+        browserResultsReady = false;
+        browserModel.replace({});
+        sensorTray->invalidatePickerCatalogue(revoked);
     }
-    for (auto it = options.cbegin(); it != options.cend(); ++it)
-        if (valid.contains(it.key()))
-            settings.setValue("sources/" + it.key(), it.value().toBool());
-    ++collectionGeneration;
     refreshWindowsJobs();
     scheduleSettingsFlush();
     browserPending = true;
@@ -1077,8 +1064,7 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
     const bool beacnEnabled = moduleEnabled("beacn"), beacnReady = beacnData.value("ready").toBool();
     const bool beacnDriver = beacnData.value("connected").toBool();
     const bool obsEnabled = moduleEnabled("obs");
-    const bool obsReady = obsEnabled && obsData["connected"].toBool() &&
-        fresh(obsClock, qMax(15000, settings.value("modules/obs/poll_ms",2000).toInt()*3));
+    const bool obsReady = obsHealthy();
     const bool networkEnabled = moduleEnabled("network");
     const bool networkReady = networkEnabled && networkSampleFresh();
     const bool coretempReady = coretempHealthy(), nvidiaReady = nvidiaHealthy();
@@ -1171,33 +1157,12 @@ std::function<QJsonArray()> Controller::captureReadings(const QSet<QString> *ids
                 const bool storage = id.startsWith("win_disk_");
                 allowed = storage ? storageReady : slow ? slowReady : windowsReady;
                 if (id.startsWith("win_opt_"))
-                    allowed = optionalEnabled && OptionalWindows::permitted(id, options);
+                    allowed = optionalEnabled;
                 if (id.startsWith("win_display_"))
                     allowed = displaysReady && (!row.value("ddc").toBool() || monitorFresh);
-                if (id.startsWith("win_events_"))
-                    allowed = allowed && options["events"].toBool();
-                if (id.startsWith("win_events_") && id.endsWith("_message"))
-                    allowed = allowed && options["event_messages"].toBool();
-                if (id.startsWith("win_net_") && (id.endsWith("_wifi_signal") || id.endsWith("_ssid")))
-                    allowed = allowed && options["wifi"].toBool();
-                if (id.startsWith("win_foreground_"))
-                    allowed = allowed && options["foreground"].toBool();
-                if (id == "win_foreground_title")
-                    allowed = allowed && options["window_titles"].toBool();
-                if (id.startsWith("win_microphone_"))
-                    allowed = allowed && options["microphone"].toBool();
-                if (id.startsWith("win_security_"))
-                    allowed = allowed && options["security"].toBool();
                 if (id.startsWith("win_media_"))
-                    allowed = mediaReady && options["media"].toBool();
-                if (mediaMetadataIds.contains(id))
-                    allowed = allowed && options["media_titles"].toBool();
-                if (id.startsWith("win_notifications_"))
-                    allowed = allowed && options["notifications"].toBool();
-                if (id == "win_notifications_title" || id == "win_notifications_body")
-                    allowed = allowed && options["notification_contents"].toBool();
-                if (id == "win_user" || id == "win_idle" || id == "win_locked" || id == "win_remote")
-                    allowed = allowed && options["session"].toBool();
+                    allowed = mediaReady;
+                allowed = allowed && windowsReadingPermitted(id, options);
             }
             const bool available = allowed && row.value("available").toBool();
             if (row.value("available") != QJsonValue(available))
@@ -1246,6 +1211,12 @@ QVariantList Controller::browser() const {
     return formatBrowser(rows, browserFilters(), browserFolding.closed(categories));
 }
 
+bool Controller::browserPolicyMatches(const CachedBrowserInput &input, const QJsonObject &options) const {
+    return input.publishingRevision == browserPublishingRevision &&
+           input.permissionsRevision == snapshotEpoch && input.policyGeneration == collectionGeneration &&
+           input.selected == selected && input.favourites == favourites && input.options == options;
+}
+
 // Prepare the expensive diff off-thread; apply it only if the user's filters and permissions
 // still match. Sensor values may advance meanwhile without invalidating the whole result.
 void Controller::refreshBrowserAsync() {
@@ -1259,17 +1230,11 @@ void Controller::refreshBrowserAsync() {
     const auto metadataRevision = catalogMetadataRevision;
     const auto permissionsRevision = snapshotEpoch;
     const auto publishingRevision = browserPublishingRevision;
-    // Check on the GUI thread both before reuse and when queued results arrive.
-    const auto policyMatches = [this](const CachedBrowserInput &input, const QJsonObject &currentOptions) {
-        return input.publishingRevision == browserPublishingRevision &&
-               input.permissionsRevision == snapshotEpoch && input.policyGeneration == collectionGeneration &&
-               input.selected == selected && input.favourites == favourites && input.options == currentOptions;
-    };
     // Refilter the latest prepared catalogue immediately. A normal background
     // refresh follows to pick up newer values. Permissions and metadata must match.
     const bool reuseInput = !browserResultsReady && browserInputCache &&
                             browserInputCache->metadataRevision == metadataRevision &&
-                            policyMatches(*browserInputCache, options);
+                            browserPolicyMatches(*browserInputCache, options);
     // Interactive searches must never queue behind catalogue collection/formatting.
     auto &worker = reuseInput ? browserSearchJob : browserJob;
     if (worker.isRunning())
@@ -1286,7 +1251,6 @@ void Controller::refreshBrowserAsync() {
         QList<int> visibleRows;
         QSet<QString> categories;
         QSet<QString> closed;
-        QHash<QString, QStringList> categoryReadings;
         QVariantList previous;
         std::shared_ptr<const CachedBrowserInput> input;
     };
@@ -1312,11 +1276,11 @@ void Controller::refreshBrowserAsync() {
             auto diff = BrowserModel::prepare(previous, next, modelRevision);
             return BrowserUpdate{
                 std::move(diff),   std::move(grouped),         std::move(visible), std::move(categories),
-                std::move(closed), prepared->categoryReadings, previous,           std::move(prepared)};
+                std::move(closed), previous, std::move(prepared)};
         },
-        [this, generation, usedCache = bool(cached), filters, folding, policyMatches,
+        [this, generation, usedCache = bool(cached), filters, folding,
          policyGeneration, metadataRevision](BrowserUpdate update) {
-            const bool inputCurrent = policyMatches(*update.input, sourceOptions());
+            const bool inputCurrent = browserPolicyMatches(*update.input, sourceOptions());
             if (!usedCache && inputCurrent && metadataRevision == catalogMetadataRevision)
                 browserInputCache.swap(update.input);
             if (!browserVisible || browserInteracting || filters != browserFilters() ||
@@ -1328,8 +1292,6 @@ void Controller::refreshBrowserAsync() {
                     QTimer::singleShot(0, this, &Controller::refreshBrowserAsync);
             } else {
                 browserCategories.swap(update.categories);
-                browserCategoryReadings.swap(update.categoryReadings);
-                browserCategoriesRevision = metadataRevision;
                 browserCategoriesPolicy = policyGeneration;
                 browserModel.apply(update.model);
                 browserModel.swapCategories(update.grouped, update.visibleRows, update.closed);
@@ -1374,6 +1336,7 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
     const auto automation = icueAutomationState();
     const bool displaysEnabled = this->displaysEnabled();
     const bool displaysReady = this->displaysReady();
+    const bool displayAllowed = displaysEnabled && settings.value("controls/displays", false).toBool();
     const auto displayInfo = this->displayInfo;
     const bool ddc = ddcEnabled();
     const auto monitorValues = ddcReady() ? ddcValues : QJsonObject{};
@@ -1390,44 +1353,7 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
                     return false;
             } else if (!sources.contains(row["source"].toString()))
                 return false;
-            if (row["source"] != "windows")
-                return true;
-            const auto id = row["id"].toString();
-            if (!OptionalWindows::permitted(id, options))
-                return false;
-            if (id.startsWith("win_display_") && !displaysEnabled)
-                return false;
-            if (row.value("ddc").toBool() && !ddc)
-                return false;
-            if (id.startsWith("win_net_") && (id.endsWith("_wifi_signal") || id.endsWith("_ssid")) &&
-                !options["wifi"].toBool())
-                return false;
-            if (id.startsWith("win_foreground_") && !options["foreground"].toBool())
-                return false;
-            if (id == "win_foreground_title" && !options["window_titles"].toBool())
-                return false;
-            if (id.startsWith("win_microphone_") && !options["microphone"].toBool())
-                return false;
-            if (id.startsWith("win_events_") && !options["events"].toBool())
-                return false;
-            if (id.startsWith("win_events_") && id.endsWith("_message") &&
-                !options["event_messages"].toBool())
-                return false;
-            if (id.startsWith("win_security_") && !options["security"].toBool())
-                return false;
-            if (id.startsWith("win_media_") && !options["media"].toBool())
-                return false;
-            if (mediaMetadataIds.contains(id) && !options["media_titles"].toBool())
-                return false;
-            if (id.startsWith("win_notifications_") && !options["notifications"].toBool())
-                return false;
-            if ((id == "win_notifications_title" || id == "win_notifications_body") &&
-                !options["notification_contents"].toBool())
-                return false;
-            if ((id == "win_user" || id == "win_idle" || id == "win_locked" || id == "win_remote") &&
-                !options["session"].toBool())
-                return false;
-            return true;
+            return row["source"] != "windows" || windowsBrowserRowAllowed(row, options, displaysEnabled, ddc);
         };
         QVariantList ordinary;
         for (auto value : readings) {
@@ -1445,14 +1371,17 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
             if (diagnostic) row["automaticDiagnostic"] = true;
             row["enabled"] = diagnostic || selected.contains(id);
             row["shareScope"] = diagnostic ? 3 : selected.contains(id) ? policy["scope"].toInt(1) : 0;
+            if (isMediaControlId(id))
+                row["mediaControlScope"] = policy["scope"].toInt(1);
             row["highFrequency"] = !diagnostic && policy["high"].toBool();
             row["decimals"] = policy["decimals"].toInt(-1);
             row["favourite"] = favourites.contains(id);
             ordinary.append(row);
         }
+        auto browserRows = makeIcueBrowserRows(std::move(ordinary), icue, direct, available, automation,
+                                               favourites, readingsOnly);
         if (readingsOnly)
-            return BrowserInput{ordinary, {}};
-        auto browserRows = makeIcueBrowserRows(ordinary, icue, direct, available, automation, favourites);
+            return BrowserInput{std::move(browserRows), {}};
         for (const auto &value : flux) {
             const auto action = value.toMap();
             const auto id = "flux_" + action["operation"].toString();
@@ -1490,6 +1419,7 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
                 {"control", "wallpaper"},
                 {"available", true},
                 {"enabled", wallpaper.value("control_enabled")},
+                {"cloudAllowed", wallpaper.value("control_enabled").toBool() && wallpaper.value("cloud").toBool()},
                 {"favourite", favourites.contains("wallpaper_controls")},
                 {"tooltip",
                  "Open Wallpaper Engine controls. Home Assistant actions use the module control permission."}});
@@ -1499,6 +1429,8 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
                 auto c = v.toMap();
                 const auto controlId = c.value("id").toString();
                 const auto id = "beacn_control_" + controlId;
+                const bool ready = beacn.value("ready").toBool() && c.value("available").toBool();
+                const bool busy = beacn.value("busy").toBool();
                 const bool channel = controlId.startsWith("volume_") || controlId.startsWith("mute_") ||
                                      (controlId.startsWith("audience_") && controlId != "audience_device");
                 browserRows.append(QVariantMap{
@@ -1509,9 +1441,9 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
                     {"controlOnly", true},
                     {"control", "beacn"},
                     {"beacn", c},
-                    {"available", beacn.value("ready").toBool() && c.value("available").toBool() &&
-                                      !beacn.value("busy").toBool()},
+                    {"available", ready && !busy}, {"busy", ready && busy},
                     {"enabled", beacn.value("control_enabled").toBool()},
+                    {"cloudAllowed", beacn.value("control_enabled").toBool() && beacn.value("cloud").toBool()},
                     {"favourite", favourites.contains(id)},
                     {"tooltip",
                      "Control BEACN locally. Home Assistant control uses the BEACN module permission."}});
@@ -1520,13 +1452,23 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
             for (auto v : displayInfo["monitors"].toArray()) {
                 auto m = v.toObject();
                 const auto monitor = m.value("id").toString();
-                if (monitorValues.contains(monitor)) {
+                const auto panel = monitorValues.value(monitor).toObject();
+                QStringList controls;
+                if (panel.value("brightness").isDouble())
+                    controls.append("Brightness");
+                if (panel.value("contrast").isDouble())
+                    controls.append("Contrast");
+                if (panel.value("input").isDouble() && panel.value("inputs").toArray().size() > 1)
+                    controls.append("Input source");
+                if (!controls.isEmpty()) {
                     const auto id = "ddc_control_" + monitor;
                     browserRows.prepend(QVariantMap{
                         {"id", id}, {"source", "windows"}, {"group", "Displays / " + m["name"].toString()},
                         {"name", "Monitor settings"}, {"controlOnly", true}, {"control", "ddc"},
-                        {"monitor", monitor}, {"enabled", true}, {"favourite", favourites.contains(id)},
+                        {"value", controls.join(", ")},
+                        {"monitor", monitor}, {"enabled", ddcAllowed}, {"favourite", favourites.contains(id)},
                         {"available", displaysReady && !displayBusy && !displayPending},
+                        {"busy", displayBusy}, {"pending", displayPending},
                         {"haAllowed", ddcAllowed}, {"cloudAllowed", ddcCloud},
                         {"tooltip", "DDC/CI monitor brightness, contrast and input source, where supported."}});
                 }
@@ -1554,23 +1496,26 @@ std::function<Controller::BrowserInput()> Controller::captureBrowserInput(bool r
                     {"options", options},
                     {"value", value},
                     {"available", displaysReady && !displayBusy && !displayPending},
-                    {"enabled", true},
+                    {"busy", displayBusy}, {"pending", displayPending},
+                    {"enabled", displayAllowed},
+                    {"cloudAllowed", displayAllowed},
                     {"primary", m["primary"].toBool()},
                     {"desktopEnabled", m["enabled"].toBool()}});
             }
         BrowserInput result;
         for (const auto &value : browserRows) {
             const auto row = value.toMap();
-            // Category sharing includes unavailable and filtered readings. Build
-            // its index before applying browser permissions or search filters.
+            // Category sharing includes offline and filtered readings, but never
+            // readings hidden by the user's collection permissions.
+            if (!allowed(row))
+                continue;
             const auto category =
                 row.value("categoryKey", row["source"].toString() + " / " + row["group"].toString())
                     .toString();
             auto &ids = result.categoryReadings[category];
             if (!row["controlOnly"].toBool() && !row["automaticDiagnostic"].toBool())
                 ids.append(row["id"].toString());
-            if (allowed(row))
-                result.rows.append(value);
+            result.rows.append(value);
         }
         return result;
     };
@@ -1585,7 +1530,7 @@ Controller::BrowserSearchIndex Controller::indexBrowserRows(const QVariantList &
     for (const auto &group : index.grouped.groups)
         for (int n = group.first + 1; n < group.first + group.count; ++n) {
             const auto row = index.grouped.rows[n].toMap();
-            index.entries[n] = {searchText(row), row.value("source").toString(),
+            index.entries[n] = {SensorSearch::textFor(row), row.value("source").toString(), row.value("id").toString(),
                                 row.value("enabled").toBool(), row.value("favourite").toBool()};
         }
     return index;
@@ -1612,7 +1557,7 @@ BrowserModel::Categories Controller::filterBrowserIndex(const BrowserSearchIndex
             const auto &entry = index.entries[n];
             if ((source != "all" && !sources.contains(entry.source)) || (selected && !entry.selected) ||
                 (unshared && entry.selected) || (favourites && !entry.favourite) ||
-                !matchesSearch(entry.text, words))
+                !SensorSearch::matches(entry.text, entry.id, words))
                 continue;
             matches[g].append(n);
             writable |= !index.grouped.rows[n].toMap().value("control").toString().isEmpty();
@@ -1686,7 +1631,7 @@ QVariantList Controller::formatBrowser(QVariantList browserRows, QVariantMap fil
             continue;
         if (favouritesOnly && !row["favourite"].toBool())
             continue;
-        if (!matchesSearch(searchText(row), words))
+        if (!words.isEmpty() && !SensorSearch::matches(SensorSearch::textFor(row), row.value("id").toString(), words))
             continue;
         auto entry = row;
         entry["header"] = false;
@@ -1729,20 +1674,12 @@ QVariantList Controller::formatBrowser(QVariantList browserRows, QVariantMap fil
             continue;
         const bool closed = collapsed.contains(it.key());
         QString title = meta["categoryName"].toString();
-        if (title.isEmpty())
-            title = it.key().startsWith("what") ? "WHAT" + it.key().mid(4)
-                    : it.key().startsWith("obs") ? "OBS Studio" + it.key().mid(3)
-                    : it.key().startsWith("network") ? "PC connectivity" + it.key().mid(7)
-                    : it.key().startsWith("coretemp")    ? "Core Temp" + it.key().mid(8)
-                    : it.key().startsWith("flux")      ? "f.lux"
-                    : it.key().startsWith("hwinfo")    ? "HWiNFO" + it.key().mid(6)
-                    : it.key().startsWith("icue")      ? "iCUE" + it.key().mid(4)
-                    : it.key().startsWith("nvidia")    ? "NVIDIA" + it.key().mid(6)
-                    : it.key().startsWith("wallpaper") ? "Wallpaper Engine" + it.key().mid(9)
-                    : it.key().startsWith("voicemeeter") ? "Voicemeeter" + it.key().mid(11)
-                    : it.key().startsWith("beacn")     ? "BEACN" + it.key().mid(5)
-                    : it.key().startsWith("custom")    ? "Custom" + it.key().mid(6)
-                                                       : "Windows" + it.key().mid(7);
+        if (title.isEmpty()) {
+            const auto source = meta["source"].toString();
+            title = SensorSearch::moduleName(source);
+            if (source != "flux")
+                title += it.key().mid(source.size());
+        }
         result.append(QVariantMap{{"header", true},
                                   {"category", it.key()},
                                   {"parentCategory", parent},
@@ -1766,7 +1703,7 @@ QVariantList Controller::formatBrowser(QVariantList browserRows, QVariantMap fil
 
 void Controller::setBrowserFilters(const QString &query, const QString &source, bool selectedOnly,
                                    bool favouritesOnly, bool unsharedOnly) {
-    const QVariantMap filters{{"query", query.left(256)},
+    const QVariantMap filters{{"query", query.left(512)},
                               {"source", source.isEmpty() ? QString("all") : source},
                               {"selected", selectedOnly && !unsharedOnly},
                               {"favourites", favouritesOnly},
@@ -1810,20 +1747,11 @@ void Controller::collapseCategories(bool close) {
 }
 
 QStringList Controller::categorySensorIds(const QString &category) const {
-    if (browserCategoriesRevision == catalogMetadataRevision &&
-        browserCategoriesPolicy == collectionGeneration && browserCategoryReadings.contains(category))
-        return browserCategoryReadings.value(category);
-    // Callers can change a category before the browser has prepared its first frame.
-    QStringList ids;
-    for (const auto &value : icueBrowserRows(sensors())) {
-        const auto row = value.toMap();
-        if (row["controlOnly"].toBool() || row["automaticDiagnostic"].toBool() ||
-            row.value("categoryKey", row["source"].toString() + " / " + row["group"].toString()).toString() !=
-                category)
-            continue;
-        ids.append(row["id"].toString());
-    }
-    return ids;
+    if (browserInputCache && browserInputCache->metadataRevision == catalogMetadataRevision &&
+        browserPolicyMatches(*browserInputCache, sourceOptions()))
+        return browserInputCache->categoryReadings.value(category);
+    // A click can arrive before the first frame or while a policy change is pending.
+    return captureBrowserInput()().categoryReadings.value(category);
 }
 
 void Controller::setCategoryEnabled(const QString &category, bool enabled) {
@@ -1856,10 +1784,17 @@ void Controller::updateSharingBit(const QString &id, int bit, bool enabled) {
 }
 
 void Controller::setSensorSharing(const QString &id, int bit, bool enabled) {
-    if (AppUsage::automaticDiagnostic(id)) return;
-    const QSet<QString> requested{id};
-    if ((bit != 1 && bit != 2 && bit != 4) ||
-        (!catalog.contains(id) && allReadings(&requested).isEmpty()))
+    if (AppUsage::automaticDiagnostic(id) || (bit != 1 && bit != 2 && bit != 4))
+        return;
+    auto reading = catalog.value(id);
+    if (reading.isEmpty()) {
+        const QSet<QString> requested{id};
+        const auto rows = allReadings(&requested);
+        if (rows.isEmpty())
+            return;
+        reading = rows.first().toObject();
+    }
+    if (reading["id"] != id || (enabled && !readingBrowserEnabled(reading)))
         return;
     updateSharingBit(id, bit, enabled);
     persistSelection(bit != 4);
@@ -1966,9 +1901,14 @@ bool Controller::nativeEventFilter(const QByteArray &, void *message, qintptr *)
             inventoryClock.invalidate();
             mediaClock.invalidate();
         }
-        if (moduleEnabled("network")) {
-            resetNetworkPolling(msg->wParam == PBT_APMSUSPEND);
-            // Invalidate queued snapshots and tray updates from the old network.
+        const bool suspended = msg->wParam == PBT_APMSUSPEND;
+        const bool networkEnabled = moduleEnabled("network"), obsEnabled = moduleEnabled("obs");
+        if (networkEnabled)
+            resetNetworkPolling(suspended);
+        if (obsEnabled)
+            resetObsMonitoring(suspended);
+        if (networkEnabled || obsEnabled) {
+            // Discard queued snapshots and tray updates from before this transition.
             publishPolicy();
             emit sensorsChanged();
         }

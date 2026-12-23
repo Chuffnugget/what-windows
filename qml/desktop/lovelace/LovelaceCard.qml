@@ -14,9 +14,11 @@ Item {
     required property bool live
     property bool reviewRequired: false
     property var path: []
+    property var navigationPath: path
     property bool section: false
     property int depth: 0
     property var viewport: null
+    property real originX: 0
     property real originY: 0
     signal navigate(string path)
     signal editCard(var path)
@@ -39,7 +41,9 @@ Item {
     readonly property string mode: Engine.container(presentation, section)
     readonly property bool editing: !!board?.editing
     readonly property bool inView: !viewport || (originY < viewport.contentY + viewport.height
-        && originY + Math.max(1, height) > viewport.contentY)
+        && originY + Math.max(1, height) > viewport.contentY
+        && (viewport.contentX === undefined || (originX < viewport.contentX + viewport.width
+            && originX + Math.max(1, width) > viewport.contentX)))
     readonly property var conditions: {
         const rules = card.visibility === undefined ? [] :
             card.visibility instanceof Array ? Array.from(card.visibility) : [null];
@@ -47,24 +51,35 @@ Item {
             rules.push(...(card.conditions instanceof Array ? Array.from(card.conditions) : [null]));
         return rules;
     }
-    readonly property var dependencies: Engine.conditionEntities(conditions)
+    readonly property var filterIds: !editing && !reviewRequired && installationId
+        ? Community.fixedMatches(card) : null
+    readonly property var dependencies: Engine.conditionEntities(conditions, filterIds)
+    // A single predicate larger than the installation's entire watch budget
+    // can never complete. Keep that budget free for the rest of the board.
+    readonly property bool oversized: dependencies.length > 128
     readonly property bool retainOffscreen: !!body.item?.retainOffscreen
     readonly property bool capacityMiss: {
-        if (switchWatch.item?.limitReached) return true;
+        if (oversized || switchWatch.item?.limitReached) return true;
         for (let i = 0; i < subscriptions.count; ++i)
             if ((subscriptions.itemAt(i) as EntitySubscription)?.limitReached) return true;
         return false;
     }
     readonly property bool matches: {
-        if (!conditions.length) return true;
+        if (oversized) return false;
+        if (!conditions.length && !filterIds) return true;
         const states = new Map();
         for (let i = 0; i < subscriptions.count; ++i) {
             const watcher = subscriptions.itemAt(i) as EntitySubscription;
             if (watcher && (watcher.online || watcher.row.local) && watcher.row.entity_id)
                 states.set(watcher.binding.entityId, watcher.row);
         }
+        if (filterIds && !filterIds.some(id => {
+            const row = states.get(id);
+            return row?.entity_id === id && !!row.domain && row.state_present !== false;
+        })) return false;
         return conditions.every(condition => Engine.testCondition(condition, states,
-            viewport?.width ?? width, viewport?.height ?? height) === true);
+            viewport?.screenWidth ?? viewport?.width ?? width,
+            viewport?.screenHeight ?? viewport?.height ?? height) === true);
     }
     readonly property bool catalogue: presentation.type === "community-entities" && ["custom:auto-entities","custom:volcano-hybrid-card","custom:device-card"].includes(card.type)
     readonly property bool grouped: catalogue || ["entities", "glance", "graphs", "picture"].includes(mode)
@@ -92,7 +107,7 @@ Item {
     }
     Repeater {
         id: subscriptions
-        model: root.live && !root.editing ? root.dependencies : []
+        model: root.live && !root.editing && !root.oversized ? root.dependencies : []
         delegate: EntitySubscription {
             required property var modelData
             bridge: typeof backendManager === "undefined" ? null : backendManager.homeAssistant
@@ -117,8 +132,9 @@ Item {
         wrapMode: Text.Wrap
         font.family: Theme.fontFamily
         color: Theme.warning
-        text: root.protectedButton ? qsTr("Read-only button · use Home Assistant Web for its template or lock.")
-                                   : qsTr("Waiting for capacity to check visibility.")
+        text: root.oversized ? qsTr("Use at most 128 different entities to check visibility.")
+            : root.protectedButton ? qsTr("Read-only button · use Home Assistant Web for its template or lock.")
+            : qsTr("Waiting for capacity to check visibility.")
     }
     Text {
         id: heading
@@ -211,6 +227,7 @@ Item {
             live: root.live && root.inView
             reviewRequired: root.reviewRequired
             viewport: root.viewport
+            originX: root.originX + body.x
             originY: root.originY + body.y
             depth: root.depth
             onNavigate: path => root.navigate(path)
@@ -222,6 +239,7 @@ Item {
             mode: root.mode
             source: root.presentation
             path: root.path
+            navigationPath: root.switched ? root.navigationPath.concat("states", root.stateChoice) : root.navigationPath
             board: root.board
             installationId: root.installationId
             // A nested predicate determines the scroll extent even off screen.
@@ -229,6 +247,7 @@ Item {
             live: root.live
             reviewRequired: root.reviewRequired
             viewport: root.viewport
+            originX: root.originX + body.x
             originY: root.originY + body.y
             depth: root.depth
             onNavigate: path => root.navigate(path)
@@ -242,6 +261,10 @@ Item {
             board: root.board
             installationId: root.installationId
             live: root.live && root.inView
+            // Only the first screen of a neighbouring page needs its chart
+            // controls ready for horizontal movement. Feeds still use inView.
+            prepareHistory: mode === "details/HistoryTile.qml" && !!root.viewport?.prepareCharts
+                && root.originY < root.viewport.screenHeight
             reviewRequired: root.reviewRequired
             onNavigate: path => root.navigate(path)
         }

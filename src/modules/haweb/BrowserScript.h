@@ -25,6 +25,10 @@ inline constexpr auto source = LR"JS(
         }, 0);
     }, true);
     let atTop = false;
+    window.addEventListener('pointerout', event => {
+        if (!event.relatedTarget) atTop = false;
+    }, { passive: true });
+    window.addEventListener('blur', () => { atTop = false; });
     window.addEventListener('pointermove', event => {
         const next = event.clientY >= 0 && event.clientY < 16;
         if (next && !atTop) send('what:toolbar');

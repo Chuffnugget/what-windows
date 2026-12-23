@@ -45,6 +45,7 @@ qt_add_qml_module(what_desktop
         Main.qml
         WidgetBoard.qml
         lovelace/LovelaceDashboard.qml
+        lovelace/LovelacePageLinker.qml
         lovelace/LovelaceCard.qml
         lovelace/LovelaceLeaf.qml
         lovelace/LayoutGroup.qml
@@ -82,6 +83,7 @@ qt_add_qml_module(what_desktop
         widgets/homeassistant/controls/SliderTile.qml
         widgets/homeassistant/controls/ToggleTile.qml
         widgets/homeassistant/details/CalendarTile.qml
+        widgets/homeassistant/details/CameraStream.qml
         widgets/homeassistant/details/CameraTile.qml
         widgets/homeassistant/details/DetailView.qml
         widgets/homeassistant/details/ForecastTile.qml
@@ -137,7 +139,7 @@ target_sources(what_desktop PRIVATE
     ../../src/modules/desktop/DesktopWindowPlacement.h
     ../../src/modules/desktop/DesktopWindowPlacement.cpp
 )
-target_include_directories(what_desktop PUBLIC ../../src)
+target_include_directories(what_desktop PUBLIC ../../src PRIVATE ../../src/modules/desktop)
 target_compile_definitions(what_desktop PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(what_desktop PUBLIC Qt6::Quick PRIVATE Qt6::QuickControls2 Qt6::Widgets Qt6::Concurrent what_settings yaml-cpp::yaml-cpp)
 if(WIN32)

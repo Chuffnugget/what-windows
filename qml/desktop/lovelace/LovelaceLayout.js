@@ -271,8 +271,9 @@ function filterPageSize(source, limit) {
     return Math.max(1, Math.min(limit, Math.floor(8192 / weight)));
 }
 
-function conditionEntities(conditions) {
+function conditionEntities(conditions, extra) {
     const ids = new Map();
+    if (extra) for (const entityId of extra) ids.set(entityId, {entityId, attribute: ""});
     collectConditions(conditions, ids);
     return Array.from(ids.values());
 }
@@ -305,7 +306,7 @@ function collectConditions(conditions, ids) {
 function resolved(value, states) {
     if (!entityReference(value)) return value;
     const row = states.get(value);
-    return !row || row.available === false || ["unknown", "unavailable"].includes(row.state)
+    return !row || row.state_present === false || row.available === false || ["unknown", "unavailable"].includes(row.state)
         ? null : row.state;
 }
 
@@ -355,7 +356,7 @@ function testCondition(condition, states, width, height) {
 }
 
 function compareReading(condition, type, row, states) {
-    if (!row) return null;
+    if (!row || row.state_present === false) return null;
     const value = condition.attribute ? row.attributes?.[condition.attribute] : row.state;
     if (value == null || !["number", "string", "boolean"].includes(typeof value)) return null;
     if (type === "legacy") {

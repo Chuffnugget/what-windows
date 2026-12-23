@@ -12,6 +12,7 @@ ColumnLayout {
     property bool paceRefresh: false
     property double requestedAt: 0
     property bool autoRefresh: true
+    property bool fetchDetails: true
     property var detailOptions: kind === "history" ? {hours: 1} : ({})
     property var detailData: ({})
     property string pending: ""
@@ -22,21 +23,36 @@ ColumnLayout {
     readonly property bool ready: !!tile && tile.activeOnBoard && !!tile.sourceBinding.entityId
         && (kind === "history" ? tile.historyAccessible : tile.hasReading ||
             (kind === "image" && tile.displayRow.available === true && !tile.statusText))
+    // Queue a signal so that clearing the Loader context disconnects its
+    // handler even before Qt deletes the item. A queued JS method can
+    // otherwise run after the card has disappeared and access a dead context.
+    signal reloadRequested()
+    onReloadRequested: reload()
     function reload() {
-        if (!ready || !kind || pending) return;
+        if (!ready || !fetchDetails || !kind || pending) return;
         const options = detailOptions;
         if (!Object.keys(detailData).length) message = "";
         if (paceRefresh) requestedAt = Date.now();
         pending = tile.bridge.detail(tile.sourceBinding.installationId, Bindings.wire(tile.sourceBinding), kind, options);
     }
-    function reset() {
+    function cancelPending() {
         if (pending && tile && tile.bridge) tile.bridge.cancel(pending);
-        pending = ""; detailData = {}; message = ""; requestedAt = 0;
-        if (ready) Qt.callLater(reload);
+        pending = "";
     }
-    Component.onDestruction: if (pending && tile && tile.bridge) tile.bridge.cancel(pending)
+    function reset() {
+        cancelPending();
+        detailData = {}; message = ""; requestedAt = 0;
+        if (ready && fetchDetails) Qt.callLater(reloadRequested);
+    }
+    Component.onDestruction: cancelPending()
     onIdentityChanged: reset()
     onReadyChanged: reset()
+    onFetchDetailsChanged: {
+        // Pause requests without blanking a valid same-entity snapshot while
+        // live video reconnects. Identity and permission changes still reset.
+        cancelPending();
+        if (ready && fetchDetails) Qt.callLater(reloadRequested);
+    }
     Connections {
         target: view.tile ? view.tile.bridge : null
         function onResult(requestId, ok, payload) {

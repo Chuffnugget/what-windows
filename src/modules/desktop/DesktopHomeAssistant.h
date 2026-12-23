@@ -1,6 +1,9 @@
 #pragma once
 
+#include "comms/NetworkServiceCamera.h"
+
 #include <QDeadlineTimer>
+#include <QtQmlIntegration/qqmlintegration.h>
 #include <QHash>
 #include <QJsonObject>
 #include <QObject>
@@ -20,8 +23,10 @@ signals:
 
 // Bindings persist installation and registry IDs. Route IDs exist only for the
 // lifetime of one authenticated connection and must never be saved in profiles.
-class DesktopHomeAssistant final : public QObject {
+class DesktopHomeAssistant : public QObject {
     Q_OBJECT
+    QML_ELEMENT
+    QML_UNCREATABLE("The Desktop backend owns the Home Assistant connection.")
     Q_PROPERTY(QVariantList installations READ installations NOTIFY installationsChanged)
     Q_PROPERTY(QString defaultInstallationId READ defaultInstallationId NOTIFY defaultInstallationIdChanged)
 public:
@@ -47,6 +52,10 @@ public:
                                          const QString &action, const QVariantMap &data, const QVariantMap &expressions);
     Q_INVOKABLE QString detail(const QString &installation, const QVariantMap &binding, const QString &kind,
                                const QVariantMap &options);
+    Q_INVOKABLE bool cameraStreaming(const QString &installation) const;
+    Q_INVOKABLE bool cameraSlotAvailable(const QString &installation) const;
+    Q_INVOKABLE QString openCamera(const QString &installation, const QVariantMap &binding, int fps);
+    Q_INVOKABLE void ackCamera(const QString &requestId, int sequence);
     Q_INVOKABLE void cancel(const QString &requestId);
     void setInstallations(const QVariantList &entries, const QString &preferredId = {});
     void setConnection(const QString &installation, const QVariantMap &status);
@@ -63,9 +72,12 @@ signals:
     void readingsChanged(QString installation);
     void watchCapacityNeeded(QString installation);
     void result(QString requestId, bool ok, QVariantMap payload);
+    void cameraFrame(QString requestId, int sequence, QString image);
+    void cameraSlotReleased(QString installation);
     void request(QString installation, QString route, QJsonObject message);
 private:
     friend class ChuffHudTests;
+    friend class DesktopModuleTests;
     struct Watched {
         DesktopReadingUpdates *updates = nullptr;
         QVariantMap binding;
@@ -79,12 +91,14 @@ private:
     struct DetailRead {
         QJsonObject message;
         int busyReplies = 0;
+        bool cameraPreview() const { return message["kind"] == "camera"; }
     };
     struct House {
         QString name;
         bool enabled = false;
         bool connected = false;
         bool templates = false;
+        bool cameraStream = false;
         qsizetype bindingBytes = 0;
         qint64 lastSeen = 0;
         QString route;
@@ -94,6 +108,7 @@ private:
         QSet<QString> snapshotMissing;
         int retryDelayMs = 250;
         QList<DetailRead> detailQueue;
+        bool preferCameraPreview = false;
         QDeadlineTimer nextDetail;
         QUrl webBase;
         QHash<QString, Watched> readings;
@@ -105,6 +120,7 @@ private:
         QString op;
         QDeadlineTimer deadline;
         DetailRead detail;
+        DesktopCameraFlow camera{};
     };
     QString send(const QString &installation, const QString &op, QJsonObject parameters);
     void scheduleSubscription(const QString &installation);

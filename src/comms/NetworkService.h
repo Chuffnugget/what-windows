@@ -4,6 +4,7 @@
 #include "PublishingStats.h"
 #include "WirePeer.h"
 #include "MqttBridge.h"
+#include "NetworkServiceCamera.h"
 #include <QThread>
 #include <QWebSocketServer>
 #include <QWebSocket>
@@ -107,6 +108,8 @@ private:
     QString desktopSubscription;
     QString desktopRequestedSubscription;
     QHash<QString, QDeadlineTimer> desktopPending;
+    bool desktopCameraStreaming = false;
+    QHash<QString, DesktopCameraFlow> desktopCameras;
     void changeDesktopPeer(WirePeer *peer);
     bool receiveDesktopMessage(WirePeer *peer, const QJsonObject &message);
     void applyInstallationOptions(QJsonObject options);

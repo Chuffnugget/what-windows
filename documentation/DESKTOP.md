@@ -45,13 +45,18 @@ hotkey, select **Clear** and then **Apply**.
   across the list. Clearing the search restores the categories you had open.
 - Use **Edit / Done** in the right panel to unlock or lock the layout. Profiles
   always open in Use mode. Hold Control for temporary editing; typing in a text
-  field does not unlock the layout. Collapse widgets from their title bars.
+  field does not unlock the layout.
+- Click a widget's title bar once to collapse it. Click again to restore its
+  previous height. This works in both Use and Edit modes. The **⋯** button
+  opens the widget menu. Home and jump shortcuts keep their navigation actions.
 - In Edit mode, drag and resize widgets. Holding a widget
   or its resize handle near a canvas edge pans the board, including at different
   zoom levels. Moving away from the edge or releasing stops panning.
-- Shift-drag or middle-drag to pan, including over widgets. Ctrl+wheel zooms;
-  ordinary scrolling remains available inside widgets. Fit the board, tidy its
-  layout in Edit mode and undo the last tidy operation.
+- Use the wheel or a touchpad to pan smoothly in either direction. Hold Shift
+  and use a vertical wheel to pan sideways. Shift-drag and middle-drag move the
+  board directly, including over widgets. Ctrl+wheel zooms around the pointer.
+  Scrollable lists inside widgets still scroll independently. In Edit mode
+  you can also tidy a freeform layout and undo the last tidy operation.
 - Configure widgets in the inspector, including titles, icons and icon colours.
   **Use app accent** restores a widget's default icon colour.
 - Add one Home marker per grid and any number of jump links. The sidebar's
@@ -75,11 +80,13 @@ hotkey, select **Clear** and then **Apply**.
 | --- | --- |
 | Ctrl+Alt+D (default) | Bring Desktop forward or send it back |
 | Edit / Done button | Unlock / lock layout |
-| Hold Control | Temporarily unlock layout |
+| Hold Control | Temporarily unlock a freeform layout |
 | Shift-drag / middle-drag | Pan |
+| Wheel / touchpad | Pan vertically or horizontally |
+| Shift+vertical wheel | Pan horizontally |
 | Ctrl+wheel | Zoom |
 | Ctrl+Shift+A | Add a widget |
-| Ctrl+0 | Fit the board |
+| Ctrl+0 | Fit a freeform board or return to the top of the current dashboard page at the default zoom |
 | Ctrl+I | Toggle the widget inspector on a freeform board or edit the full YAML on an imported dashboard |
 | Escape | Cancel link selection or return a raised canvas to the desktop |
 
@@ -102,9 +109,15 @@ untouched. Use **Replace document** if the file moves.
 | --- | --- |
 | PDF | One page at a time using Windows PDF rendering |
 | DOCX and PPTX | Simplified formatted text and embedded images, slide navigation and a text view |
-| XLSX | A text preview of each worksheet. Blank cells keep their column positions. |
+| XLSX | A text preview of each worksheet. Blank cells keep their column positions and gaps of up to 32 blank rows keep their spacing. Larger gaps show a count. |
 | DOC, PPT and XLS | Extracted text when the Windows indexing filter for the format is installed |
 | TXT, Markdown, logs, YAML, JSON, XML, CSV, source and config files | Plain text, up to 262,144 characters |
+
+The plain-text preview shows a notice when it reaches its limit. UTF-8 and
+UTF-16 or UTF-32 files with a byte order mark are supported. An emoji that
+needs two UTF-16 units stays intact or is omitted at the cutoff. Worksheet
+columns are measured in the background. Preview notices span the sheet
+without widening every column. Pronunciation hints stay out of cell values.
 
 Use a local drive or a mapped drive letter. A mapped drive needs to be
 connected when WHAT reads the file. Office and PDF previews accept files up to
@@ -175,11 +188,17 @@ views:
             max: 100
 ```
 
+**Move around a dashboard.** WHAT places the visible Home Assistant views side by side on the Desktop grid in their original order. A wide gap separates each page. On a two-page dashboard, each page links directly to the other by name. On larger dashboards use the arrows to move to a neighbour, or choose **Jump to page** to go straight to any listed page. The links travel with the page and work on existing imports. They leave the saved YAML untouched.
+
+Use Shift+wheel to move sideways, or pan with a touchpad, middle-drag or Shift-drag. Ctrl+wheel zooms around the pointer. **Ctrl+0** returns to the top of the current page at your default zoom. Lists inside cards and the YAML editor still scroll independently.
+
+Adding or editing a different card keeps your page, pan, zoom and selected nested tabs. This includes tabs inside conditional and auto-entities cards. Replacing a card clears its own saved choices. Replacing the whole dashboard starts at the first available page.
+
 **Edit or share a dashboard.** Use **+** to add a card to the current view. Choose **Edit** and the pencil on a card to change its common fields or edit its YAML. Use the dashboard icon or **Ctrl+I** for the whole dashboard. Choose **Copy YAML** to copy the local version back to Home Assistant. WHAT does not update the original dashboard automatically.
 
 To activate an offline draft, open the whole dashboard, choose a home, review the YAML and save. Editing an individual card leaves the dashboard's approval unchanged. When you add a section to a view that previously held cards directly, WHAT keeps those cards in the first section.
 
-**Link views.** For links such as `/dashboard-home/kitchen`, enter `/dashboard-home` in **Dashboard path**. WHAT saves this setting with the profile. If left blank, it uses the dashboard's `url_path` or `/lovelace`. A view hidden from the tabs can still be opened by a local link. Links to other dashboards stay blocked. Back follows the views you visited unless a subview supplies its own `back_path`.
+**Link views.** For links such as `/dashboard-home/kitchen`, enter `/dashboard-home` in **Dashboard path**. WHAT saves this setting with the profile. If left blank, it uses the dashboard's `url_path` or `/lovelace`. Subviews and views marked `visible: false` open through local links and stay out of the grid and page list. Links to other dashboards stay blocked. **Back** follows the views you visited unless a subview supplies its own `back_path`.
 
 **Combine cards from several homes.** A dashboard uses one paired installation. On a freeform grid, each Lovelace card can use a different home. Select the card in Edit mode and choose **Edit or copy Lovelace card** in the inspector. The separate **Selected widget → YAML** tab also includes WHAT's grid coordinates and settings.
 
@@ -191,10 +210,10 @@ WHAT renders supported cards with its native controls. Layouts adapt to the avai
 
 | Feature | Desktop behaviour |
 | --- | --- |
-| Views | Sections, masonry, sidebar, panel, tabs, subviews and navigation between imported views. Views restricted to named HA users stay hidden. |
+| Views | Sections, masonry, sidebar, panel, linked pages and subviews. Views restricted to named HA users stay hidden. |
 | Layout | Grids, horizontal and vertical stacks, headings with entity or button badges, conditional cards and common entity filters. State and numeric conditions support entity lists and comparisons against another entity in the same home. Unsupported visibility rules stay hidden outside Edit mode. |
 | Controls | Tiles, buttons, lights, climate, media and other entity controls use the actions granted to this PC. Tap, hold and double-tap can open details, navigate, toggle or call a supported action for one entity. |
-| Readings | Entities, glance, sensors, gauges, weather, camera snapshots, calendar and to-do cards. History and statistics graphs use WHAT's one-hour history and show each series separately. |
+| Readings | Entities, glance, sensors, gauges, weather, camera video and snapshots, calendar and to-do cards. History and statistics graphs use WHAT's one-hour history and show each series separately. |
 | Web content | Markdown displays as plain text. Unsupported cards keep their YAML and show a placeholder. WHAT does not run dashboard JavaScript, load external images or open arbitrary links. Use Home Assistant Web for the original frontend. |
 
 ### Community dashboard cards
@@ -214,6 +233,8 @@ a particular card or option has no native equivalent.
 | [state-switch](https://github.com/thomasloven/lovelace-state-switch) | Current shared entity state and a default card. Browser identity and user rules require the original frontend. |
 | [Decluttering](https://github.com/custom-cards/decluttering-card) and [Streamline](https://github.com/brunosabot/streamline-card) | One level of inline card templates with scalar variables and defaults |
 | Auto-entities, device-card and Volcano Hybrid | Fixed children, literal entity IDs, simple domain lists or shared device entities. Device lookup requires WHAT integration 0.0.6. |
+
+**Hide empty stacks.** For [auto-entities](https://github.com/thomasloven/lovelace-auto-entities#usage) with fixed cards and `show_empty: false`, Desktop checks literal `entity_id` entries in the include and exclude lists. The stack appears when a matching shared entity has a state. An offline device reporting `unavailable` still counts. Integration 0.0.12 distinguishes that from a registry entry with no state. Use Home Assistant Web for wildcard rules, templates or a fallback card. A visibility rule can depend on up to 128 different entities.
 
 A button can call a named [Home Assistant script](https://www.home-assistant.io/integrations/script/)
 or use `script.turn_on` with a single script target and no variables. Both
@@ -376,16 +397,61 @@ If one home goes offline, widgets for the other continue to work. If connectivit
 after you press a button, check the target state before trying again.
 
 Readings include values, indicators, gauges, recorded history, weather forecasts,
-calendar events, to-do lists, images and camera snapshots. Legacy group widgets list members that the selected home lets that PC view. A history graph needs Home Assistant's recorder
+calendar events, to-do lists, images and cameras. Legacy group widgets list members that the selected home lets that PC view. A history graph needs Home Assistant's recorder
 to have history for that entity. Hover over the graph to see the nearest recorded
 reading, its unit when available, and its timestamp in your PC's time zone. This also works
 in the Sensor Browser's live widget preview. Device controls depend on the features the entity exposes.
 
-Select a camera widget and choose **Camera preview** in the visual editor. The target
-is 10 FPS by default. Choose 15 for faster motion, or 1 or 5 for slower cameras and
-lower bandwidth. Both camera widgets and Home Assistant entity widgets remember the
-setting (`cameraFps` in YAML). Imported Lovelace cards with `camera_view: live` target
-15 FPS. Other camera cards use 10.
+### Live camera video
+
+Use Windows **0.0.2-beta.18** or later and Home Assistant integration **0.0.10**
+or later. After updating the integration, restart Home Assistant. Select the
+local WHAT API connection and share the camera with the PC. View access is enough.
+
+Select the camera widget and choose **Live video · 24 FPS** in its properties.
+Choose 5, 10, 15, 24 or 30 FPS to suit the source and network. **Snapshots · 1 FPS**
+uses still images. Camera and Home Assistant entity widgets save this choice in
+`cameraFps`. A saved choice takes precedence over the new 24 FPS default.
+Imported picture cards with `camera_view: live` target 24 FPS. Automatic
+picture cards and those with no `camera_view` use snapshots at up to 1 FPS.
+Advanced Camera Card and Frigate imports retain their live default and
+respect an explicit non-live `view.default`.
+
+**Live** means the widget is receiving a continuous video feed. The integration
+opens one stream for the visible tile and sends the newest frames through the
+paired connection. Hiding or collapsing the tile releases its stream. Video
+is silent, up to 960 × 540, with at most two streams per local connection.
+The requested rate is an upper limit. The camera, Home Assistant host and network
+determine the delivered frame rate.
+
+**Snapshot** means the widget is showing still images. Hover over the badge
+for details. Older companions, MQTT and cloud routes stay on snapshots.
+A tile waiting for one of the two live slots requests at most two snapshots
+per second. Live playback can start as soon as a slot opens. Camera previews
+and other detail reads, such as history and calendar, take turns when both
+are queued. If the connection is busy, retries start after
+1.5 seconds and back off to 30 seconds. If an established live feed drops,
+the tile tries to reconnect after 1.5 seconds. During that short wait or a
+busy response, it asks for at most two snapshots per second. If no stream starts or the
+camera returns only one picture, it uses snapshots and retries live playback
+after 30 seconds. Stale snapshots show the last change time.
+
+Use Windows **0.0.2-beta.20** and companion **0.0.11** or later for camera
+handoff between views, MJPEG thumbnail handling and the camera’s configured
+RTSP transport. Restart Home Assistant after updating the companion.
+
+Windows **0.0.2-beta.21** and companion **0.0.12** also keep video playing
+when you enable a standby route without switching connections. Changes to
+PC sensor publishing no longer drop the initial camera capability message.
+For Generic Camera, WHAT follows the camera's Basic or Digest authentication
+and certificate verification settings. Isolated damaged MJPEG frames and
+invalid RTSP packets are skipped. If the source stops delivering valid
+pictures, the tile falls back to snapshots.
+
+For Creality K2 cameras, use a camera entity that provides a go2rtc RTSP feed
+or a working MJPEG camera. A direct WebRTC-only camera without either stream
+cannot play in the tile. Use Home Assistant Web for that camera. Camera URLs
+and credentials stay in Home Assistant.
 
 On a Lovelace `picture-entity` card, `camera_image` can show a different
 entity from the one named in `entity`. For example, a door sensor can show
@@ -393,22 +459,9 @@ the front camera while keeping the door's status and tap actions. The home
 must allow access to each entity. Opening **More Info** for the camera
 already on the card keeps the same preview running.
 
-WHAT waits for each snapshot to arrive and decode before requesting another. Capture
-and decoding time count toward the frame interval. Actual motion depends on the camera,
-the Home Assistant provider and network latency. Cameras on the same home share the
-request budget with other widgets. Hide or collapse a widget to stop requests.
-
-Repeated identical images slow polling to at most 2 FPS after a second and 1 FPS
-after four seconds. A new picture restores the selected rate. If capture times out,
-WHAT keeps the last picture with a warning and retries every five seconds. After eight
-seconds without a different picture, the widget shows when the image last changed.
-A still scene can also trigger this notice.
-
-Some Creality cameras return an old snapshot even while live video is working. For
-go2rtc cameras, WHAT can then request a new frame from the same camera's Home Assistant
-stream. Camera addresses and credentials stay in Home Assistant. For a camera that
-only supports direct WebRTC, choose an entity with snapshot support instead. Previews
-do not include audio or full-rate video. Still-image entities refresh once a minute.
+Snapshot mode slows down for repeated pictures. When a Creality camera returns
+an old picture, the companion can try a fresh frame from its Home Assistant
+stream. Still-image entities refresh once a minute.
 
 For a device or area action, an integration-specific action or an administrative operation,
 save the exact action in the integration's options and enable it for that PC. To use a

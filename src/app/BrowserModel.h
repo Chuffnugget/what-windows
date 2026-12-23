@@ -207,6 +207,12 @@ public:
                                             : "sensor:" + row.value("id").toString();
     }
 
+    static bool valueChanged(const QVariantMap &before, const QVariantMap &after) {
+        // QVariant equality can coerce "01" to 1. QML needs the exact type for formatting.
+        const auto oldValue = before.value("value"), newValue = after.value("value");
+        return oldValue.metaType() != newValue.metaType() || oldValue != newValue;
+    }
+
     static Prepared prepare(const QVariantList &before, const QVariantList &next, quint64 revision) {
         Prepared result{next, {}, before.size() == next.size(), revision};
         if (!result.sameStructure)
@@ -215,11 +221,12 @@ public:
             if (key(before[i]) != key(next[i])) {
                 return prepareStructure(before, next, revision);
             }
-            if (before[i] == next[i])
-                continue;
             auto old = before[i].toMap(), row = next[i].toMap();
+            const bool changed = valueChanged(old, row);
+            if (!changed && old == row)
+                continue;
             QList<int> roles;
-            if (old.value("value") != row.value("value"))
+            if (changed)
                 roles.append(Value);
             if (old.value("available") != row.value("available"))
                 roles.append(Available);
@@ -362,7 +369,7 @@ private:
             reordered |= kept != retained;
             result.oldToNew[kept] = retained++;
             result.reordered.append(before[old]);
-            if (before[old] != next[i])
+            if (before[old] != next[i] || valueChanged(before[old].toMap(), next[i].toMap()))
                 result.changes.append({i, {Row, Value, Available, Reason, Collapsed}});
             ++i;
         }

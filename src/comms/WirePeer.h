@@ -51,16 +51,26 @@ public:
 
     static constexpr qint64 MaximumQueuedBytes = 16 * 1024 * 1024;
 
-    qint64 sendTextMessage(const QString &text) {
+    enum class WriteKind { Payload, Acknowledgement };
+
+    bool hasBufferedPayload() const {
+        return !onlyAcknowledgements && bytesToWrite() > 0;
+    }
+
+    qint64 sendTextMessage(const QString &text, WriteKind kind = WriteKind::Payload) {
         if (closed)
             return -1;
-        const auto remaining = MaximumQueuedBytes - bytesToWrite() - 14; // WebSocket header allowance.
+        const auto queued = bytesToWrite();
+        const auto remaining = MaximumQueuedBytes - queued - 14; // WebSocket header allowance.
         // UTF-8 needs at most three bytes per UTF-16 unit. Only count precisely
         // near the limit; normal small responses do not allocate another buffer.
         if (remaining < 0 || (text.size() > remaining / 3 && text.toUtf8().size() > remaining)) {
             abort();
             return -1;
         }
+        // Treat mixed queues as payload until the socket drains. Mark the
+        // batch before handing it to Qt, which can emit signals synchronously.
+        onlyAcknowledgements = kind == WriteKind::Acknowledgement && (!queued || onlyAcknowledgements);
         if (socket)
             return socket->sendTextMessage(text);
         auto n = send ? send(text) : -1;
@@ -93,4 +103,7 @@ signals:
     void binaryMessageReceived(QByteArray data);
     void bytesWritten(qint64 bytes);
     void disconnected();
+
+private:
+    bool onlyAcknowledgements = false;
 };

@@ -67,7 +67,8 @@ the editor and select another home.
   enable the server and enter the same port and password in WHAT. The default
   port is 4455. WHAT uses [obs-websocket v5](https://github.com/obsproject/obs-websocket/blob/master/docs/generated/protocol.md)
   for status only. It cannot start a stream or change scenes. Use **Forget
-  password** to remove the saved credential.
+  password** to remove the saved credential. After sleep, WHAT reconnects
+  and waits for fresh readings before showing recording and streaming status.
 - **Modules > PC connectivity** shows the current adapter, addresses, gateway
   and DNS settings. Enter one host and use **Resolve** or **Ping** for a
   one-time check. WHAT keeps the latest DNS and ping results separately until
@@ -375,6 +376,18 @@ see its live state. The preview controls operate the real entity with this PC’
 permissions for that home. **Add to WHAT Desktop** saves the widget to the
 active Desktop profile when the module is enabled.
 
+In **WHAT Windows**, search by module, group, device, reading name, unit or
+full sensor ID. The tray and taskbar icon pickers use the same search terms.
+For example, **PC connectivity** finds the network module. When two iCUE
+devices have the same model name, use the suffix shown next to the name to
+pick the right one.
+
+**Share Filtered** and **Unshare Filtered** include matching readings inside
+collapsed groups. A category checkbox affects the whole category, including
+offline readings and those outside the search. Switching off collection for
+a source removes its readings from these actions. When you switch a Windows
+privacy option back on, the reading waits for a fresh sample.
+
 ### f.lux controls
 
 Enable **Modules → f.lux → Extended Controls (Experimental)** and **Allow
@@ -447,6 +460,14 @@ Your expansion choices last for the current session only. Click and drag a row
 to scroll, or use the mouse wheel or scrollbar.
 
 The sensor browser uses compact rows. Click a reading to expand its details and controls inside the list; click it again to close them. Opening another row closes the previous one. Local, Cloud and Fast Updates can be changed without opening the row. The star marks favourites without changing sharing. Search, module filters and the sharing filter narrow the list; **Share…** opens bulk actions. Colour changes in an expanded lighting row are sent when you click **Apply Colour**. Row expansion follows the expanding-panel duration in UI timing.
+
+For control-only rows, **Shared** and **Unshared** reflect the corresponding
+Home Assistant permission. For example, **Display controls** follows the
+layout permission and **Monitor settings** follows the DDC/CI permission.
+The **Local** and **Cloud** badges show which connections the module permits.
+Each paired home also needs control permission. Choose **All Readings** to
+see both shared and unshared entries. You can use local controls with remote
+access off.
 
 Expanded entries show their registered HA entity IDs. Click an ID to copy it;
 the label briefly confirms the copy. IDs come from HA's registry, including any
@@ -666,8 +687,14 @@ all groups default to off. Disabling Windows also blocks its commands.
 - Web URLs: an HA text entity opens an HTTP/HTTPS URL in the PC's browser.
 - Monitor: a button requests display sleep; input or another app may wake it.
 
-Media permission shares playback and volume state even if those individual
-sensors are unchecked. For track details, enable **Include Track Title and Artist**
+Media control can share playback state, volume and supported buttons on Local
+without separate sensor entities. In **Sensors**, each saved Local or Cloud
+choice also applies to the player. For Cloud playback buttons, enable Cloud
+for the corresponding readings such as **Play supported** and **Pause supported**.
+To hide a value, clear both routes or expand an unselected reading and choose
+**Stop Sharing with Player**. To block commands, turn off media control.
+
+For track details, enable **Include Track Title and Artist**
 under **Modules → Windows → Media**. To share the cover, also select **Album art**
 in **Sensors** for the intended Local or Cloud connection. WHAT checks the
 current media session for a new cover every 15 seconds. Home Assistant shows

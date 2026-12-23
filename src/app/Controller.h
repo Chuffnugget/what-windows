@@ -156,6 +156,7 @@ public:
 
     // Defer model preparation while the browser is hidden, keeping the latest pending change.
     Q_INVOKABLE void setBrowserVisible(bool visible) {
+        const bool wasLoading = browserLoading();
         browserVisible = visible;
         if (visible)
             browserRefreshTimer.start();
@@ -163,6 +164,8 @@ public:
             browserRefreshTimer.stop();
         if (visible && !browserInteracting && browserPending)
             refreshBrowserAsync();
+        if (browserLoading() != wasLoading)
+            emit browserLoadingChanged();
     }
 
     // Hold model replacements during scrolling/interaction so delegates do not move under input.
@@ -178,7 +181,7 @@ public:
 
     bool browserLoading() const {
         // Live polling must not hide a completed search, including zero matches.
-        return !browserResultsReady &&
+        return browserVisible && !browserResultsReady &&
                (browserPending || browserJob.isRunning() || browserSearchJob.isRunning());
     }
     Q_SIGNAL void browserLoadingChanged();
@@ -534,6 +537,11 @@ private:
     mutable QVariantList displayCacheFlags[2];
     QTimer settingsFlushTimer;
     BackgroundWorker settingsFlushJob{"Settings persistence"};
+    struct FilterWriteState {
+        QMutex mutex;
+        bool closed = false;
+    };
+    std::shared_ptr<FilterWriteState> filterWrites = std::make_shared<FilterWriteState>();
     bool settingsFlushPending = false;
     // Coalesce UI edits before syncing a separate QSettings instance on the storage worker.
     void scheduleSettingsFlush();
@@ -584,8 +592,7 @@ private:
         }
     } browserFolding;
     QSet<QString> browserCategories;
-    QHash<QString, QStringList> browserCategoryReadings;
-    quint64 browserCategoriesRevision = 0, browserCategoriesPolicy = 0;
+    quint64 browserCategoriesPolicy = 0;
     BackgroundWorker browserJob{"Sensor browser preparation"};
     BackgroundWorker browserSearchJob{"Sensor browser search"};
     QVariantList browserInput() const;
@@ -598,7 +605,7 @@ private:
 
     struct BrowserSearchIndex {
         struct Entry {
-            QString text, source;
+            QString text, source, id;
             bool selected = false, favourite = false;
         };
 
@@ -615,11 +622,13 @@ private:
     };
 
     std::shared_ptr<const CachedBrowserInput> browserInputCache;
+    bool browserPolicyMatches(const CachedBrowserInput &input, const QJsonObject &options) const;
     quint64 browserPublishingRevision = 0;
     // Capture source data and permissions together so formatting sees a consistent policy.
     std::function<BrowserInput()> captureBrowserInput(bool readingsOnly = false) const;
     static QVariantList makeIcueBrowserRows(QVariantList rows, QJsonObject icueData, bool directEnabled,
-                                            bool available, QJsonObject state, QSet<QString> favourites);
+                                            bool available, QJsonObject state, QSet<QString> favourites,
+                                            bool readingsOnly = false);
     static BrowserSearchIndex indexBrowserRows(const QVariantList &rows);
     static BrowserModel::Categories filterBrowserIndex(const BrowserSearchIndex &index,
                                                        const QVariantMap &filters);
@@ -642,6 +651,7 @@ private:
     void publishEvent(QJsonArray ids = {});
     int eventSharingScope(const QJsonArray &ids, bool includeControls = true) const;
     void publishPolicy();
+    static bool isMediaControlId(const QString &id);
     QJsonObject controlState() const;
     QJsonObject controlPermissions() const;
     QElapsedTimer notificationClock;
@@ -758,6 +768,9 @@ private:
     bool probeBusy = false;
     void initMonitors();
     void configureMonitor(const QString &source);
+    void resetObsMonitoring(bool suspended);
+    bool obsHealthy() const;
+    QJsonObject currentObsData() const;
     void acceptObs(bool connected, const QString &status, const QJsonArray &rows);
     void resetNetworkPolling(bool suspended);
     void pollNetwork();

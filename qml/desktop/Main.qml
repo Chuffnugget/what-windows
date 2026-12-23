@@ -174,7 +174,7 @@ ApplicationWindow {
         }
         Shortcut {
             sequence: "Ctrl+0"
-            enabled: !board.isDashboard && !lovelaceEditor.visible && !studio.visible
+            enabled: !lovelaceEditor.visible && !studio.visible
             onActivated: board.fitToWidgets()
         }
         Shortcut {

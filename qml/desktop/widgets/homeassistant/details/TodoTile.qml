@@ -20,7 +20,7 @@ DetailView {
             updateRequest = tile.pending;
     }
 
-    onListStateChanged: if (ready) Qt.callLater(reload)
+    onListStateChanged: if (ready) Qt.callLater(reloadRequested)
     Connections {
         target: todo.tile?.bridge || null
         function onResult(requestId, ok, payload) {

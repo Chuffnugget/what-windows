@@ -201,13 +201,15 @@ Item {
         return !Bindings.secret(field) && Templates.expression(value)
             && Bindings.actionValue(requested, field.name) === value && Bindings.actionValue(actionBinding.data, field.name) === value;
     }
+    signal syncRenderedContextRequested()
+    onSyncRenderedContextRequested: syncRenderedContext()
     function syncRenderedContext() { renderedContext = controlContext; }
     onActionContextChanged: {
         awaitingSession = null;
         inputDrafts = {}; submittedInput = null;
         resetInput(); confirmations.clear(); pending = ""; actionFeedback = ""; actionFailed = false;
     }
-    onControlContextChanged: Qt.callLater(syncRenderedContext)
+    onControlContextChanged: Qt.callLater(syncRenderedContextRequested)
     Component.onCompleted: syncRenderedContext()
     onCanActChanged: if (!canAct) resetInput()
     onActionRowChanged: {

@@ -14,29 +14,47 @@ void Controller::initMonitors() {
 }
 
 void Controller::configureMonitor(const QString &source) {
-    const bool enabled = moduleEnabled(source);
     if (source == "obs") {
-        obsClock.invalidate();
-        obsData = {{"connected",false},{"status",enabled ? "Connecting to OBS…" : "Disabled"}};
-        mergeReadings("obs", enabled ? ObsMonitor::readings({},false) : QJsonArray{});
-        QByteArray password;
-        if (enabled && settings.contains("modules/obs/password")) {
-            try {
-                password = unprotectSecret(settings.value("modules/obs/password").toByteArray());
-            } catch (const std::exception &) {
-                obs.configure(false, 4455, {}, 2000);
-                obsData["status"] = "Saved OBS password unavailable. Enter it again or forget it.";
-                obsClock.start();
-                return;
-            }
-        }
-        obs.configure(enabled && !testMode, settings.value("modules/obs/port",4455).toInt(),
-                      password, settings.value("modules/obs/poll_ms",2000).toInt());
+        resetObsMonitoring(false);
     } else {
         probeData = {};
         probeBusy = false;
         resetNetworkPolling(false);
     }
+}
+
+void Controller::resetObsMonitoring(bool suspended) {
+    const bool enabled = moduleEnabled("obs");
+    obsClock.invalidate();
+    const auto status = !enabled ? "Disabled" : suspended ? "Waiting for Windows to resume…" : "Connecting to OBS…";
+    obsData = {{"connected", false}, {"status", status}};
+    mergeReadings("obs", enabled ? ObsMonitor::readings({},false) : QJsonArray{});
+    QByteArray password;
+    if (enabled && !suspended && settings.contains("modules/obs/password")) {
+        try {
+            password = unprotectSecret(settings.value("modules/obs/password").toByteArray());
+        } catch (const std::exception &) {
+            obs.configure(false, 4455, {}, 2000);
+            obsData["status"] = "Saved OBS password unavailable. Enter it again or forget it.";
+            obsClock.start();
+            return;
+        }
+    }
+    obs.configure(enabled && !suspended && !testMode, settings.value("modules/obs/port",4455).toInt(),
+                  password, settings.value("modules/obs/poll_ms",2000).toInt());
+}
+
+bool Controller::obsHealthy() const {
+    if (!obsData["connected"].toBool() || !obsClock.isValid() || !moduleEnabled("obs"))
+        return false;
+    const int interval = qBound(500, settings.value("modules/obs/poll_ms", 2000).toInt(), 60000);
+    return obsClock.elapsed() < qMax(15000, interval * 3);
+}
+
+QJsonObject Controller::currentObsData() const {
+    if (obsData["connected"].toBool() && !obsHealthy())
+        return {{"connected", false}, {"status", tr("OBS readings have stopped updating.")}};
+    return obsData;
 }
 
 void Controller::resetNetworkPolling(bool suspended) {

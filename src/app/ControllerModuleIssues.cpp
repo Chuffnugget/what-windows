@@ -21,7 +21,7 @@ QVariantMap Controller::moduleIssues() const {
 
     if (!healthy() && !latest.status.isEmpty())
         add("hwinfo", sourceStatus());
-    reader("obs", obsData, obsClock, obsData["connected"].toBool());
+    reader("obs", obsData, obsClock, obsHealthy());
     reader("network", networkData, networkClock, networkHealthy());
     reader("coretemp", coretempData, coretempClock, coretempHealthy());
     if (fluxFeedIssue())

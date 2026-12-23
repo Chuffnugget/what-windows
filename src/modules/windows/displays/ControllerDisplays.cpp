@@ -190,6 +190,7 @@ void Controller::setDisplayControl(bool enabled) {
     settings.setValue("controls/displays", enabled);
     scheduleSettingsFlush();
     publishPolicy();
+    emit sensorsChanged();
     emit changed();
     log(enabled ? "Home Assistant display control enabled" : "Home Assistant display control disabled");
 }

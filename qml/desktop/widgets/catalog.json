@@ -480,7 +480,7 @@
     "pickerCategory": "Devices",
     "title": "Camera",
     "icon": "mdi:camera-outline",
-    "description": "Show an automatically refreshed camera preview",
+    "description": "Play live camera video or show snapshots",
     "group": "Home Assistant",
     "version": 1,
     "view": "widgets/homeassistant/EntityWidget.qml",

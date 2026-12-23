@@ -41,6 +41,11 @@
 #include <QDebug>
 
 namespace {
+void writeBrowserPreferences(QSettings &target, const QVariantMap &filters) {
+    for (const auto *key : {"source", "selected", "favourites", "unshared"})
+        target.setValue(QStringLiteral("browser/") + key, filters.value(key));
+}
+
 QString secureServerName() {
     // Called before QWebSocketServer constructs any TLS objects. Do not reselect
     // an already-active backend (Qt warns even when it is the same backend).
@@ -640,17 +645,14 @@ Controller::~Controller() {
     homeAssistantWeb->disconnect(this);
     delete homeAssistantWeb;
     homeAssistantWeb = nullptr;
-    if (currentBrowserFilters) {
-        // Queue the final filter preferences after any older in-flight save. The worker drains
-        // accepted writes during shutdown and owns its settings instance.
-        settingsFlushJob.post([path = settings.fileName(), filters = *currentBrowserFilters] {
-            QSettings output(path, SettingsStore::format());
-            for (auto it = filters.cbegin(); it != filters.cend(); ++it)
-                if (it.key() != "query")
-                    output.setValue("browser/" + it.key(), it.value());
-            output.sync();
-        });
+    // The worker may outlive this controller. Finish any in-progress assignments
+    // and cancel queued ones before committing the latest preferences on close.
+    {
+        QMutexLocker lock(&filterWrites->mutex);
+        filterWrites->closed = true;
     }
+    if (currentBrowserFilters)
+        writeBrowserPreferences(settings, *currentBrowserFilters);
     settings.sync();
     if (lighting) {
         lighting->disconnect(this);
@@ -682,13 +684,15 @@ void Controller::flushSettingsAsync() {
     const auto path = settings.fileName();
     const auto filters = currentBrowserFilters;
     settingsFlushJob.submit(
-        [path, filters] {
+        [path, filters, writes = filterWrites] {
             // QSettings instances share in-process changes; use a worker-owned instance.
             QSettings output(path, SettingsStore::format());
-            if (filters)
-                for (auto it = filters->cbegin(); it != filters->cend(); ++it)
-                    if (it.key() != "query")
-                        output.setValue("browser/" + it.key(), it.value());
+            if (filters) {
+                QMutexLocker lock(&writes->mutex);
+                if (writes->closed)
+                    return true;
+                writeBrowserPreferences(output, *filters);
+            }
             output.sync();
             return output.status() == QSettings::NoError;
         },
@@ -873,6 +877,8 @@ QVariantMap Controller::info() const {
 }
 
 QVariantMap Controller::buildInfo(int activeSelected) const {
+    const auto obsState = currentObsData();
+    const bool networkFresh = networkSampleFresh();
     // Keep the saved menu appearance. Helper text, prompts and the main window
     // no longer use these effects.
     const auto &motion = UiMotion::resolve(settings.value("ui/transition_style").toString());
@@ -954,20 +960,20 @@ QVariantMap Controller::buildInfo(int activeSelected) const {
         {"icueAutomationStatus", automationData["status"].toString()},
         {"icueAutomationTelemetryStatus", automationData["telemetry_status"].toString()},
         {"obsEnabled", moduleEnabled("obs")},
-        {"obsConnected", moduleEnabled("obs") && obsData["connected"].toBool()},
-        {"obsStatus", obsData["status"].toString()},
+        {"obsConnected", obsState["connected"].toBool()},
+        {"obsStatus", obsState["status"].toString()},
         {"obsPort", settings.value("modules/obs/port",4455).toInt()},
         {"obsHasPassword", settings.contains("modules/obs/password")},
         {"obsPollMs", settings.value("modules/obs/poll_ms",2000).toInt()},
         {"networkEnabled", moduleEnabled("network")},
         {"networkConnected", networkHealthy()},
-        {"networkStatus", networkClock.isValid() && !networkSampleFresh()
+        {"networkStatus", networkClock.isValid() && !networkFresh
                               ? tr("Network readings have stopped updating.") : networkData["status"].toString()},
         {"networkPollMs", settings.value("modules/network/poll_ms",10000).toInt()},
-        {"networkAdapter", networkSampleFresh() ? networkData["adapter"].toString() : QString{}},
-        {"networkAddress", networkData["address"].toString()},
-        {"networkGateway", networkData["gateway"].toString()},
-        {"networkDns", networkData["dns"].toString()},
+        {"networkAdapter", networkFresh ? networkData["adapter"].toString() : QString{}},
+        {"networkAddress", networkFresh ? networkData["address"].toString() : QString{}},
+        {"networkGateway", networkFresh ? networkData["gateway"].toString() : QString{}},
+        {"networkDns", networkFresh ? networkData["dns"].toString() : QString{}},
         {"networkResult", probeData["status"].toString()},
         {"networkBusy", probeBusy},
         {"coretempEnabled", moduleEnabled("coretemp")},
@@ -1123,9 +1129,10 @@ void Controller::sampleHwinfo() {
 void Controller::unshareReading(const QString &id) {
     selected.remove(id);
     dormantNetworkSelection.remove(id);
-    // The discovery cache is not part of a backup. Record an explicit opt-out
-    // for drive readings that would otherwise be treated as newly attached.
-    if (!id.startsWith("win_disk_") || !(id.endsWith("_connected") || id.endsWith("_percent")))
+    // Media controls can carry a copy without a sensor row. Drives can be
+    // rediscovered after a restore. Both need a persistent, explicit opt-out.
+    const bool autoDrive = id.startsWith("win_disk_") && (id.endsWith("_connected") || id.endsWith("_percent"));
+    if (!autoDrive && !isMediaControlId(id))
         return;
     auto policy = sensorPolicyForEdit(id);
     policy["scope"] = 0;
@@ -1295,15 +1302,27 @@ void Controller::setSensorEnabled(const QString &id, bool enabled) {
 }
 
 void Controller::selectSensors(const QString &mode) {
-    const auto previous = selected;
-    if (mode != "all")
+    if (mode != "all" && mode != "recommended" && mode != "none")
+        return;
+    auto previous = selected;
+    if (mode == "none") {
+        // Unshare All also covers media values sent without a sensor entity.
+        for (auto it = catalog.cbegin(); it != catalog.cend(); ++it)
+            if (isMediaControlId(it.key()))
+                previous.insert(it.key());
+    }
+    if (mode != "all") {
         dormantNetworkSelection.clear();
-    selected.clear();
-    for (const auto &value : allReadings()) {
-        const auto r = value.toObject();
-        if (mode == "all" || (mode == "recommended" && r["recommended"].toBool())) {
+        selected.clear();
+    }
+    if (mode != "none") {
+        const auto permitted = captureBrowserInput(true)().rows;
+        for (const auto &value : permitted) {
+            const auto r = value.toMap();
             const auto id = r["id"].toString();
-            if (AppUsage::automaticDiagnostic(id)) continue;
+            if (AppUsage::automaticDiagnostic(id) || r["controlOnly"].toBool() ||
+                (mode == "recommended" && !r["recommended"].toBool()))
+                continue;
             selected.insert(id);
             restoreSharingScope(id);
         }
@@ -1724,7 +1743,7 @@ std::function<QString()> Controller::captureDiagnostics(bool includeVersions) co
                                {"status", status},
                                {"worker busy", hwinfoJob.isRunning()},
                                {"last sample age (s)", ageSeconds}}},
-        {"obs", module("obs", obsData, false, obsClock)},
+        {"obs", module("obs", currentObsData(), false, obsClock)},
         {"network", module("network",
                            networkClock.isValid() && !networkSampleFresh()
                                ? QJsonObject{{"connected", false}, {"status", "Network readings have stopped updating."}}

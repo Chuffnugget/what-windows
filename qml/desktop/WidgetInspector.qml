@@ -106,10 +106,10 @@ Item {
                     && String(panel.settings.display?.entityId ?? "").startsWith("camera.")
                 sourceComponent: ChoiceBox {
                     objectName: "cameraPreviewFps"
-                    readonly property var rates: [1, 5, 10, 15]
-                    model: rates.map(rate => qsTr("Camera preview · %1 FPS").arg(rate))
-                    currentIndex: rates.indexOf(panel.settings.cameraFps ?? 10)
-                    Accessible.name: qsTr("Camera preview frame rate")
+                    readonly property var rates: [1, 5, 10, 15, 24, 30]
+                    model: rates.map(rate => rate === 1 ? qsTr("Snapshots · 1 FPS") : qsTr("Live video · %1 FPS").arg(rate))
+                    currentIndex: rates.indexOf(panel.settings.cameraFps ?? 24)
+                    Accessible.name: qsTr("Camera playback and frame rate")
                     onActivated: index => {
                         if (panel.widget && !panel.board.exiting)
                             panel.board.patchWidgetSettings(panel.widget.idKey, {cameraFps: rates[index]})

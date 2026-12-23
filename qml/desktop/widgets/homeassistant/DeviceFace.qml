@@ -120,6 +120,8 @@ RowLayout {
                 requestId = "";
                 source = "";
             }
+            signal fetchRequested()
+            onFetchRequested: fetch()
             function fetch() {
                 if (!cover.active || !bridge || !installation || !face.row.artwork || requested === identity) return;
                 const picture = face.row.artwork;
@@ -129,9 +131,9 @@ RowLayout {
             onIdentityChanged: {
                 discard();
                 requested = "";
-                Qt.callLater(fetch);
+                Qt.callLater(fetchRequested);
             }
-            Component.onCompleted: Qt.callLater(fetch)
+            Component.onCompleted: Qt.callLater(fetchRequested)
             Component.onDestruction: discard()
             Connections {
                 target: art.bridge ?? null

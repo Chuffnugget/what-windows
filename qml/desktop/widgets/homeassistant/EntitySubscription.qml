@@ -78,6 +78,8 @@ Item {
     onIdentityChanged: restart()
     onWatchingChanged: restart()
     onBridgeChanged: restart()
+    signal retryIfWaitingRequested()
+    onRetryIfWaitingRequested: retryIfWaiting()
     function retryIfWaiting() {
         if (ready && limitReached && !handle) restart();
     }
@@ -86,7 +88,7 @@ Item {
     Connections {
         target: subscription.limitReached ? subscription.bridge : null
         function onWatchCapacityAvailable(installation) {
-            if (installation === subscription.activeInstallation) Qt.callLater(subscription.retryIfWaiting);
+            if (installation === subscription.activeInstallation) Qt.callLater(subscription.retryIfWaitingRequested);
         }
     }
     Connections {

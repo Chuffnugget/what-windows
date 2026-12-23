@@ -214,6 +214,26 @@ function chip(c) {
         name: literal(c.name || c.content), _whatCompact: true, show_forecast: false});
 }
 
+function fixedContainer(c) {
+    return c?.type === "custom:auto-entities" && ((c.card?.cards instanceof Array && c.card.cards.length > 0)
+        || (c.card?.type === "custom:tabbed-card" && c.card.tabs instanceof Array && c.card.tabs.length > 0));
+}
+
+// These filters control visibility of a fixed stack without changing its
+// children. Only literal entity IDs can use ordinary shared-entity watches.
+function fixedMatches(c) {
+    if (!fixedContainer(c) || c.show_empty !== false || c.else || c.filter?.template
+            || list(c.entities).length || (c.card_param && c.card_param !== "entities")) return null;
+    const include = list(c.filter?.include);
+    const exclude = list(c.filter?.exclude);
+    if (!(c.filter?.include instanceof Array)
+            || (c.filter.exclude != null && !(c.filter.exclude instanceof Array))
+            || !include.concat(exclude).every(rule => id(rule?.entity_id) && rule.entity_id.length <= 255
+            && Object.keys(rule).every(key => key === "entity_id" || key === "options"))) return null;
+    const excluded = new Set(exclude.map(rule => rule.entity_id));
+    return Array.from(new Set(include.map(rule => rule.entity_id).filter(key => !excluded.has(key))));
+}
+
 function adapt(c) {
     const type = c?.type;
     if (typeof type !== "string" || !type.startsWith("custom:")) return c;
@@ -255,7 +275,9 @@ function adapt(c) {
     case "config-template-card": return c.card?.type ? map("vertical-stack", {cards: [c.card], _whatDerived: true}) : c;
     case "auto-entities": {
         // Fixed child cards must survive even if there are no dynamic rows.
-        if (list(c.card?.cards).length) return Object.assign({}, c.card, {_whatDerived: true});
+        // Pass the original child through the regular card adapter, including
+        // its own visibility, swipe or tab handling. It has no editable path.
+        if (fixedContainer(c)) return {type:"vertical-stack", cards:[c.card], _whatDerived:true};
         const include = list(c.filter?.include);
         const rows = series(c.entities);
         if (!rows.length && !c.filter?.exclude && !c.filter?.template && include.length === 1
@@ -332,7 +354,10 @@ function adapt(c) {
     case "hourly-weather": return map("weather-forecast");
     case "advanced-camera-card": case "frigate-card": case "surveillance-card": {
         const cameras = list(c.cameras).map(cam => cam?.camera_entity || cam?.entity || cam);
-        return entitiesCard(c, "picture-entity", cameras);
+        // Advanced Camera Card and Frigate use view.default for initial playback.
+        // Keep their live default while honoring an explicit non-live view.
+        const playback = c.camera_view ?? ((c.view?.default ?? "live") === "live" ? "live" : "auto");
+        return entitiesCard(Object.assign({}, c, {camera_view: playback}), "picture-entity", cameras);
     }
     default: return c;
     }

@@ -173,7 +173,8 @@ Flow {
                     return choices.findIndex(o => o.id === automationLoader.row.value);
                 }
 
-                displayText: currentIndex >= 0 ? currentText : "Choose preset…"
+                displayText: !automationLoader.row.available ? qsTr("Unavailable")
+                    : currentIndex >= 0 ? currentText : automationLoader.row.choicePrompt || qsTr("Choose preset…")
 
                 onActivated: {
                     const chosen = currentValue;
@@ -212,7 +213,8 @@ Flow {
                     valueRole: "id"
                     implicitWidth: 190
                     currentIndex: (lightingLoader.row.options || []).findIndex(o => o.id === lightingLoader.row.value)
-                    displayText: currentIndex >= 0 ? currentText : "No override"
+                    displayText: !lightingLoader.row.available ? qsTr("Unavailable")
+                        : currentIndex >= 0 ? currentText : lightingLoader.row.choicePrompt || qsTr("Choose value…")
 
                     onActivated: {
                         if (lightingLoader.row.lightingParameter === "effect")

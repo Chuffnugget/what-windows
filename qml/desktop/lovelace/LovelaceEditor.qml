@@ -52,7 +52,9 @@ GridPopup {
         profile = board._activeProfileName;
         widgetId = id;
         path = Array.from(location);
-        viewIndex = Math.max(0, board.dashboardView);
+        // More than one page can be visible at once. A pencil belongs to its
+        // card's original view, even when another page is closer to the centre.
+        viewIndex = mode === "edit" && path[0] === "views" ? path[1] : Math.max(0, board.dashboardView);
         visual = false;
         edits = {};
         removing = false;
@@ -156,7 +158,7 @@ GridPopup {
         }
     }
     function finishSave(yaml) {
-        error = board.saveLovelace(profile, mode, widgetId, original, yaml, home, nameInput.text, pathInput.text);
+        error = board.saveLovelace(profile, mode, widgetId, original, yaml, home, nameInput.text, pathInput.text, path);
         if (error) return false;
         close();
         return true;

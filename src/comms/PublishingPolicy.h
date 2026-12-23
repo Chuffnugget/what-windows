@@ -20,6 +20,13 @@ class PublishingPolicy {
     QString lastPreset;
     int lastNormal = 0, lastFast = 0;
 
+    static bool isTransportCapability(const QString &id) {
+        return id == "win_media_can_play" || id == "win_media_can_pause" ||
+               id == "win_media_can_stop" || id == "win_media_can_next" ||
+               id == "win_media_can_previous" || id == "win_media_can_seek" ||
+               id == "win_media_can_shuffle" || id == "win_media_can_repeat";
+    }
+
     // The WHAT group also contains status readings owned by other modules.
     // Check the same switch as the module payload before caching any value.
     static bool cloudAllowed(const QJsonObject &frame, const QJsonObject &row, const QString &id) {
@@ -137,17 +144,20 @@ public:
         }
         if (present.size() != values.size())
             values.removeIf([&](auto it) { return !present.contains(it.key()); });
-        // Media controls carry copies of sensor values; explicit per-sensor denials also apply there.
-        // The win_media_can_* capability flags are control metadata, not sensor values: the Home
-        // Assistant media panel needs them to offer transport buttons, so they always accompany
-        // the controls frame while the media permission is on.
+        // Controls can supply the panel without a separate sensor entity. An unset
+        // route defaults to Local, and a saved route also applies to the control copy.
         auto controls = frame["controls"].toObject(), controlValues = controls["values"].toObject();
+        const bool mediaAllowed = controls.value("permissions").toObject().value("media").toBool();
         for (const auto &id : controlValues.keys()) {
-            if (id.startsWith("win_media_can_"))
-                continue;
             const auto policy = policies[id].toObject();
             if (!(policy["scope"].toInt(1) & (cloud ? 2 : 1))) {
                 controlValues.remove(id);
+                continue;
+            }
+            if (id.startsWith("win_media_can_")) {
+                // Use the current session's boolean, never a cached sensor value.
+                if (!mediaAllowed || !isTransportCapability(id) || !controlValues.value(id).isBool())
+                    controlValues.remove(id);
                 continue;
             }
             if (values.contains(id))

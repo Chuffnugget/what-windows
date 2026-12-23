@@ -17,6 +17,7 @@ ColumnLayout {
     property int page: 0
     property int scaleStep: 0
     property bool textOnly: false
+    readonly property font worksheetFont: Qt.font({family: "Consolas", pixelSize: Theme.fontBody})
     readonly property bool showingText: textOnly && !!result.text
     readonly property real magnification: Math.pow(1.2, scaleStep)
     spacing: Theme.spaceS
@@ -38,7 +39,7 @@ ColumnLayout {
     function refresh() {
         cancel();
         if (activeOnBoard && reference)
-            pending = backendManager.requestDocument(reference, page);
+            pending = backendManager.requestDocument(reference, page, worksheetFont);
     }
     onWidgetSettingsChanged: {
         // YAML editing can replace view settings without replacing the file.
@@ -151,7 +152,6 @@ ColumnLayout {
             id: body
             objectName: "documentText"
             readonly property bool worksheet: viewer.result.mode === "Worksheet"
-            readonly property FontMetrics metrics: FontMetrics { font: body.font }
             visible: !image.visible
             width: worksheet ? grid.width : scroll.contentWidth
             // The sheet has no wrapping. Scale its existing layout instead of
@@ -167,25 +167,11 @@ ColumnLayout {
             // A short cell must reach the same next column as the widest cell.
             // Keep each row on one line and scroll wider sheets horizontally.
             wrapMode: worksheet ? TextEdit.NoWrap : TextEdit.Wrap
-            readonly property var grid: {
-                if (!worksheet) return {step: 80, width: 0};
-                const measured = new Set();
-                let widest = 0, columns = 1;
-                for (const row of text.split("\n")) {
-                    const cells = row.split("\t");
-                    columns = Math.max(columns, cells.length - (row.endsWith("\t") ? 1 : 0));
-                    for (const cell of cells) {
-                        if (!cell || measured.has(cell)) continue;
-                        measured.add(cell);
-                        widest = Math.max(widest, metrics.advanceWidth(cell));
-                    }
-                }
-                const step = Math.ceil(widest + metrics.font.pixelSize * 2);
-                return {step, width: columns * step};
-            }
+            readonly property var grid: worksheet && viewer.result.grid
+                ? viewer.result.grid : {step: 80, width: Math.max(1, scroll.width - 14)}
             tabStopDistance: grid.step
-            font.family: ["Text", "Worksheet"].includes(viewer.result.mode) ? "Consolas" : Theme.fontFamily
-            font.pixelSize: worksheet ? Theme.fontBody : Math.round(Theme.fontBody * viewer.magnification)
+            font.family: ["Text", "Worksheet"].includes(viewer.result.mode) ? viewer.worksheetFont.family : Theme.fontFamily
+            font.pixelSize: worksheet ? viewer.worksheetFont.pixelSize : Math.round(Theme.fontBody * viewer.magnification)
             color: viewer.result.error ? Theme.warning : Theme.ink
             selectionColor: Theme.accent
             selectedTextColor: Theme.canvas

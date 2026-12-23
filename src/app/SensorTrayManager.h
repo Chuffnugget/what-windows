@@ -82,7 +82,7 @@ public:
     void setReadings(const QVariantList &rows, bool complete = true);
     bool isPickerActive() const { return pickerActive; }
     bool needsPickerCatalogue() const { return pickerActive && !readingsComplete; }
-    void invalidatePickerCatalogue();
+    void invalidatePickerCatalogue(const QSet<QString> &revoked = {});
     Q_INVOKABLE void setPickerViewport(int first, int count);
     QSet<QString> pickerPreviewIds() const;
     static QHash<QString, QVariantMap> indexReadings(const QVariantList &rows);

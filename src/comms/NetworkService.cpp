@@ -1,5 +1,7 @@
 #include "comms/NetworkService.h"
+#include <QBuffer>
 #include <QCoreApplication>
+#include <QImageReader>
 #include <QHostInfo>
 #include <QJsonDocument>
 #include <QDateTime>
@@ -14,6 +16,26 @@
 #include <algorithm>
 #include <utility>
 #include <QRandomGenerator>
+
+namespace {
+bool validCameraJpeg(QStringView image) {
+    if (!DesktopCameraFlow::validUri(image)) return false;
+    auto bytes = QByteArray::fromBase64Encoding(image.sliced(DesktopCameraFlow::prefix.size()).toLatin1(),
+                                                QByteArray::AbortOnBase64DecodingErrors);
+    if (!bytes || bytes.decoded.size() > DesktopCameraFlow::maxJpegBytes ||
+        !bytes.decoded.endsWith("\xff\xd9"))
+        return false;
+    // Inspect only the JPEG header here. No pixel decoding on the network
+    // thread, and the tile can never request an unbounded image allocation.
+    QBuffer buffer(&bytes.decoded);
+    if (!buffer.open(QIODevice::ReadOnly)) return false;
+    QImageReader reader(&buffer, "jpeg");
+    reader.setAutoDetectImageFormat(false);
+    const auto size = reader.size();
+    return !size.isEmpty() && size.width() <= DesktopCameraFlow::maxWidth
+                           && size.height() <= DesktopCameraFlow::maxHeight;
+}
+}
 
 void NetworkWorker::initialize() {
     mqtt = new MqttBridge(this);
@@ -208,10 +230,11 @@ void NetworkWorker::replaceSnapshot(QJsonObject value) {
     }
     pendingEvents.clear();
     publishingPolicies.clear();
-    // Discard data still buffered by Qt under the previous sharing policy.
+    // Discard buffered data from the previous policy. Camera acknowledgements
+    // carry no PC readings, so a queue containing only those can drain.
     const auto old = authenticated;
     for (auto *s : old)
-        if (s->bytesToWrite() > 0)
+        if (s->hasBufferedPayload())
             s->abort();
     setSnapshot(value);
 }
@@ -536,14 +559,22 @@ void NetworkWorker::attachPeer(WirePeer *s) {
         const auto bytes = message.toUtf8();
         auto object = QJsonDocument::fromJson(bytes).object();
         if (bytes.size() > 32768 && !(desktopPeers.contains(s) && desktopPeer == s &&
-                (object["type"] == "desktop_states" || object["type"] == "desktop_result"))) {
+                (object["type"] == "desktop_states" || object["type"] == "desktop_result" ||
+                 (desktopCameraStreaming && object["type"] == "desktop_camera")))) {
             s->close(QWebSocketProtocol::CloseCodeTooMuchData, "Message too large");
             return;
         }
         if (authenticated.contains(s)) {
-            if (control->generation.load() != appliedGeneration ||
-                control->identityGeneration.load() != appliedIdentity)
+            if (s->closed || control->identityGeneration.load() != appliedIdentity)
                 return;
+            if (control->generation.load() != appliedGeneration) {
+                // A PC publishing-policy change pauses telemetry and commands,
+                // but does not invalidate the active HA-authorized Desktop route.
+                // Dropping its one-shot ready or either in-flight frame can stall it.
+                if (isActiveInstallationPeer(s))
+                    receiveDesktopMessage(s, object);
+                return;
+            }
             if (object["type"] == "transport_activate" && !installationId.isEmpty()) {
                 activateInstallationTransport(s, object);
                 return;
@@ -848,6 +879,8 @@ void NetworkWorker::changeDesktopPeer(WirePeer *peer) {
     }
     desktopPeer = peer;
     desktopPending.clear();
+    desktopCameras.clear();
+    desktopCameraStreaming = false;
     desktopSubscription.clear();
     desktopRequestedSubscription.clear();
     desktopRouteId = peer ? QUuid::createUuid().toString(QUuid::Id128) : QString{};
@@ -870,15 +903,35 @@ bool NetworkWorker::receiveDesktopMessage(WirePeer *peer, const QJsonObject &mes
         return true;
     if (type == "desktop_ready") {
         changeDesktopPeer(peer);
+        desktopCameraStreaming = !peer->cloud && !peer->mqtt && message["camera_stream"].toBool();
+        if (!desktopCameraStreaming) {
+            for (const auto &id : desktopCameras.keys()) desktopPending.remove(id);
+            desktopCameras.clear();
+        }
         emit desktopMessage(installationId, desktopRouteId, {{"type", "desktop_ready"},
                             {"widget_templates", message["widget_templates"].toBool()},
+                            {"camera_stream", desktopCameraStreaming},
                             {"web_url", message["web_url"].toString().left(2048)}});
         return true;
     }
     if (peer != desktopPeer || desktopRouteId.isEmpty())
         return true;
     const auto id = message["id"].toString();
-    if (type == "desktop_states") {
+    if (type == "desktop_camera") {
+        auto camera = desktopCameras.find(id);
+        auto deadline = desktopPending.find(id);
+        const auto sequence = message["seq"].toInt();
+        if (!desktopCameraStreaming || camera == desktopCameras.end() || deadline == desktopPending.end() ||
+            deadline->hasExpired() || !camera->canReceive(sequence))
+            return true;
+        const auto image = message["image"].toString();
+        if (!validCameraJpeg(image)) return true;
+        camera->receive(sequence);
+        deadline->setRemainingTime(DesktopCameraFlow::frameTimeout);
+        emit desktopMessage(installationId, desktopRouteId,
+                            {{"type", type}, {"id", id}, {"seq", sequence}, {"image", image}});
+        return true;
+    } else if (type == "desktop_states") {
         if (id.isEmpty() || id != desktopSubscription || message["rows"].toArray().size() > 128)
             return true;
     } else if (type == "desktop_result") {
@@ -887,6 +940,7 @@ bool NetworkWorker::receiveDesktopMessage(WirePeer *peer, const QJsonObject &mes
             return true;
         const bool expired = it.value().hasExpired();
         desktopPending.erase(it);
+        desktopCameras.remove(id);
         if (expired || !message["ok"].isBool())
             return true;
         if (id == desktopRequestedSubscription) {
@@ -911,9 +965,10 @@ void NetworkWorker::sendDesktopRequest(QString id, QString route, QJsonObject re
     if (id.isEmpty() || id != installationId || route.isEmpty() || route != desktopRouteId)
         return;
     const auto requestId = request["id"].toString();
-    auto fail = [&](const QString &message) {
-        emit desktopMessage(id, route, {{"type", "desktop_result"}, {"id", requestId},
-                                        {"ok", false}, {"message", message}});
+    auto fail = [&](const QString &message, const QString &code = {}) {
+        QVariantMap failure{{"type", "desktop_result"}, {"id", requestId}, {"ok", false}, {"message", message}};
+        if (!code.isEmpty()) failure.insert("code", code);
+        emit desktopMessage(id, route, failure);
     };
     if (stopped || control->identityGeneration.load() != appliedIdentity ||
         !installationAlive || !installationAlive->load() || !desktopPeer ||
@@ -922,21 +977,60 @@ void NetworkWorker::sendDesktopRequest(QString id, QString route, QJsonObject re
         return;
     }
     for (auto it = desktopPending.begin(); it != desktopPending.end();) {
-        if (it.value().hasExpired()) it = desktopPending.erase(it);
+        if (it.value().hasExpired()) {
+            desktopCameras.remove(it.key());
+            it = desktopPending.erase(it);
+        }
         else ++it;
     }
     const auto bytes = QJsonDocument(request).toJson(QJsonDocument::Compact);
-    if (request["op"] == "cancel") desktopPending.remove(request["target"].toString());
-    if (request["op"] == "subscribe") desktopPending.remove(desktopRequestedSubscription);
-    if (desktopPending.size() >= 64 || bytes.size() > 64 * 1024) {
+    const auto op = request["op"].toString();
+    const auto target = request["target"].toString();
+    if (bytes.size() > 64 * 1024) {
         fail("Home Assistant Desktop request limit reached.");
         return;
     }
+    if (op == "camera_ack") {
+        auto camera = desktopCameras.find(target);
+        if (!desktopCameraStreaming || camera == desktopCameras.end() ||
+            !camera->acknowledge(request["seq"].toInt()))
+            return;
+        // ACKs are one-way credit updates, never pending RPCs.
+        desktopPeer->sendTextMessage(QString::fromUtf8(bytes), WirePeer::WriteKind::Acknowledgement);
+        return;
+    }
+    if (op == "cancel") {
+        desktopPending.remove(target);
+        desktopCameras.remove(target);
+        // Desktop has already retired this read. The peer may reply, but
+        // nothing consumes the result. Leave the slot free for a replacement.
+        desktopPeer->sendTextMessage(QString::fromUtf8(bytes));
+        return;
+    }
+    if (op == "subscribe") desktopPending.remove(desktopRequestedSubscription);
+    if (desktopPending.size() >= 64) {
+        fail("Home Assistant Desktop request limit reached.", "busy");
+        return;
+    }
+    if (op == "camera_open") {
+        if (desktopCameras.size() >= DesktopCameraFlow::maxStreams) {
+            fail("All live camera slots are in use.", "busy");
+            return;
+        }
+        if (!desktopCameraStreaming || !DesktopCameraFlow::validRate(request["fps"].toInt())) {
+            fail("Live video is unavailable for this connection.", "stream_unavailable");
+            return;
+        }
+        desktopCameras.insert(requestId, DesktopCameraFlow{});
+    }
+    // Use the full request timeout for camera setup, including reader handoff.
     desktopPending.insert(requestId, QDeadlineTimer(20000));
-    if (request["op"] == "subscribe")
+    if (op == "subscribe")
         desktopRequestedSubscription = requestId;
-    if (desktopPeer->sendTextMessage(QString::fromUtf8(bytes)) < 0 && desktopPending.remove(requestId))
+    if (desktopPeer->sendTextMessage(QString::fromUtf8(bytes)) < 0 && desktopPending.remove(requestId)) {
+        desktopCameras.remove(requestId);
         fail("Could not send the request to Home Assistant.");
+    }
 }
 
 void NetworkService::sendDesktopRequest(QString installation, QString route, QJsonObject request) {

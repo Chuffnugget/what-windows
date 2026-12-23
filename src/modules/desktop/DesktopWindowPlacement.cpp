@@ -98,10 +98,18 @@ void DesktopWindowPlacement::showNormal(bool activate)
 
 #ifdef Q_OS_WIN
     desktop_.reset();
+    const bool wasFrameless = mainWindow_->flags().testFlag(Qt::FramelessWindowHint);
 #endif
 
     mainWindow_->setFlags(Qt::Tool | Qt::WindowTitleHint | Qt::WindowSystemMenuHint |
                           Qt::WindowMinMaxButtonsHint | Qt::WindowCloseButtonHint);
+#ifdef Q_OS_WIN
+    // During setFlags Qt still handles WM_NCCALCSIZE as a frameless window.
+    // Refresh the frame before Qt positions the saved client rectangle.
+    if (wasFrameless && mainWindow_->handle())
+        SetWindowPos(reinterpret_cast<HWND>(mainWindow_->winId()), nullptr, 0, 0, 0, 0,
+                     SWP_FRAMECHANGED | SWP_NOSIZE | SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+#endif
     showCanvas(activate);
 }
 

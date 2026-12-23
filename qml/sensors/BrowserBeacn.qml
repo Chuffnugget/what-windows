@@ -156,7 +156,9 @@ RowLayout {
         Layout.fillWidth: true
         model: root.control.options || []
         currentIndex: model.indexOf(root.control.value)
-        displayText: currentIndex < 0 ? (root.control.value || "Unavailable") : currentText
+        displayText: !root.enabled ? qsTr("Unavailable")
+            : currentIndex >= 0 ? currentText
+            : root.control.value || (count > 0 ? qsTr("Choose…") : qsTr("No choices"))
         Accessible.name: root.control.name
 
         onActivated: {

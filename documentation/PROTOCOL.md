@@ -11,6 +11,41 @@ its own subscriptions, in-flight requests and route lifetime. Route changes disc
 old results and refresh state. An action with a lost acknowledgement is never retried
 automatically.
 
+On a local WHAT API route, integration 0.0.10 or later advertises `camera_stream: true`
+in `desktop_ready`. A `camera_open` request carries the entity `binding` and
+integer `fps` (5, 10, 15, 24 or 30). The integration checks the grant and
+entity identity before opening and again before sending each frame.
+The PC never supplies a stream URL. Cloud and MQTT routes use still images.
+
+Each `desktop_camera` message carries the open request's `id`, an increasing
+positive integer `seq` and a JPEG data URI in `image` (at most 220,000 JPEG
+bytes, 960 × 540). Allow two open cameras and two outstanding frames per
+camera. To release one frame, send a `camera_ack` request with a fresh ID,
+`target` set to the open request ID and the delivered `seq`. It has no reply.
+The integration retains only the most recent source frame during a pause.
+A `cancel` request targets the open ID. Disconnecting releases all streams.
+An unsuccessful `desktop_result` on the open ID ends the stream. On
+`stream_unavailable`, the tile can use still images. On `forbidden`, discard
+all frames. Each route negotiates capabilities independently.
+
+Starting in companion 0.0.11, a cancelled camera releases its request slot
+immediately. The replacement can wait up to six seconds for the outgoing
+reader to stop. At most two providers run at once. The Windows client
+allows 20 seconds for setup and 15 seconds between frames. A temporary
+capacity failure uses `busy`. The tile can show snapshots while it retries
+at intervals starting at 1.5 seconds and doubling up to 30 seconds.
+
+A pending PC publishing-policy update still blocks commands and telemetry.
+The authenticated, active Desktop peer can deliver its one-time readiness
+message, responses and frames during that interval. Camera acknowledgements
+may drain across this change if they are the only queued writes. If any
+other messages remain buffered, WHAT closes the socket to discard data from
+the previous policy. Changing the installation or pairing identity invalidates
+that channel. Companion 0.0.12 preserves the
+Desktop grant revision across a coordinator update of transport settings
+alone. A real grant change invalidates outstanding reads and queued actions
+even if the previous permissions are immediately restored.
+
 The catalogue `search` request can include `continuous: true` with the usual
 offset and limit. Integration 0.0.6 can reuse the ordered entity and registry
 IDs for a matching general search for up to 30 seconds. Offset zero starts a
@@ -18,13 +53,18 @@ fresh search. The server still checks identity, filters and sharing for rows it
 returns. Scrolling grants no access to an earlier state or permission. Older
 servers can ignore this hint.
 
+Starting with integration 0.0.12, a change to a result or filter that
+invalidates a continuous batch during collection or delivery can return
+`code: busy`. Retry the same offset. Only advance by the number of rows
+in a successful response, since the message size limit can shorten a batch.
+
 For a device card, `device_id` limits the results to shared entities belonging
 to one Home Assistant device. Use a 32-character lowercase hexadecimal device
 ID. A successful result includes the same ID as `device_filter`. The client
 discards missing or mismatched filters to avoid showing an unfiltered list
 from an older integration. Device searches do not reuse the scrolling index.
 
-For an `action` or `detail` request bound by entity name alone, WHAT can send
+For an `action`, `camera_open` or `detail` request bound by entity name alone, WHAT can send
 `expected_registry_id` alongside `binding`. This is the registry ID seen when
 the request was created. An empty string means the row had no registry entry.
 Home Assistant checks for a mismatch on arrival and rechecks the original
@@ -39,13 +79,23 @@ the two devices.
 
 When a widget changes its subscription, WHAT keeps accepting updates under the
 previous ID until Home Assistant acknowledges the replacement. It retries a
-timed-out subscription with backoff.
+timed-out subscription with backoff. When the last widget closes while a
+subscription is in flight, WHAT still sends an empty binding list to release
+the installation's listeners after the previous request is acknowledged.
 
 Large initial subscriptions span several frames. The first frame is a
 `desktop_result` and subsequent chunks are `desktop_states` with the same ID.
 The integration sends `snapshot_complete: true` on the last chunk, including
 single-frame replies. WHAT retains readings between chunks. Older integrations
 omit the marker and send an explicit unavailable row for revoked entities.
+
+Integration 0.0.12 adds `state_present: false` when a shared entity still
+exists in the registry but has no state in Home Assistant. A state such as
+`unknown` or `unavailable` can be present even with `available: false`.
+A failed lookup may echo the requested ID without a domain. WHAT excludes
+both absent states and failed lookups from visibility checks and entity
+filters. A fresh local sample from a verified PC binding supplies a state
+until that sample expires or the binding is revoked.
 
 For readings published by this paired PC, Home Assistant can return `local_pc`
 and `local_reading_id` after checking the entity registry and this PC's access.
@@ -296,7 +346,9 @@ Media transport actions share the `media` permission with the audio actions. Com
 
 WinRT exposes the write side only through a session manager, which is not safe to await on the UI thread, so the app runs each transport action through `helpers/WHAT.WindowsHelper.exe --guarded-media-command <action> [value]`. The helper acquires the current GlobalSystemMediaTransportControls session, writes one `R` byte to standard output, and only then does the app check the session lease, permission epoch and dispatch deadline; approval is a single `Y` byte. Without approval the helper exits without side effects. A missing or stale session fails with "The current media app did not provide a session". Only one Windows command runs at a time, so a second transport action is rejected rather than queued. Success means the WinRT call returned true, not that playback visibly changed: individual apps decide whether to honour a request even when the matching `win_media_can_*` reading is true (seek in particular), and the next snapshot or delta carries the resulting state, position and capability readings. Transport commands are never retried automatically.
 
-The `win_media_can_*` capability booleans are control metadata, not sensor values: they accompany `controls.values` whenever the media permission is on, regardless of each reading's per-sensor publishing scope, because Home Assistant needs them to decide which transport buttons to render. Other `win_media_*` control values copy sensor values and still honour explicit per-sensor publishing denials.
+Home Assistant uses the current session's eight boolean `win_media_can_*` flags in `controls.values` to decide which playback buttons to show. The supported suffixes are `play`, `pause`, `stop`, `next`, `previous`, `seek`, `shuffle` and `repeat`. A missing or false flag hides that feature.
+
+Media control values require both the PC's media permission and the installation's control permission. A reading with no saved route can supply the player on Local without a separate sensor entity. Each saved route applies to both the sensor and its control copy, including the eight flags. Off withholds both copies. Removing a flag does not revoke command permission. Album art is never included in `controls.values`.
 
 
 ## Connection Choices

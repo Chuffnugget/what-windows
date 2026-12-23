@@ -14,6 +14,7 @@ Rectangle {
     required property var board
     required property string installationId
     required property bool live
+    property bool prepareHistory: false
     property bool reviewRequired: false
     signal navigate(string path)
 
@@ -520,7 +521,8 @@ Rectangle {
             Layout.minimumWidth: 0
             Layout.preferredHeight: leaf.inlineWidget?.reviewing ? 208 : Cards.bodyHeight(leaf.mode, leaf.domain)
             visible: !!leaf.mode
-            active: !!leaf.mode && (leaf.live || leaf.retainInline)
+            active: !!leaf.mode && (leaf.live || leaf.retainInline || leaf.prepareHistory)
+            asynchronous: leaf.mode === "details/HistoryTile.qml" && !leaf.live
             clip: true
             sourceComponent: EntityWidget {
                 board: leaf.board
@@ -538,7 +540,8 @@ Rectangle {
                               reviewRequired: leaf.reviewRequired, attribute: leaf.inlineState ? leaf.attribute : ""},
                     gaugeMin: Number.isFinite(leaf.card.min) ? leaf.card.min : 0,
                     gaugeMax: Number.isFinite(leaf.card.max) ? leaf.card.max : 100,
-                    cameraFps: leaf.inlineEntity.startsWith("camera.") && leaf.card.camera_view === "live" ? 15 : undefined,
+                    cameraFps: leaf.inlineEntity.startsWith("camera.")
+                        ? (leaf.card.camera_view === "live" ? 24 : 1) : undefined,
                     decimals: leaf.card.precision, iconColor: String(leaf.accent)
                 })
             }

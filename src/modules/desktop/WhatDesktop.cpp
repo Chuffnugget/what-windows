@@ -14,6 +14,7 @@
 #include <QKeyEvent>
 #include <QQuickItem>
 #ifdef Q_OS_WIN
+#include "../haweb/DesktopPlacement.h"
 #include "../haweb/GlobalHotkey.h"
 #include <windows.h>
 #include <QtGui/qscreen_platform.h>
@@ -198,7 +199,8 @@ void WhatDesktop::refreshMonitors() {
 }
 
 void WhatDesktop::saveWindowGeometry() {
-    const auto bounds = window_->geometry();
+    const auto bounds = window_->visibility() == QWindow::Windowed ? window_->geometry() : normalBounds_;
+    if (!bounds.isValid()) return;
     settings_.setValue("modules/desktop/window_geometry",
                        QVariantList{bounds.x(), bounds.y(), bounds.width(), bounds.height()});
 }
@@ -363,12 +365,12 @@ bool WhatDesktop::showCanvas(bool asWindow, bool activate) {
         reportError(backend_->lastError());
     }
     const bool switchingToPinned = windowed_ && !asWindow;
-    if (switchingToPinned && window_->visibility() == QWindow::Windowed)
-        saveWindowGeometry();
+    if (switchingToPinned) saveWindowGeometry();
     windowed_ = asWindow;
     const auto bounds = savedWindowGeometry();
-    // Remove the native title bar before filling the monitor's work area.
-    if (!switchingToPinned) placeOnMonitor(true, bounds);
+    // On a mode change the old frame belongs to the other mode. Leave the
+    // geometry alone until the new window flags have taken effect.
+    if (!window_->handle()) placeOnMonitor(true, bounds);
     if (testing_) {
         window_->setFlags(asWindow ? Qt::WindowFlags(Qt::Tool | Qt::WindowTitleHint)
                                    : Qt::WindowFlags(Qt::Tool | Qt::FramelessWindowHint));
@@ -447,8 +449,8 @@ void WhatDesktop::shutdown() {
     ++canvasGeneration_;
     if (window_) {
         flush();
-        if (windowed_ && window_->visibility() != QWindow::Minimized)
-            saveWindowGeometry();
+        if (windowed_) saveWindowGeometry();
+        normalBounds_ = {};
         // Remove desktop hooks before hiding/destroying the native window.
         placement_.reset();
         window_->setPersistentSceneGraph(false);
@@ -489,13 +491,9 @@ void WhatDesktop::updateMainWindowGlow() {
         if (!mainWindow_->handle() || !window_->handle()) return;
         const auto main = reinterpret_cast<HWND>(mainWindow_->winId());
         const auto canvas = reinterpret_cast<HWND>(window_->winId());
-        auto sibling = GetWindow(canvas, GW_HWNDPREV);
-        // Both are top-level windows. Walk only the native z-order, not processes
-        // or window contents; inactive WHAT windows still illuminate the grid.
-        while (sibling && sibling != main) sibling = GetWindow(sibling, GW_HWNDPREV);
         RECT client{};
         POINT origin{};
-        if (sibling == main && GetClientRect(main, &client)
+        if (DesktopPlacement::isAbove(main, canvas) && GetClientRect(main, &client)
             && ClientToScreen(main, &origin) && ScreenToClient(canvas, &origin)) {
             // Both client rectangles are in native pixels, even on differently scaled monitors.
             const auto dpr = window_->devicePixelRatio();
@@ -510,6 +508,11 @@ void WhatDesktop::updateMainWindowGlow() {
 }
 bool WhatDesktop::eventFilter(QObject *watched, QEvent *event) {
     if (!window_ || watched != window_) return false;
+    // Keep the last normal client rectangle in memory. Saving a maximized
+    // frame would make the next open fill the screen with no restore size.
+    if (windowed_ && (event->type() == QEvent::Move || event->type() == QEvent::Resize)
+            && window_->visibility() == QWindow::Windowed)
+        normalBounds_ = window_->geometry();
     auto *board = window_->property("workspaceBoard").value<QObject *>();
     if (!board) return false;
     if (event->type() == QEvent::WindowDeactivate) board->setProperty("editModifier", false);
@@ -537,6 +540,14 @@ bool WhatDesktop::nativeEventFilter(const QByteArray &, void *message, qintptr *
         });
         return true;
     }
+    // A resize notification can still be queued when the next operation
+    // minimizes or maximizes the HWND. Qt still has the normal client bounds
+    // at the start of that transition.
+    if (event->message == WM_WINDOWPOSCHANGING && windowed_ && window_ && window_->handle()
+            && event->hwnd == reinterpret_cast<HWND>(window_->winId())
+            && window_->visibility() == QWindow::Windowed
+            && (IsZoomed(event->hwnd) || IsIconic(event->hwnd)))
+        normalBounds_ = window_->geometry();
     if (!window_ || !mainWindow_ || glowUpdateQueued_) return false;
     if (event->message != WM_WINDOWPOSCHANGED && event->message != WM_SHOWWINDOW && event->message != WM_DPICHANGED) return false;
     // Never ask for winId() from inside window creation messages: Qt may not

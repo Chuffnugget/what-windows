@@ -1,6 +1,7 @@
 #include "app/SettingsStore.h"
 #include "DesktopIconOptions.h"
 #include "SensorTrayManager.h"
+#include "SensorSearch.h"
 #include "TrayUi.h"
 #include <QJsonDocument>
 #include <QJsonArray>
@@ -127,10 +128,7 @@ QString SensorTrayManager::compact(const QVariantMap &reading) {
 }
 
 QString SensorTrayManager::moduleName(const QString &source) {
-    static const QMap<QString, QString> names{{"windows", "Windows"}, {"hwinfo", "HWiNFO"},
-        {"icue", "iCUE"}, {"nvidia", "NVIDIA"}, {"beacn", "BEACN"}, {"voicemeeter", "Voicemeeter"},
-        {"what", "WHAT"}, {"obs", "OBS Studio"}, {"network", "PC connectivity"}, {"coretemp", "Core Temp"}, {"flux", "f.lux"}, {"wallpaper", "Wallpaper Engine"}, {"custom", "Custom"}};
-    return names.value(source, source);
+    return SensorSearch::moduleName(source);
 }
 
 QString SensorTrayManager::tooltip(const QVariantMap &reading) {
@@ -259,10 +257,15 @@ QSet<QString> SensorTrayManager::pickerPreviewIds() const {
     return ids;
 }
 
-void SensorTrayManager::invalidatePickerCatalogue() {
+void SensorTrayManager::invalidatePickerCatalogue(const QSet<QString> &revoked) {
     readingsComplete = false;
     choices.clear();
     taskbar->setChoices({});
+    if (!revoked.isEmpty()) {
+        for (const auto &id : revoked)
+            readings.remove(id);
+        setReadingIndex(readings, false);
+    }
     if (pickerActive) {
         ++pickerGeneration;
         pickerPending = true;
@@ -284,9 +287,7 @@ QVariantList pickerRows(const QHash<QString, QVariantMap> &readings, const QStri
         if (group.isEmpty())
             group = "General";
         const auto label = SensorTrayManager::moduleName(source) + " / " + group + " / " + row["name"].toString();
-        const auto searchable = (source + " " + label).toLower();
-        if (std::any_of(words.cbegin(), words.cend(),
-                        [&](const QString &word) { return !searchable.contains(word); }))
+        if (!words.isEmpty() && !SensorSearch::matches(SensorSearch::textFor(row), row["id"].toString(), words))
             continue;
         groups[source][group].append(
             QVariantMap{{"id", row["id"]},

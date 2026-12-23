@@ -61,7 +61,7 @@ Item {
 
     // One page owns a set of nonvisual watches. No extra Item, subscription
     // bindings or Connections objects are needed for each invisible condition.
-    function schedule() { Qt.callLater(evaluatePage); }
+    function schedule() { Qt.callLater(evaluatePageRequested); }
     Connections {
         // A full plain page only needs one notification per delivery. Direct
         // row subscriptions still see each permission and identity change.
@@ -98,9 +98,13 @@ Item {
         waiting = missing;
         schedule();
     }
+    signal retryRequested()
+    onRetryRequested: retry()
     function retry() {
         if (owner && waiting.length) acquire(waiting);
     }
+    signal startRequested()
+    onStartRequested: start()
     function start() {
         if (!ready || owner || !bridge || !configured || !live || editing || paused) return;
         owner = bridge;
@@ -110,7 +114,7 @@ Item {
         if (!ready) return;
         release();
         invalidatePage();
-        Qt.callLater(start);
+        Qt.callLater(startRequested);
     }
     onBridgeChanged: restart()
     onConfiguredChanged: restart()
@@ -122,12 +126,14 @@ Item {
     // Evaluate the current page once after the batch. Keep only the decisions,
     // never an extra copy of a revoked reading or a previous home's rows.
     property var matches: []
-    readonly property real ruleWidth: viewport?.width ?? width
-    readonly property real ruleHeight: viewport?.height ?? height
+    readonly property real ruleWidth: viewport?.screenWidth ?? viewport?.width ?? width
+    readonly property real ruleHeight: viewport?.screenHeight ?? viewport?.height ?? height
     function invalidatePage() {
         if (matches.length) matches = [];
-        Qt.callLater(evaluatePage);
+        Qt.callLater(evaluatePageRequested);
     }
+    signal evaluatePageRequested()
+    onEvaluatePageRequested: evaluatePage()
     function evaluatePage() {
         if (!ready || !live || editing || paused) return;
         const next = literals && owner ? literalMatches() : ruleMatches();
@@ -153,8 +159,8 @@ Item {
     }
     onEntriesChanged: invalidatePage()
     onDependenciesChanged: restart()
-    onRuleWidthChanged: Qt.callLater(evaluatePage)
-    onRuleHeightChanged: Qt.callLater(evaluatePage)
+    onRuleWidthChanged: Qt.callLater(evaluatePageRequested)
+    onRuleHeightChanged: Qt.callLater(evaluatePageRequested)
     readonly property bool hasMatches: matches.some(Boolean)
     function accepts(index) {
         const entry = entries[index];
@@ -169,6 +175,8 @@ Item {
     function reset() { firstRow = 0; pageLimit = watchLimit; paused = false; }
     onSourceChanged: reset()
     onInstallationIdChanged: { restart(); reset(); }
+    signal yieldCapacityRequested(home: string)
+    onYieldCapacityRequested: home => yieldCapacity(home)
     function yieldCapacity(home = installationId) {
         if (home !== installationId) return;
         if (!live || editing || paused || !dependencies.length) return;
@@ -185,10 +193,10 @@ Item {
         target: filter.live && !filter.editing ? filter.bridge : null
         ignoreUnknownSignals: true
         function onWatchCapacityNeeded(installation) {
-            if (installation === filter.installationId) Qt.callLater(filter.yieldCapacity, installation);
+            if (installation === filter.installationId) Qt.callLater(filter.yieldCapacityRequested, installation);
         }
         function onWatchCapacityAvailable(installation) {
-            if (installation === filter.installationId && filter.waiting.length) Qt.callLater(filter.retry);
+            if (installation === filter.installationId && filter.waiting.length) Qt.callLater(filter.retryRequested);
         }
     }
 

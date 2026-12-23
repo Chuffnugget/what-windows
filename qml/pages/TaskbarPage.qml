@@ -1,8 +1,8 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import "../controls"
-import "../components"
 
 ColumnLayout {
     id: root
@@ -15,9 +15,10 @@ ColumnLayout {
     spacing: Theme.spaceM
     property bool active: visible
     property string expandedIcon: ""
+    onExpandedIconChanged: iconExpansion.targetItem = null
     property ExpansionScroll iconExpansion: ExpansionScroll {
         targetItem: null
-        expanded: targetItem !== null && targetItem.expanded
+        expanded: targetItem !== null && root.expandedIcon.length > 0
     }
 
     onActiveChanged: {
@@ -49,7 +50,7 @@ ColumnLayout {
     Label {
         textFormat: Text.PlainText
         visible: text.length > 0
-        text: manager.error || manager.appIcons.error
+        text: root.manager.error || root.manager.appIcons.error
         color: Theme.error
         Layout.fillWidth: true
         Layout.rightMargin: Theme.scrollGutter
@@ -82,7 +83,7 @@ ColumnLayout {
             ToolTip.text: "Choose sensor readings to show as extra icons beside the Windows clock. Home Assistant sharing is not required."
             text: "Add System Tray…"
             objectName: "addTraySensor"
-            enabled: manager.entries.length < 65
+            enabled: root.manager.entries.length < 65
 
             onClicked: {
                 picker.mode = "tray";
@@ -94,7 +95,7 @@ ColumnLayout {
             ToolTip.text: "Choose readings to show as separate Windows taskbar icons. They stay active while WHAT is running."
             text: "Add App Icon…"
             objectName: "addAppIcon"
-            enabled: manager.appIcons.entries.length < 33
+            enabled: root.manager.appIcons.entries.length < 33
 
             onClicked: {
                 picker.mode = "app";
@@ -132,288 +133,10 @@ ColumnLayout {
         wrapMode: Text.WordWrap
     }
 
-    GlassDialog {
+    TraySensorPicker {
         id: picker
         backdropSource: root.backdropSource
-
-        objectName: "traySensorPicker"
-        anchors.centerIn: parent
-        width: Math.min(820, parent.width - 48)
-        height: Math.min(650, parent.height - 48)
-        modal: true
-        title: {
-            if (mode === "tray")
-                return "Add System Tray Icons";
-            if (mode === "app")
-                return "Add App Icons";
-            return "Choose Icon Reading";
-        }
-
-        property string mode: "tray"
-        property string targetId: "main"
-        property bool targetApp: true
-        readonly property int spaces: {
-            if (mode === "tray")
-                return 65 - manager.entries.length;
-            if (mode === "app")
-                return 33 - manager.appIcons.entries.length;
-            return 1;
-        }
-
-        property var selected: ({})
-        property var initialReading: ({})
-        property string selectionError: ""
-        onSelectedChanged: selectionError = ""
-        property var collapsed: ({})
-        readonly property int selectedCount: Object.keys(selected).length
-
-        // The manager searches off the GUI thread and publishes the picker model.
-        function refresh() {
-            manager.searchPicker(search.text, collapsed);
-        }
-
-        onAboutToShow: {
-            selectionError = "";
-            selected = ({});
-            const id = initialReading.id;
-            if (id && spaces > 0 && !(mode === "tray" && manager.entries.some(entry => entry.id === id)))
-                selected = { [id]: true };
-            search.text = initialReading.name || "";
-            // Consume the shortcut selection so a later normal open starts unfiltered.
-            initialReading = ({});
-            refresh();
-        }
-
-        onOpened: search.forceActiveFocus()
-
-        onClosed: {
-            debounce.stop();
-            manager.closePicker();
-        }
-
-        contentItem: ColumnLayout {
-            spacing: Theme.spaceM
-
-            InputField {
-                id: search
-
-                objectName: "traySensorSearch"
-                Layout.fillWidth: true
-                placeholderText: "Search sensors, devices or modules…"
-                color: Theme.ink
-                selectByMouse: true
-
-                onTextChanged: if (picker.opened)
-                    debounce.restart()
-            }
-
-            Timer {
-                id: debounce
-
-                interval: 180
-                onTriggered: picker.refresh()
-            }
-
-            Label {
-                textFormat: Text.PlainText
-                text: picker.mode === "edit"
-                    ? "Choose one reading for this icon. Sharing with Home Assistant is not required."
-                    : "Select several sensors to add them together. Sharing with Home Assistant is not required."
-                color: Theme.muted
-                Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-            }
-
-            ListView {
-                id: tree
-
-                objectName: "traySensorResults"
-                Layout.fillWidth: true
-                Layout.fillHeight: true
-                clip: true
-                model: manager.pickerModel
-                readonly property int firstPreview: Math.max(0, Math.floor((contentY - originY) / 42))
-                readonly property int previewCount: Math.ceil(height / 42) + 1
-                onFirstPreviewChanged: if (root.manager) root.manager.setPickerViewport(firstPreview, previewCount)
-                onPreviewCountChanged: if (root.manager) root.manager.setPickerViewport(firstPreview, previewCount)
-                Component.onCompleted: manager.setPickerViewport(firstPreview, previewCount)
-                reuseItems: true
-                boundsBehavior: Flickable.StopAtBounds
-                property FastWheel mouseWheel: FastWheel {
-                    parent: tree
-                    flick: tree
-                }
-                enabled: !manager.pickerBusy
-
-                ScrollBar.vertical: WideScrollBar {}
-
-                delegate: ItemDelegate {
-                    id: sensorRow
-
-                    required property var modelData
-                    width: tree.width - Theme.scrollGutter
-                    height: 42
-                    visible: !manager.pickerBusy
-                    property bool added: picker.mode === "tray"
-                        && !modelData.header
-                        && manager.entries.some(e => e.id === modelData.id)
-
-                    onClicked: {
-                        if (modelData.header) {
-                            let c = Object.assign({}, picker.collapsed);
-                            c[modelData.key] = !c[modelData.key];
-                            picker.collapsed = c;
-                            picker.refresh();
-                        } else if (!added) {
-                            let chosen = Object.assign({}, picker.selected);
-                            if (chosen[modelData.id])
-                                delete chosen[modelData.id];
-                            else if (picker.mode === "edit") {
-                                chosen = ({});
-                                chosen[modelData.id] = true;
-                            } else if (picker.selectedCount < picker.spaces)
-                                chosen[modelData.id] = true;
-                            picker.selected = chosen;
-                        }
-                    }
-
-                    background: Rectangle {
-                        color: sensorRow.hovered ? Theme.hover : sensorRow.modelData.header ? Theme.surface : "transparent"
-                    }
-
-                    contentItem: RowLayout {
-                        spacing: Theme.spaceM
-
-                        Item {
-                            Layout.preferredWidth: sensorRow.modelData.depth * 18
-                        }
-
-                        Item {
-                            Layout.preferredWidth: 22
-                            Layout.preferredHeight: 22
-
-                            Image {
-                                anchors.centerIn: parent
-                                visible: sensorRow.modelData.header
-                                source: "qrc:/assets/chevron.svg"
-                                sourceSize.width: 16
-                                sourceSize.height: 16
-                                rotation: !search.text && picker.collapsed[sensorRow.modelData.key] ? -90 : 0
-                            }
-
-                            Rectangle {
-                                anchors.centerIn: parent
-                                visible: !sensorRow.modelData.header
-                                width: 20
-                                height: 20
-
-                                color: Theme.field
-                                border.color: Theme.outlineStrong
-
-                                Rectangle {
-                                    anchors.centerIn: parent
-                                    width: 10
-                                    height: 10
-
-                                    // Rows that are already icons are greyed out, so they don't read
-                                    // as part of the "selected" count in the footer.
-                                    color: sensorRow.added ? Theme.muted : Theme.accent
-                                    visible: sensorRow.added || !!picker.selected[sensorRow.modelData.id]
-                                }
-                            }
-                        }
-
-                        Label {
-                            textFormat: Text.PlainText
-                            text: sensorRow.modelData.name
-                            color: sensorRow.added ? Theme.muted : Theme.ink
-                            font.weight: sensorRow.modelData.header ? Font.DemiBold : Font.Normal
-                            Layout.fillWidth: true
-                            elide: Text.ElideRight
-                        }
-
-                        Label {
-                            textFormat: Text.PlainText
-                            text: sensorRow.modelData.header
-                                ? ""
-                                : sensorRow.added
-                                ? "Already added"
-                                : (manager.pickerPreviews[sensorRow.modelData.id] ?? sensorRow.modelData.reading)
-                            color: Theme.muted
-                            Layout.maximumWidth: 190
-                            elide: Text.ElideRight
-                        }
-                    }
-
-                    ToolTip.visible: hovered && !modelData.header
-                    ToolTip.text: modelData.label || modelData.name
-                }
-
-                Label {
-                    textFormat: Text.PlainText
-                    anchors.centerIn: parent
-                    visible: tree.count === 0 || manager.pickerBusy
-                    text: manager.pickerBusy ? "Loading sensors…" : "No matching sensors"
-                    color: Theme.muted
-                }
-            }
-
-            RowLayout {
-                Label {
-                    textFormat: Text.PlainText
-                    text: picker.selectionError || (picker.selectedCount + " selected · " + picker.spaces + " spaces available")
-                    color: picker.selectionError ? Theme.warning : Theme.muted
-                    wrapMode: Text.WordWrap
-                    Layout.fillWidth: true
-                }
-
-                ActionButton {
-                    ToolTip.text: "Create an additional taskbar icon from an image on your PC instead of a sensor reading."
-                    visible: picker.mode === "app"
-                    text: "Use Custom Image…"
-
-                    onClicked: {
-                        manager.appIcons.addCustom();
-                        picker.close();
-                    }
-                }
-
-                ActionButton {
-                    ToolTip.text: "Close this dialog without confirming the pending action."
-                    text: "Cancel"
-                    onClicked: picker.close()
-                }
-
-                ActionButton {
-                    ToolTip.text: "Add the selected readings to Windows icons, or use the chosen reading for the icon being edited. Home Assistant sharing is unchanged."
-                    objectName: "confirmTraySensors"
-                    primary: true
-                    text: picker.mode === "edit" ? "Use Selected Sensor" : "Add Selected"
-                    enabled: picker.selectedCount > 0 && picker.selectedCount <= picker.spaces && !manager.pickerBusy
-
-                    onClicked: {
-                        const ids = Object.keys(picker.selected);
-                        const valid = ids.filter(id => manager.hasIconReading(id));
-                        if (valid.length !== ids.length) {
-                            const remaining = {};
-                            for (const id of valid)
-                                remaining[id] = true;
-                            picker.selected = remaining;
-                            picker.selectionError = "A reading was removed. Check your selection.";
-                            return;
-                        }
-                        if (picker.mode === "tray")
-                            manager.addSelected(ids);
-                        else if (picker.mode === "app")
-                            manager.appIcons.addSelected(ids);
-                        else
-                            (picker.targetApp ? manager.appIcons : manager).setSensor(picker.targetId, ids[0]);
-
-                        picker.close();
-                    }
-                }
-            }
-        }
+        manager: root.manager
     }
 
     DragScrollView {
@@ -754,7 +477,7 @@ ColumnLayout {
 
     Label {
         textFormat: Text.PlainText
-        text: (manager.entries.length - 1) + " / 64 extra system tray icons · " + (manager.appIcons.entries.length - 1) + " / 32 extra app icons. Icons run while WHAT is open. Sensor icons open this page; Desktop shortcuts use their configured click action. Remove an icon here to stop it. Windows may put system tray icons in the tray overflow."
+        text: (root.manager.entries.length - 1) + " / 64 extra system tray icons · " + (root.manager.appIcons.entries.length - 1) + " / 32 extra app icons. Icons run while WHAT is open. Sensor icons open this page; Desktop shortcuts use their configured click action. Remove an icon here to stop it. Windows may put system tray icons in the tray overflow."
         color: Theme.muted
         Layout.fillWidth: true
         wrapMode: Text.WordWrap

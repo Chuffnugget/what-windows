@@ -105,6 +105,8 @@ ColumnLayout {
         queueSearch();
     }
 
+    signal fetchAheadRequested()
+    onFetchAheadRequested: fetchAhead()
     function fetchAhead() {
         if (visible && online && more && !busy && !errorMessage && results.height > 0
                 && results.contentY - results.originY + results.height + 6 * 48 >= loaded * 48)
@@ -163,7 +165,7 @@ ColumnLayout {
             debounce.stop();
             cancelPending();
         } else if (offset === 0) queueSearch();
-        else Qt.callLater(fetchAhead);
+        else Qt.callLater(fetchAheadRequested);
     }
     Component.onCompleted: {
         completed = true;
@@ -228,7 +230,7 @@ ColumnLayout {
                 results.currentIndex = picker.loaded ? 0 : -1;
                 results.positionViewAtBeginning();
             }
-            Qt.callLater(picker.fetchAhead);
+            Qt.callLater(picker.fetchAheadRequested);
         }
     }
 
@@ -375,8 +377,8 @@ ColumnLayout {
         boundsBehavior: Flickable.StopAtBounds
         model: rowModel
         cacheBuffer: 4 * 48
-        onContentYChanged: if (picker.more && !picker.busy) Qt.callLater(picker.fetchAhead)
-        onHeightChanged: Qt.callLater(picker.fetchAhead)
+        onContentYChanged: if (picker.more && !picker.busy) Qt.callLater(picker.fetchAheadRequested)
+        onHeightChanged: Qt.callLater(picker.fetchAheadRequested)
         reuseItems: true
         keyNavigationEnabled: true
         highlightMoveDuration: 0

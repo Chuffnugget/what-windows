@@ -8,15 +8,26 @@ DetailView {
     property bool showReading: true
     kind: "history"
     readonly property var history: makeSeries(detailData.points || [])
-    readonly property double windowEnd: Date.parse(detailData.end || "") || Date.now()
-    readonly property double windowStart: Date.parse(detailData.start || "") || windowEnd - 3600000
+    readonly property double windowEnd: timestamp(detailData.end, Date.now())
+    readonly property double windowStart: timestamp(detailData.start, windowEnd - 3600000)
+    // A new chart has no dates until its first reply. Qt's fallback parser
+    // for an empty string can stall a frame when several charts scroll in.
+    function timestamp(value, fallback = NaN) {
+        if (!value) return fallback;
+        const time = Date.parse(value);
+        return Number.isFinite(time) ? time : fallback;
+    }
     function makeSeries(records) {
         const segments = [], extents = new Map();
         let series = null;
         for (const p of records) {
-            const x = Date.parse(p.time);
+            const x = timestamp(p?.time);
+            if (!Number.isFinite(x)) {
+                series = null;
+                continue;
+            }
             const raw = typeof p.value === "string" && p.value.trim() ? Number(p.value) : p.value;
-            if (!Number.isFinite(x) || !Number.isFinite(raw)) {
+            if (!Number.isFinite(raw)) {
                 series = null;
                 continue;
             }

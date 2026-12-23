@@ -20,7 +20,7 @@ Rectangle {
     required property bool canRun
     property bool expanded: false
     required property double now
-    readonly property double lastRun: Date.parse(command.last_attempt || "")
+    readonly property double lastRun: command.last_attempt ? Date.parse(command.last_attempt) : NaN
     readonly property string runAge: {
         if (command.running)
             return "Now";
