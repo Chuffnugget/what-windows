@@ -138,8 +138,13 @@ public:
         if (present.size() != values.size())
             values.removeIf([&](auto it) { return !present.contains(it.key()); });
         // Media controls carry copies of sensor values; explicit per-sensor denials also apply there.
+        // The win_media_can_* capability flags are control metadata, not sensor values: the Home
+        // Assistant media panel needs them to offer transport buttons, so they always accompany
+        // the controls frame while the media permission is on.
         auto controls = frame["controls"].toObject(), controlValues = controls["values"].toObject();
         for (const auto &id : controlValues.keys()) {
+            if (id.startsWith("win_media_can_"))
+                continue;
             const auto policy = policies[id].toObject();
             if (!(policy["scope"].toInt(1) & (cloud ? 2 : 1))) {
                 controlValues.remove(id);

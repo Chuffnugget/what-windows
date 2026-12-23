@@ -290,6 +290,14 @@ Optional `controls.notifications_enabled` boolean advertises the separate PC-sid
 
 Optional controls.input_enabled is a boolean (absent means unsupported/disabled). The existing permissions object retains its original keys. Command action keyboard accepts exactly one of keys (1-6 supported unique key names) or text (1-1024 UTF-16 units). Command action mouse accepts integer physical desktop x/y, optional button (none/left/right/middle), and optional clicks (1/2, only with a button). Both require the independent input permission. Standard command replies and session cancellation apply; never retry automatically.
 
+## Windows media transport commands
+
+Media transport actions share the `media` permission with the audio actions. Commands `play`, `pause`, `stop`, `next` and `previous` require an empty args object. `seek` takes `value` in seconds (0 to 604800), `shuffle` takes a boolean `value`, and `repeat` takes `value` `off`, `one` or `all`. Unknown fields, wrong types and out-of-range values are rejected before dispatch.
+
+WinRT exposes the write side only through a session manager, which is not safe to await on the UI thread, so the app runs each transport action through `helpers/WHAT.WindowsHelper.exe --guarded-media-command <action> [value]`. The helper acquires the current GlobalSystemMediaTransportControls session, writes one `R` byte to standard output, and only then does the app check the session lease, permission epoch and dispatch deadline; approval is a single `Y` byte. Without approval the helper exits without side effects. A missing or stale session fails with "The current media app did not provide a session". Only one Windows command runs at a time, so a second transport action is rejected rather than queued. Success means the WinRT call returned true, not that playback visibly changed: individual apps decide whether to honour a request even when the matching `win_media_can_*` reading is true (seek in particular), and the next snapshot or delta carries the resulting state, position and capability readings. Transport commands are never retried automatically.
+
+The `win_media_can_*` capability booleans are control metadata, not sensor values: they accompany `controls.values` whenever the media permission is on, regardless of each reading's per-sensor publishing scope, because Home Assistant needs them to decide which transport buttons to render. Other `win_media_*` control values copy sensor values and still honour explicit per-sensor publishing denials.
+
 
 ## Connection Choices
 
