@@ -1,6 +1,7 @@
 #include "Controller.h"
 #include "AppRuntime.h"
 #include "Architecture.h"
+#include "InstallationConfig.h"
 #include <QCoreApplication>
 #include <QApplication>
 #include <QPalette>
@@ -162,6 +163,16 @@ void Controller::initialiseWizard() {
 QVariantMap Controller::wizardState() const {
     return {{"firstRun",firstRunWizard},{"available",wizardFeatures},{"pending",newWizardFeatures},
             {"showOnLaunch",firstRunWizard || !newWizardFeatures.isEmpty()}};
+}
+
+QVariantMap Controller::wizardReviewInfo() const {
+    // Read the latest settings and listener state on each review refresh.
+    // The regular UI cache can still predate a save or a transport change.
+    auto snapshot = info();
+    auto homes = installations();
+    InstallationConfig::labelHomes(homes);
+    snapshot["homes"] = homes;
+    return snapshot;
 }
 
 void Controller::finishWizard() {

@@ -74,10 +74,7 @@ Item {
         ? (actionRow.actions || []).filter(action => ["light.turn_on", "light.turn_off", "light.toggle", "light.set_effect"].includes(action.id)) : []
     readonly property var value: Bindings.attributeValue(displayRow, sourceBinding)
     readonly property string valueText: {
-        const digits = widgetSettings.decimals;
-        const numeric = Presentation.validNumber(value);
-        const reading = numeric && Number.isInteger(digits) && digits >= 0 && digits <= 6
-            ? Number(value).toLocaleString(Qt.locale(), "f", digits) : Bindings.readable(value);
+        const reading = Bindings.readable(value, widgetSettings.decimals, displayRow);
         return reading + (displayRow.unit && !sourceBinding.attribute ? " " + displayRow.unit : "");
     }
     readonly property bool hasReading: (displayFeed.online || displayRow.local === true) && displayRow.available !== false

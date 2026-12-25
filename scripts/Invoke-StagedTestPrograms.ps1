@@ -37,7 +37,19 @@ try {
         $env:QT_QUICK_BACKEND = if ($name -eq 'desktop_grid_tests') { $null } else { 'software' }
         Invoke-QtTests "$tests/$name.exe" "$logs/$name.txt" @('-platform', 'offscreen')
     }
-    Invoke-QtTests "$tests/desktop_module_tests.exe" "$logs/desktop-module-native.txt" @('-platform', 'windows', 'nativeDesktopFocusAndTaskbar', 'nativeDesktopOpenStaysPinned', 'nativeDesktopShortcut')
+    $nativeCases = @('startupPreservesAnExplicitWindowChoice', 'nativeDesktopQueuedShortcutCancellation',
+                     'nativeDesktopFocusAndTaskbar', 'nativeDesktopOpenStaysPinned', 'nativeDesktopShortcut')
+    $nativeLog = "$logs/desktop-module-native.txt"
+    Invoke-QtTests "$tests/desktop_module_tests.exe" $nativeLog (@('-platform', 'windows') + $nativeCases)
+    # Qt exits successfully for skipped cases. Check each data row against the native run.
+    $passed = @(foreach ($line in Get-Content -LiteralPath $nativeLog) {
+        if ($line -cmatch '^PASS\s+:\s+(.+)$') { $Matches[1] }
+    })
+    foreach ($line in Get-Content -LiteralPath "$logs/desktop_module_tests.txt") {
+        if ($line -cmatch '^SKIP\s+:\s+(.+\)) Requires the native Windows platform$' -and $Matches[1] -cnotin $passed) {
+            throw "Missing native Windows test result for $($Matches[1])."
+        }
+    }
     $env:QT_QUICK_BACKEND = $oldQuickBackend
     # The contract harness needs the configured Windows Python on PATH.
     $env:PATH = "$runtime;$oldPath"

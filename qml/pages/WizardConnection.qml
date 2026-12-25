@@ -3,6 +3,8 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import "../controls"
+import "../components"
+import "../components/InstallationSettings.js" as InstallationSettings
 
 ColumnLayout {
     id: connection
@@ -15,11 +17,7 @@ ColumnLayout {
     property string savedConfig: ""
     property string originalFields: ""
     readonly property bool dirty: loaded && (password.length > 0 || formStamp() !== originalFields)
-    property var savedBroker: null
-    readonly property bool keepsPassword: !!savedBroker
-        && brokerHost.text.trim().toLowerCase() === savedBroker.host.toLowerCase()
-        && port.value === savedBroker.port && tls.checked === savedBroker.tls
-        && username.text === savedBroker.username
+    readonly property string brokerPassword: password.text
     property bool saving: false
     // API routing and the broker's data scope are independent. In particular,
     // switching protocols must not reclassify a saved broker.
@@ -57,13 +55,17 @@ ColumnLayout {
     function syncHome() {
         const id = installationId || selectedId;
         const row = homes.find(home => home.id === id);
-        if (JSON.stringify(row || {}) !== savedConfig) {
+        if (InstallationSettings.key(row || {}) !== savedConfig) {
             if (dirty) {
                 stale = true;
                 error = qsTr("The saved home changed while you were editing. Reload its settings before saving.");
             } else {
                 restore(id);
             }
+        } else if (stale) {
+            // A rollback restored the original settings. Keep the draft intact.
+            stale = false;
+            error = "";
         }
         // ComboBox may reset its index when the model is replaced.
         Qt.callLater(syncIndex);
@@ -92,7 +94,6 @@ ColumnLayout {
         localTls = broker.tls !== false;
         username.text = broker.username || "";
         password.clear();
-        savedBroker = row.hasPassword && broker.host ? broker : null;
         ca.text = broker.ca || "";
         certificate.text = broker.certificate || "";
         key.text = broker.key || "";
@@ -100,9 +101,24 @@ ColumnLayout {
         error = "";
         routeConsent.checked = false;
         stale = false;
-        savedConfig = JSON.stringify(row);
+        savedConfig = InstallationSettings.key(row);
         originalFields = formStamp();
         if (selectedId !== installationId) homeSelected(selectedId);
+    }
+
+    function connectionValues() {
+        const previous = homes.find(home => home.id === selectedId);
+        return {
+            id: selectedId, name: homeName.text.trim(),
+            type: mqtt ? "mqtt" : "api", enabled: active.checked, controls: controls.checked,
+            allowLan: mqtt ? previous?.allowLan !== false : route.currentIndex !== 1,
+            url: mqtt ? previous?.url || "" : cloud ? address.text.trim() : "",
+            mqtt: mqtt ? {
+                host: brokerHost.text.trim(), port: port.value, scope: cloud ? "cloud" : "local",
+                tls: cloud || tls.checked, username: username.text, ca: ca.text.trim(),
+                certificate: certificate.text.trim(), key: key.text.trim()
+            } : previous?.mqtt || {}
+        };
     }
 
     function save() {
@@ -123,17 +139,7 @@ ColumnLayout {
             return false;
         }
         const previous = homes.find(home => home.id === selectedId);
-        const value = {
-            id: selectedId, name: homeName.text.trim(),
-            type: mqtt ? "mqtt" : "api", enabled: active.checked, controls: controls.checked,
-            allowLan: mqtt ? previous?.allowLan !== false : route.currentIndex !== 1,
-            url: mqtt ? previous?.url || "" : cloud ? address.text.trim() : "",
-            mqtt: mqtt ? {
-                host: brokerHost.text.trim(), port: port.value, scope: cloud ? "cloud" : "local",
-                tls: cloud || tls.checked, username: username.text, ca: ca.text.trim(),
-                certificate: certificate.text.trim(), key: key.text.trim()
-            } : previous?.mqtt || {}
-        };
+        const value = connectionValues();
         const start = startOnSave;
         // Reviewing an existing connection must not reapply the transport.
         if (previous && !controller.wizardState.firstRun && !dirty) {
@@ -304,7 +310,7 @@ ColumnLayout {
             echoMode: TextInput.Password
             maximumLength: 4096
             Layout.fillWidth: true
-            placeholderText: connection.keepsPassword ? qsTr("Password saved · leave blank to keep it") : qsTr("MQTT password")
+            placeholderText: mqttTest.keepsPassword ? qsTr("Password saved · leave blank to keep it") : qsTr("MQTT password")
             Accessible.name: "MQTT password"
         }
         OptionCheckBox {
@@ -340,6 +346,33 @@ ColumnLayout {
             placeholderText: "Private key path"
             Accessible.name: placeholderText
         }
+    }
+    ConnectionTest {
+        objectName: "wizardLanTest"
+        Layout.fillWidth: true
+        visible: !connection.mqtt && connection.routeIndex !== 1
+        controller: connection.controller
+        route: "lan"
+        configuration: ({port: controller.info.configuredPort})
+    }
+    ConnectionTest {
+        objectName: "wizardCloudTest"
+        Layout.fillWidth: true
+        visible: !connection.mqtt && connection.cloud
+        controller: connection.controller
+        route: "cloud"
+        configuration: ({url: address.text})
+    }
+    ConnectionTest {
+        id: mqttTest
+        objectName: "wizardMqttTest"
+        enabled: !connection.stale
+        Layout.fillWidth: true
+        visible: connection.mqtt
+        controller: connection.controller
+        route: "mqtt"
+        configuration: connection.connectionValues()
+        password: connection.brokerPassword
     }
     OptionCheckBox { id: active; objectName: "wizardEnabled"; text: "Enable this connection" }
     OptionCheckBox {

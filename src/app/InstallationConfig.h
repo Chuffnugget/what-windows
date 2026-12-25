@@ -45,6 +45,16 @@ inline bool sameBrokerAccount(const QJsonObject &first, const QJsonObject &secon
            first["username"] == second["username"];
 }
 
+inline QString validateBrokerPassword(const QString &password, bool clearPassword) {
+    if (clearPassword && !password.isEmpty())
+        return "Choose either a new MQTT password or Clear Saved Password.";
+    if (password.size() > 4096)
+        return "The MQTT password is too long.";
+    if (password.contains(QChar::Null))
+        return "Invalid MQTT password.";
+    return {};
+}
+
 inline QString validate(const QJsonObject &value) {
     static const QRegularExpression identifier("^[a-f0-9]{32}$");
     const auto id = value["id"].toString();
@@ -85,7 +95,7 @@ inline QString validate(const QJsonObject &value) {
         if (!mqtt[key].isString() || mqtt[key].toString().size() > 32767 ||
             mqtt[key].toString().contains(QChar(0)))
             return "Invalid MQTT username or certificate path.";
-    if (mqtt["certificate"].toString().isEmpty() != mqtt["key"].toString().isEmpty())
+    if (mqtt["tls"].toBool() && mqtt["certificate"].toString().isEmpty() != mqtt["key"].toString().isEmpty())
         return "Provide both the MQTT client certificate and its private key.";
     return {};
 }

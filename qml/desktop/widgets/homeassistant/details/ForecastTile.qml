@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import ".."
+import "../Bindings.js" as Bindings
 import "../../../controls"
 
 DetailView {
@@ -37,7 +38,7 @@ DetailView {
         }
         ReadingLabel {
             Layout.fillWidth: true
-            text: weather.attrs.temperature != null ? String(weather.attrs.temperature) + weather.unit : weather.conditionName(weather.tile?.valueText)
+            text: weather.attrs.temperature != null ? Bindings.readable(weather.attrs.temperature, weather.tile?.widgetSettings?.decimals) + weather.unit : weather.conditionName(weather.tile?.valueText)
         }
         PanelLabel {
             visible: weather.attrs.temperature != null
@@ -72,7 +73,12 @@ DetailView {
                 iconLibrary: weather.tile?.iconLibrary ?? null
             }
             PanelLabel { Layout.fillWidth: true; maximumLineCount: 1; elide: Text.ElideRight; text: weather.conditionName(day.modelData.condition) }
-            PanelLabel { text: day.modelData.temperature == null ? "—" : String(day.modelData.temperature) + weather.unit; color: Theme.ink; font.weight: Font.DemiBold }
+            PanelLabel {
+                text: day.modelData.temperature == null ? "—"
+                    : Bindings.readable(day.modelData.temperature, weather.tile?.widgetSettings?.decimals) + weather.unit
+                color: Theme.ink
+                font.weight: Font.DemiBold
+            }
         }
         PanelLabel { visible: weather.ready && !weather.pending && !weather.message && !list.count; text: qsTr("No forecast available") }
     }

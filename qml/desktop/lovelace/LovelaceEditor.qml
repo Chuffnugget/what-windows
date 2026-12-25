@@ -93,8 +93,6 @@ GridPopup {
             for (let n = 2; names.includes(suggestion.toLowerCase()); ++n) suggestion = base + " " + n;
             nameInput.text = suggestion;
         }
-        if (!isDashboard && mode === "import" && board.isDashboard)
-            error = qsTr("To add a card to the current dashboard, close this dialog and use + in the sidebar.");
         return !error;
     }
     function showForm() {

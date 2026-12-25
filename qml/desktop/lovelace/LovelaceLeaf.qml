@@ -542,7 +542,7 @@ Rectangle {
                     gaugeMax: Number.isFinite(leaf.card.max) ? leaf.card.max : 100,
                     cameraFps: leaf.inlineEntity.startsWith("camera.")
                         ? (leaf.card.camera_view === "live" ? 24 : 1) : undefined,
-                    decimals: leaf.card.precision, iconColor: String(leaf.accent)
+                    decimals: leaf.card.precision ?? leaf.card.decimals, iconColor: String(leaf.accent)
                 })
             }
         }

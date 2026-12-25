@@ -43,6 +43,9 @@ hotkey, select **Clear** and then **Apply**.
 - Right-click the canvas or use **+** to add a widget. Expand a category to
   browse its widgets, or type a widget or category name to reveal matches
   across the list. Clearing the search restores the categories you had open.
+  Near an edge, WHAT moves the new widget inward and leaves room for the
+  inspector. When the drop point is occupied, WHAT looks for a nearby gap
+  in the visible grid before panning or zooming out.
 - Use **Edit / Done** in the right panel to unlock or lock the layout. Profiles
   always open in Use mode. Hold Control for temporary editing; typing in a text
   field does not unlock the layout.
@@ -86,7 +89,7 @@ hotkey, select **Clear** and then **Apply**.
 | Shift+vertical wheel | Pan horizontally |
 | Ctrl+wheel | Zoom |
 | Ctrl+Shift+A | Add a widget |
-| Ctrl+0 | Fit a freeform board or return to the top of the current dashboard page at the default zoom |
+| Ctrl+0 | Fit a freeform board or reset the current dashboard page and bring added widgets into view |
 | Ctrl+I | Toggle the widget inspector on a freeform board or edit the full YAML on an imported dashboard |
 | Escape | Cancel link selection or return a raised canvas to the desktop |
 
@@ -95,18 +98,26 @@ hotkey, select **Clear** and then **Apply**.
 **Add widget in fullscreen** on the Desktop sidebar opens the gallery.
 Pick a category or search for a widget. Choose **Home Assistant entity** to
 browse a paired home. Select **Edit selected widget** to see an existing
-widget alongside its settings. **Done** returns to the board. The original
-**+** and side panel remain available.
+widget alongside its settings. **Done** returns to the board. The first
+**+** opens the compact picker and the side inspector. The second opens
+fullscreen. Both work on freeform grids and imported dashboards. Press
+**Ctrl+I** to reopen the side inspector.
 
 ### Drop a document on the grid
 
-Drag a file from Explorer onto a freeform board. A viewer appears at the drop
-position, taking account of zoom and pan. Drag or resize it in Edit mode. The
-viewer remembers its page, zoom and text mode in the profile. Removing it leaves the file
-untouched. Use **Replace document** if the file moves.
+Drag a file from Explorer onto a freeform board or an imported Home Assistant
+dashboard. On a dashboard, WHAT saves the viewer separately from the Lovelace
+YAML in the same profile. WHAT places viewers near the drop point and moves
+them inward at the edges of the screen. If you drop several files together,
+WHAT arranges them in rows and adjusts the view when needed. Press **Ctrl+0**
+to find viewers that are off screen. Drag or resize a viewer in Edit mode.
+It remembers its page, zoom and text mode in the profile. Removing it leaves
+the file untouched. Use **Replace document** if the file moves.
 
 | File | Preview |
 | --- | --- |
+| PNG, JPEG, BMP and WebP | Image preview with zoom. Large photos are scaled down to fit 2048 × 2048. |
+| GIF | Animated playback while the viewer is active. Files up to 16 MiB are supported, subject to a decoded frame memory limit. |
 | PDF | One page at a time using Windows PDF rendering |
 | DOCX and PPTX | Simplified formatted text and embedded images, slide navigation and a text view |
 | XLSX | A text preview of each worksheet. Blank cells keep their column positions and gaps of up to 32 blank rows keep their spacing. Larger gaps show a count. |
@@ -190,11 +201,11 @@ views:
 
 **Move around a dashboard.** WHAT places the visible Home Assistant views side by side on the Desktop grid in their original order. A wide gap separates each page. On a two-page dashboard, each page links directly to the other by name. On larger dashboards use the arrows to move to a neighbour, or choose **Jump to page** to go straight to any listed page. The links travel with the page and work on existing imports. They leave the saved YAML untouched.
 
-Use Shift+wheel to move sideways, or pan with a touchpad, middle-drag or Shift-drag. Ctrl+wheel zooms around the pointer. **Ctrl+0** returns to the top of the current page at your default zoom. Lists inside cards and the YAML editor still scroll independently.
+Use Shift+wheel to move sideways, or pan with a touchpad, middle-drag or Shift-drag. Ctrl+wheel zooms around the pointer. **Ctrl+0** returns to the top of the current page at your default zoom, then pans or zooms out if needed to show widgets you added to the dashboard. Lists inside cards and the YAML editor still scroll independently.
 
 Adding or editing a different card keeps your page, pan, zoom and selected nested tabs. This includes tabs inside conditional and auto-entities cards. Replacing a card clears its own saved choices. Replacing the whole dashboard starts at the first available page.
 
-**Edit or share a dashboard.** Use **+** to add a card to the current view. Choose **Edit** and the pencil on a card to change its common fields or edit its YAML. Use the dashboard icon or **Ctrl+I** for the whole dashboard. Choose **Copy YAML** to copy the local version back to Home Assistant. WHAT does not update the original dashboard automatically.
+**Edit or share a dashboard.** Use **+ → Add Lovelace card to this view** to add a card to the current view. Choose **Edit** and the pencil on a card to change its common fields or edit its YAML. Use the dashboard icon for the whole dashboard. Choose **Copy YAML** to copy the local version back to Home Assistant. WHAT does not update the original dashboard automatically.
 
 To activate an offline draft, open the whole dashboard, choose a home, review the YAML and save. Editing an individual card leaves the dashboard's approval unchanged. When you add a section to a view that previously held cards directly, WHAT keeps those cards in the first section.
 
@@ -323,7 +334,10 @@ settings:
 ```
 
 Merge these fields into the widget's existing YAML. Edit mode keeps conditionally
-hidden widgets selectable. Numeric widgets offer decimal places (0–6). Gauges
+hidden widgets selectable. Sensor values, chart ranges and hover labels default
+to at most two decimal places, with no extra zeros. The raw values still drive
+plots and controls. Set **Decimal places** (0–6) to override the default. Imported
+cards can specify `precision` or `decimals`, including per-series overrides. Gauges
 also accept numeric minimum, maximum and warning threshold templates. Home markers
 can template their label. Widget IDs, positions, sizes, entity bindings and service
 names are fixed values.

@@ -134,17 +134,31 @@ ColumnLayout {
         Layout.minimumWidth: 0
         clip: true
         contentWidth: body.worksheet ? Math.max(width - 14, body.grid.width * body.scale)
-            : Math.max(1, width - 14) * (image.visible ? Math.max(1, viewer.magnification) : 1)
-        contentHeight: image.visible ? image.height : body.implicitHeight * body.scale
+            : Math.max(1, width - 14) * (picture.visible ? Math.max(1, viewer.magnification) : 1)
+        readonly property Item picture: viewer.result.animated ? animation : image
+        contentHeight: picture.visible ? picture.height : body.implicitHeight * body.scale
         Image {
             id: image
             objectName: "documentImage"
-            visible: !!viewer.result.image && !viewer.showingText && status !== Image.Error
+            visible: !!viewer.result.image && !viewer.result.animated && !viewer.showingText && status !== Image.Error
             width: Math.max(1, scroll.width - 14) * viewer.magnification
             x: Math.max(0, (scroll.contentWidth - width) / 2)
             height: sourceSize.width ? width * sourceSize.height / sourceSize.width : 0
-            source: viewer.showingText ? "" : viewer.result.image || ""
+            source: viewer.showingText || viewer.result.animated ? "" : viewer.result.image || ""
             cache: false
+            asynchronous: true
+            fillMode: Image.PreserveAspectFit
+        }
+        AnimatedImage {
+            id: animation
+            objectName: "documentAnimation"
+            visible: !!viewer.result.animated && status !== Image.Error
+            playing: visible && viewer.activeOnBoard
+            width: image.width
+            x: image.x
+            height: sourceSize.width ? width * sourceSize.height / sourceSize.width : 0
+            source: viewer.result.animated && viewer.activeOnBoard ? viewer.result.image : ""
+            cache: true
             asynchronous: true
             fillMode: Image.PreserveAspectFit
         }
@@ -152,14 +166,14 @@ ColumnLayout {
             id: body
             objectName: "documentText"
             readonly property bool worksheet: viewer.result.mode === "Worksheet"
-            visible: !image.visible
+            visible: !scroll.picture.visible
             width: worksheet ? grid.width : scroll.contentWidth
             // The sheet has no wrapping. Scale its existing layout instead of
             // reshaping every row and recomputing the tab stops on each zoom.
             transformOrigin: Item.TopLeft
             scale: worksheet ? viewer.magnification : 1
             text: !visible ? "" : viewer.result.error || viewer.result.text
-                || (image.status === Image.Error ? qsTr("Could not display this page. Try reloading it.")
+                || (scroll.picture.status === Image.Error ? qsTr("Could not display this page. Try reloading it.")
                     : !viewer.reference ? qsTr("Choose a document or drop a file onto the grid.") : "")
             textFormat: TextEdit.PlainText
             readOnly: true

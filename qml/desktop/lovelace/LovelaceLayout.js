@@ -127,11 +127,13 @@ function entries(mode, source, path, selected) {
             const row = entityRow(raw);
             if (mode === "graphs") {
                 return {card: Object.assign({}, source, {entities: undefined, title: undefined,
-                            visibility: undefined, entity: row.entity, name: row.name}), path: []};
+                            visibility: undefined, entity: row.entity, name: row.name,
+                            precision: row.precision ?? row.decimals ?? source.precision ?? source.decimals}), path: []};
             }
             const card = mode === "glance" ? Object.assign({}, row,
                         {show_name: options.show_name, show_icon: options.show_icon,
-                         show_state: options.show_state}) : row;
+                         show_state: options.show_state,
+                         precision: row.precision ?? row.decimals ?? options.precision ?? options.decimals}) : row;
             if (!filter) return {card, path: []};
             return {card: Object.assign({}, card, {visibility: undefined}),
                     conditions: filterConditions(source, row), path: []};

@@ -986,6 +986,12 @@ private slots:
             {"ok",true},{"rows",QVariantList{row}}});
         QTRY_COMPARE(metric->property("value").toString(),"62 %");
         QVERIFY(metric->property("percent").toBool());
+        auto vram = row;
+        vram["state"] = "13.60734331745644";
+        home.receiveMessage("home","route",{{"type","desktop_states"},{"id",msg["id"].toString()},
+            {"ok",true},{"rows",QVariantList{vram}}});
+        QTRY_COMPARE(metric->property("value").toString(), QLocale().toString(13.61, 'f', 2) + " %");
+        QCOMPARE(metric->property("sample").toMap()["state"].toString(), vram["state"].toString());
         QTRY_VERIFY(metric->width() > 120);
         const auto twoColumns = metric->width();
         scene.object->setProperty("width",340);
@@ -1955,7 +1961,11 @@ private slots:
             QCOMPARE(event[0].toString(), "studio");
             QCOMPARE(event[1].toString(), "mqtt");
         }
-        QVERIFY(b.property("addWidget").callWithInstance(b, {"HaLight"}).toString().isEmpty());
+        // Native widgets share the board but stay separate from the imported YAML.
+        const auto lightId = b.property("addWidget").callWithInstance(b, {"HaLight"}).toString();
+        QVERIFY(!lightId.isEmpty());
+        QVERIFY(b.property("flushAutoSave").callWithInstance(b).toBool());
+        QCOMPARE(settings()["lovelaceYaml"].toString(), source);
         begin("edit", {"views", 0, "sections", 0, "cards", 0});
         QTRY_VERIFY(editor->property("opened").toBool());
         QVERIFY(editor->property("visual").toBool());
@@ -2016,8 +2026,8 @@ private slots:
         QCOMPARE(garden->position(), beforeAdd);
         QCOMPARE(garden->scale(), 1.5);
         QVERIFY(backend.saveSetting("profile.current", "default"));
+        QTRY_VERIFY(!board->property("isDashboard").toBool());
         QTRY_COMPARE(board->property("widgetCount").toInt(), 1);
-        QVERIFY(!board->property("isDashboard").toBool());
         QVERIFY(backend.flushPendingWrites());
         const auto path = dir.filePath("profiles/House.yaml");
         QString error;
@@ -2026,8 +2036,13 @@ private slots:
         const auto second = document()["views"].toList().at(1).toMap();
         QCOMPARE(second["cards"].toList().size(), 2);
         QCOMPARE(second["cards"].toList().last().toMap()["heading"].toString(), "Lights");
-        QCOMPARE(profile["widgets"].toArray().first().toObject()["settings"].toObject()["lovelaceYaml"].toString(),
+        const auto widgets = profile["widgets"].toArray();
+        QCOMPARE(widgets.size(), 2);
+        QCOMPARE(widgets[0].toObject()["kind"].toString(), "HaLovelace");
+        QCOMPARE(widgets[0].toObject()["settings"].toObject()["lovelaceYaml"].toString(),
                  settings()["lovelaceYaml"].toString());
+        QCOMPARE(widgets[1].toObject()["kind"].toString(), "HaLight");
+        QCOMPARE(widgets[1].toObject()["idKey"].toString(), lightId);
         const auto shared = dir.filePath("house.whatdesktop");
         QCOMPARE(DesktopArchive::writeProfile(shared, profile), "");
         const auto imported = DesktopArchive::readProfile(shared, error);
@@ -2898,6 +2913,10 @@ private slots:
         auto *sensor = visualChild(scene.window.contentItem(), "lovelaceLeaf-sensor.badge");
         QVERIFY(sensor);
         QTRY_COMPARE(sensor->property("stateText").toString(), QStringLiteral("23"));
+        const QVariantMap hotspot{{"entity_id","sensor.badge"},{"state","60.34375"},{"unit","°C"},{"domain","sensor"}};
+        home.receiveMessage("studio", "route", {{"type","desktop_states"},{"id",id},{"ok",true},
+                                                {"rows",QVariantList{hotspot}}});
+        QTRY_COMPARE(sensor->property("stateText").toString(), QLocale().toString(60.34, 'f', 2) + " °C");
         auto detailsButton = [](auto &&find, QQuickItem *item) -> QQuickItem * {
             if (item->objectName() == "lovelaceLeaf-" && item->property("title").toString() == "Details") return item;
             for (auto *child : item->childItems())
@@ -8774,6 +8793,44 @@ private slots:
         QVERIFY2(widget.warnings.isEmpty(), qPrintable(widget.warnings.join('\n')));
     }
 
+    void desktopGraphPrecisionOnlyChangesLabels()
+    {
+        QTemporaryDir dir;
+        DesktopHomeAssistant home;
+        DesktopBackend backend(nullptr, dir.path(), &home);
+        home.setInstallations({QVariantMap{{"id","home"},{"enabled",true}}});
+        home.setRoute("home", "route");
+        QSignalSpy requests(&home, &DesktopHomeAssistant::request);
+        QVariantMap settings{{"display",QVariantMap{{"installationId","home"},{"entityId","sensor.cpu"}}}};
+        Scene widget(backend,"widgets/homeassistant/EntityWidget.qml",
+            {{"definition",QVariantMap{{"kind","HaGraph"},{"body","details/HistoryTile.qml"}}},
+             {"board",QVariantMap{{"editing",false}}},{"activeOnBoard",true},{"width",360},{"height",224},
+             {"widgetSettings",settings}});
+        QVERIFY2(widget.object,qPrintable(widget.errors));
+        QTRY_COMPARE(requests.size(),1);
+        const auto id = requests.first()[2].toJsonObject()["id"].toString();
+        const QString raw = "18.414759952543424";
+        const QVariantMap row{{"entity_id","sensor.cpu"},{"domain","sensor"},{"state",raw},{"unit","%"},{"available",true}};
+        home.receiveMessage("home","route",{{"type","desktop_result"},{"id",id},{"ok",true},{"rows",QVariantList{row}}});
+        const auto label = [&] { return widget.object->property("valueText").toString(); };
+        QTRY_COMPARE(label(), QLocale().toString(18.41,'f',2) + " %");
+        auto *loader = visualChild(widget.window.contentItem(),"desktopEntityBody");
+        QVERIFY(loader);
+        auto *graph = loader->property("item").value<QObject *>();
+        QVERIFY(graph);
+        const QVariantMap point{{"time","2026-12-10T10:00:00Z"},{"value",raw},{"unit","%"}};
+        graph->setProperty("detailData",QVariantMap{{"points",QVariantList{point}}});
+        QTRY_COMPARE(graph->property("rangeLabel").toString(),label());
+        for (const int digits : {0, 4}) {
+            settings["decimals"] = digits;
+            widget.object->setProperty("widgetSettings",settings);
+            QTRY_COMPARE(label(),QLocale().toString(raw.toDouble(),'f',digits) + " %");
+            QTRY_COMPARE(graph->property("rangeLabel").toString(),label());
+            QCOMPARE(widget.object->property("value").toString(),raw);
+        }
+        QVERIFY2(widget.warnings.isEmpty(),qPrintable(widget.warnings.join('\n')));
+    }
+
     void historyKeepsSamplesThroughAnOutageAndClearsOnRevocation()
     {
         QTemporaryDir dir;
@@ -10683,6 +10740,97 @@ private slots:
         QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
     }
 
+    void dashboardDocumentDropPlaysGifAndKeepsSource()
+    {
+        QTemporaryDir dir;
+        DesktopBackend backend(nullptr, dir.path());
+        auto doc = profile("default", "house");
+        auto widget = doc["widgets"].toList().first().toMap();
+        const QString yaml = "views: [{title: Home, cards: [{type: markdown, content: Welcome}]}]";
+        widget["kind"] = "HaLovelace";
+        widget["settings"] = QVariantMap{{"dashboard",true},{"lovelaceYaml",yaml}};
+        doc["widgets"] = QVariantList{widget};
+        QVERIFY(backend.saveProfile("default", doc));
+
+        QFile gif(dir.filePath("Loop.GIF"));
+        QVERIFY(gif.open(QIODevice::WriteOnly));
+        gif.write(QByteArray::fromHex("47494638396101000100800000000000ffffff"
+                                     "21ff0b4e45545343415045322e300301000000"
+                                     "21f904000a0000002c0000000001000100000202440100"
+                                     "21f904000a0000002c00000000010001000002024c01003b"));
+        gif.close();
+        const auto still = dir.filePath("Image.png");
+        QImage image(16, 12, QImage::Format_RGB32);
+        image.fill(Qt::red);
+        QVERIFY(image.save(still));
+        for (const auto &ext : {"pdf","doc","docx","pptx","png","webp","jpg","jpeg","bmp"})
+            QVERIFY(backend.acceptsDocument(QUrl::fromLocalFile(dir.filePath(QString("file.") + ext))));
+        {
+            Scene scene(backend);
+            QVERIFY2(scene.object, qPrintable(scene.errors));
+            QTRY_VERIFY(scene.object->property("isDashboard").toBool());
+            QMimeData data;
+            data.setUrls({QUrl::fromLocalFile(gif.fileName()),QUrl::fromLocalFile(still)});
+            const QPoint pt(1180,100);
+            const auto actions = Qt::MoveAction | Qt::CopyAction;
+            QDragEnterEvent enter(pt,actions,&data,Qt::LeftButton,Qt::ShiftModifier);
+            QCoreApplication::sendEvent(&scene.window,&enter);
+            QVERIFY(enter.isAccepted());
+            QDragMoveEvent move(pt,actions,&data,Qt::LeftButton,Qt::ShiftModifier);
+            QCoreApplication::sendEvent(&scene.window,&move);
+            QVERIFY(move.isAccepted());
+            QDropEvent drop(pt,actions,&data,Qt::LeftButton,Qt::ShiftModifier);
+            QCoreApplication::sendEvent(&scene.window,&drop);
+            QVERIFY(drop.isAccepted());
+            QCOMPARE(drop.dropAction(),Qt::CopyAction);
+            auto animation = [&] { return visualChild(scene.window.contentItem(),"documentAnimation"); };
+            QTRY_VERIFY(animation());
+            QTRY_COMPARE(animation()->property("frameCount").toInt(),2);
+            QSignalSpy frames(animation(),SIGNAL(frameChanged()));
+            QTRY_VERIFY(frames.count() >= 3);
+            const auto visibleViewers = [&] {
+                const auto rows = scene.call("getWidgetsSnapshot",{true}).toVariant().toList();
+                if (rows.size() != 2) return false;
+                const qreal zoom = scene.object->property("zoom").toDouble();
+                const QPointF offset(scene.object->property("offsetX").toDouble(), scene.object->property("offsetY").toDouble());
+                const QRectF screen(QPointF(), scene.window.size());
+                QRectF previous;
+                for (const auto &row : rows) {
+                    const auto item = row.toMap();
+                    const QPointF origin(item["posX"].toDouble(), item["posY"].toDouble());
+                    const QSizeF size(item["w"].toDouble(), item["h"].toDouble());
+                    const QRectF rect(origin * zoom - offset, size * zoom);
+                    if (!screen.contains(rect) || previous.intersects(rect)) return false;
+                    previous = rect;
+                }
+                return true;
+            };
+            QVERIFY(visibleViewers());
+            QCOMPARE(scene.object->property("zoom").toReal(), 1.);
+            const auto viewers = scene.call("getWidgetsSnapshot",{true}).toVariant().toList();
+            for (const auto &viewer : viewers) {
+                QCOMPARE(viewer.toMap()["posX"].toInt() % scene.object->property("gridSize").toInt(), 0);
+                QCOMPARE(viewer.toMap()["posY"].toInt() % scene.object->property("gridSize").toInt(), 0);
+            }
+            // Recreate beta.29's off-screen placement and recover it with Ctrl+0.
+            scene.call("_persistCardMoved", {viewers.last().toMap()["idKey"].toString(),1660,100});
+            QVERIFY(!visibleViewers());
+            scene.call("fitToWidgets");
+            QTRY_VERIFY(visibleViewers());
+            QVERIFY(scene.call("flushAutoSave").toBool());
+            QVERIFY(backend.flushPendingWrites());
+            QVERIFY2(scene.warnings.isEmpty(),qPrintable(scene.warnings.join('\n')));
+        }
+        DesktopBackend restored(nullptr, dir.path());
+        Scene again(restored);
+        QTRY_VERIFY(again.object && again.object->property("isDashboard").toBool());
+        const auto rows = again.call("getWidgetsSnapshot").toVariant().toList();
+        QCOMPARE(rows.size(), 3);
+        QCOMPARE(rows[0].toMap()["settings"].toMap()["lovelaceYaml"].toString(),yaml);
+        QCOMPARE(rows[1].toMap()["kind"].toString(), "Document");
+        QCOMPARE(rows[2].toMap()["kind"].toString(), "Document");
+    }
+
     void documentDropPersistsAndExportsWithoutFileAccess()
     {
         QTemporaryDir dir;
@@ -12155,6 +12303,131 @@ private slots:
               QVERIFY(!store.saveProfile("default", profile("default"))); }
             QCOMPARE(bytes(path), original);
         }
+    }
+
+    void documentDropUsesVisibleGap_data()
+    {
+        QTest::addColumn<QSize>("viewport");
+        QTest::addColumn<QList<QPoint>>("occupied");
+        QTest::addColumn<QPoint>("point");
+        QTest::addColumn<QList<QPoint>>("expected");
+        QTest::newRow("diagonal") << QSize(1280, 800) << QList<QPoint>{{80, 480}, {700, 100}}
+                                  << QPoint(360, 240) << QList<QPoint>{{420, 320}};
+        QTest::newRow("wrap-batch") << QSize(1280, 900) << QList<QPoint>{{160, 340}}
+                                    << QPoint(640, 100) << QList<QPoint>{{640, 100}, {640, 500}};
+    }
+
+    void documentDropUsesVisibleGap()
+    {
+        QFETCH(QSize, viewport);
+        QFETCH(QList<QPoint>, occupied);
+        QFETCH(QPoint, point);
+        QFETCH(QList<QPoint>, expected);
+        QTemporaryDir directory;
+        DesktopBackend backend(nullptr, directory.path());
+        Scene scene(backend);
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        auto *board = scene.object.get();
+        QTRY_VERIFY(board->property("profileReady").toBool());
+        scene.window.resize(viewport);
+        scene.window.contentItem()->setSize(viewport);
+        board->setProperty("snapToGrid", true);
+        board->setProperty("gridSize", 20);
+        scene.call("setViewZoom", {1.0});
+        scene.call("centerOnWorldPoint", {viewport.width() / 2, viewport.height() / 2});
+        for (const auto pos : occupied) {
+            const auto id = scene.call("addWidget", {"Performance", pos.x(), pos.y(), QJSValue(), false});
+            QVERIFY(id.isString() && !id.toString().isEmpty());
+        }
+        QList<QUrl> urls;
+        for (int i = 0; i < expected.size(); ++i) {
+            QFile text(directory.filePath(QStringLiteral("sample%1.txt").arg(i)));
+            QVERIFY(text.open(QIODevice::WriteOnly));
+            text.write("Document");
+            urls.append(QUrl::fromLocalFile(text.fileName()));
+        }
+        QMimeData data;
+        data.setUrls(urls);
+        QDragEnterEvent enter(point, Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&scene.window, &enter);
+        QVERIFY(enter.isAccepted());
+        QDropEvent drop(point, Qt::CopyAction, &data, Qt::LeftButton, Qt::NoModifier);
+        QCoreApplication::sendEvent(&scene.window, &drop);
+        QVERIFY(drop.isAccepted());
+        QCOMPARE(board->property("offsetX").toDouble(), 0.);
+        QCOMPARE(board->property("offsetY").toDouble(), 0.);
+        QCOMPARE(board->property("zoom").toDouble(), 1.);
+        const auto widgets = scene.call("getWidgetsSnapshot").toVariant().toList();
+        QCOMPARE(widgets.size(), occupied.size() + expected.size());
+        for (int i = 0; i < expected.size(); ++i) {
+            const auto document = widgets.at(occupied.size() + i).toMap();
+            QCOMPARE(document["kind"].toString(), QString("Document"));
+            QCOMPARE(document["posX"].toDouble(), double(expected.at(i).x()));
+            QCOMPARE(document["posY"].toDouble(), double(expected.at(i).y()));
+            QVERIFY(!document["settings"].toMap()["documentRef"].toString().isEmpty());
+        }
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
+    }
+
+    void pickerKeepsWidgetsVisibleAtEdges()
+    {
+        QTemporaryDir directory;
+        DesktopBackend backend(nullptr, directory.path());
+        Scene scene(backend);
+        QVERIFY2(scene.object, qPrintable(scene.errors));
+        auto *board = scene.object.get();
+        QTRY_VERIFY(board->property("profileReady").toBool());
+        auto *picker = board->findChild<QObject *>("widgetPicker");
+        QVERIFY(picker);
+        auto *search = picker->findChild<QQuickItem *>("widgetPickerSearch");
+        QVERIFY(search);
+        const auto add = [&](QPoint point, const QString &query) {
+            QTest::mouseClick(&scene.window, Qt::RightButton, Qt::NoModifier, point);
+            QTRY_VERIFY(picker->property("opened").toBool());
+            search->setProperty("text", query);
+            QTRY_VERIFY(visualChild(scene.window.contentItem(), "pickerItem-" + query));
+            search->forceActiveFocus();
+            QTest::keyClick(&scene.window, Qt::Key_Return);
+            QTRY_VERIFY(!picker->property("visible").toBool());
+        };
+        const auto onScreen = [&](const QVariantMap &widget) {
+            const auto zoom = board->property("zoom").toDouble();
+            return QRectF(widget["posX"].toDouble() * zoom - board->property("offsetX").toDouble(),
+                          widget["posY"].toDouble() * zoom - board->property("offsetY").toDouble(),
+                          widget["w"].toDouble() * zoom, widget["h"].toDouble() * zoom);
+        };
+        board->setProperty("snapToGrid", false);
+        scene.call("setViewZoom", {1.0});
+        scene.call("centerOnWorldPoint", {640, 400});
+        add({1190, 125}, "Performance");
+        add({1182, 116}, "Performance");
+        auto widgets = scene.call("getWidgetsSnapshot").toVariant().toList();
+        QCOMPARE(widgets.size(), 2);
+        const auto first = onScreen(widgets.first().toMap());
+        const auto second = onScreen(widgets.last().toMap());
+        const QRectF screen(0, 0, 1280, 800);
+        QVERIFY(screen.contains(first) && screen.contains(second));
+        QVERIFY(!first.intersects(second));
+        QCOMPARE(first.y(), 125.);
+        QCOMPARE(board->property("offsetX").toDouble(), 0.);
+        QCOMPARE(board->property("offsetY").toDouble(), 0.);
+
+        // Reserve space for the inspector that opens after choosing Document.
+        board->setProperty("inspectorGlowRect", QRectF(1280, 0, 344, 800));
+        board->setProperty("snapToGrid", true);
+        scene.call("setViewZoom", {1.5});
+        scene.call("centerOnWorldPoint", {-1200, 1700});
+        add({1270, 790}, "Document");
+        widgets = scene.call("getWidgetsSnapshot").toVariant().toList();
+        QCOMPARE(widgets.size(), 3);
+        const auto last = widgets.last().toMap();
+        QVERIFY(board->property("inspectorOpen").toBool());
+        QVERIFY(QRectF(0, 0, 936, 800).contains(onScreen(last)));
+        const int grid = board->property("gridSize").toInt();
+        QCOMPARE(last["posX"].toInt() % grid, 0);
+        QCOMPARE(last["posY"].toInt() % grid, 0);
+        QCOMPARE(board->property("zoom").toDouble(), 1.5);
+        QVERIFY2(scene.warnings.isEmpty(), qPrintable(scene.warnings.join('\n')));
     }
 
     void pickerPlacementKeepsClickedWorldPointAcrossCameraChanges()

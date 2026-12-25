@@ -14,7 +14,7 @@ Rectangle {
     border.color: Theme.separator
     enabled: !board.exiting
     function showAddMenu() {
-        if (!board.isDashboard) board.editMode = true;
+        board.editMode = true;
         board.showWidgetMenu(addButton);
     }
     function togglePanel(page) {
@@ -50,7 +50,7 @@ Rectangle {
             width: 40
             height: 36
             text: sidebar.board.editing ? qsTr("Done") : qsTr("Edit")
-            ToolTip.text: sidebar.board.isDashboard ? qsTr("Edit individual Lovelace cards")
+            ToolTip.text: sidebar.board.isDashboard ? qsTr("Edit Lovelace cards and move or resize widgets")
                 : qsTr("Edit layout to move and resize widgets. Hold Control for temporary editing. Shift-drag or middle-drag to pan.")
             onClicked: sidebar.board.editMode = !sidebar.board.editMode
         }
@@ -59,15 +59,28 @@ Rectangle {
             id: addButton
             objectName: "addWidgetButton"
             glyph: "add"
-            text: sidebar.board.isDashboard ? qsTr("Add card to this view · Ctrl+Shift+A") : qsTr("Add to board · Ctrl+Shift+A")
+            text: qsTr("Add widget with sidebar inspector · Ctrl+Shift+A")
             checked: sidebar.board.widgetPickerOpen
             onClicked: sidebar.showAddMenu()
         }
         RailButton {
             height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
-            visible: !sidebar.board.isDashboard
+            id: fullscreenAdd
             objectName: "addWidgetFullscreen"
-            glyph: "mdi:view-grid-plus-outline"
+            glyph: "add"
+            // Frame the second plus with the four fullscreen corners.
+            Repeater {
+                model: 4
+                Item {
+                    required property int index
+                    width: 22; height: 22
+                    anchors.centerIn: parent
+                    rotation: 90 * index
+                    readonly property color ink: fullscreenAdd.hovered || fullscreenAdd.down ? Theme.accent : Theme.secondary
+                    Rectangle { width: 6; height: 1.5; color: parent.ink }
+                    Rectangle { width: 1.5; height: 6; color: parent.ink }
+                }
+            }
             text: qsTr("Add widget in fullscreen")
             onClicked: sidebar.studioRequested()
         }
@@ -97,7 +110,9 @@ Rectangle {
         RailButton {
             height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             glyph: "fit"
-            text: sidebar.board.isDashboard ? qsTr("Reset dashboard view · Ctrl+0") : qsTr("Fit board · Ctrl+0")
+            text: !sidebar.board.isDashboard ? qsTr("Fit board · Ctrl+0")
+                : sidebar.board.widgetCount > 0 ? qsTr("Show dashboard widgets · Ctrl+0")
+                : qsTr("Reset dashboard view · Ctrl+0")
             onClicked: sidebar.board.fitToWidgets()
         }
         RailButton {
@@ -161,7 +176,6 @@ Rectangle {
         RailButton {
             height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             objectName: "sidebarInspectorButton"
-            visible: !sidebar.board.isDashboard
             enabled: sidebar.board.profileReady
             glyph: "inspector"
             text: qsTr("Widget inspector · Ctrl+I")

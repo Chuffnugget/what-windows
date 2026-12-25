@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import "../controls"
+import "../components"
 
 ModuleCard {
     id: card
@@ -65,6 +66,14 @@ ModuleCard {
         placeholderText: "http://homeassistant.local:8123/lovelace"
         maximumLength: 2048
         ToolTip.text: "The HTTP or HTTPS address of your Home Assistant dashboard. Local and Home Assistant Cloud addresses both work when this PC can reach them. Do not include passwords or tokens in the address."
+    }
+
+    ConnectionTest {
+        objectName: "hawebTest"
+        Layout.fillWidth: true
+        controller: card.controller
+        route: "web"
+        configuration: ({url: address.text})
     }
 
     RowLayout {
@@ -137,7 +146,7 @@ ModuleCard {
 
     HomeAssistantWebOptions {
         id: advanced
-        web: card.web
+        controller: card.controller
     }
 
     HintLabel {

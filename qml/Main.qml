@@ -76,6 +76,15 @@ ApplicationWindow {
 
     // Page order is shared with NavigationBar and the C++ UI tests.
     property int previewPage: 0
+    onPreviewPageChanged: {
+        if (!wizardLoader?.reviewingPc) return;
+        if (previewPage === 10) {
+            // Flush a pending heartbeat edit, never an unconfirmed port change.
+            settingsPage.flushHeartbeat();
+            wizardLoader.item?.refreshReview();
+        }
+        if (previewPage !== 1 && previewPage !== 2) wizardLoader.reviewingPc = false;
+    }
     // Native WebView2 content must stay hidden until every modal prompt closes.
     readonly property bool webModalOpen: quitDialog.blocksWebView
         || entityCleanupDialog.blocksWebView
@@ -763,6 +772,14 @@ ApplicationWindow {
             anchors.bottomMargin: Theme.spaceS
             spacing: Theme.spaceS
 
+            ActionButton {
+                objectName: "returnToWizardReview"
+                visible: wizardLoader.reviewingPc && window.previewPage !== 10
+                text: qsTr("Back to Wizard review")
+                compact: true
+                onClicked: window.previewPage = 10
+            }
+
             PageStack {
                 id: mainPageStack
                 objectName: "pageStack"
@@ -956,13 +973,24 @@ ApplicationWindow {
                         id: wizardLoader
                         // A sidebar or tray visit must not destroy unsubmitted form fields.
                         property bool keepDraft: false
-                        active: window.previewPage === 10 || mainPageStack.shownIndex === 10 || keepDraft
+                        property bool reviewingPc: false
+                        active: window.previewPage === 10 || mainPageStack.shownIndex === 10 || keepDraft || reviewingPc
                         sourceComponent: WizardPage {
                             controller: window.controller
                             backdropSource: applicationSurface
                             onDraftChanged: wizardLoader.keepDraft = !!draft
                             onNotify: message => window.notify(message)
                             onLeave: destination => window.previewPage = destination
+                            onPcSettingsRequested: section => {
+                                wizardLoader.reviewingPc = true;
+                                if (section === "sensors") {
+                                    sensorsPage.showPcReadings();
+                                    window.previewPage = 1;
+                                } else {
+                                    window.previewPage = 2;
+                                    settingsPage.openSection(section);
+                                }
+                            }
                             onAction: name => {
                                 switch (name) {
                                 case "certificate": window.openCertificateRenewal(); break;

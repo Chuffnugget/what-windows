@@ -28,11 +28,18 @@ if (!$native.Count) { throw 'Controller test inventory contains no native window
 # Preserve the rest of the suite's original order and include newly added tests automatically.
 $previousBackend = $env:QT_QUICK_BACKEND
 $previousFontDirectory = $env:QT_QPA_FONTDIR
+$previousScale = $env:QT_SCALE_FACTOR
 try {
     $env:QT_QUICK_BACKEND = 'software'
     $env:QT_QPA_FONTDIR = Join-Path $env:SystemRoot 'Fonts'
     Invoke-QtTests $Executable "$LogDirectory/controller-clipboard-tests.txt" (@('-platform','offscreen') + $clipboardCases)
+    # Exercise both software clipping and fractional scaling independently of host DPI.
+    foreach ($scale in @('1', '1.75')) {
+        $env:QT_SCALE_FACTOR = $scale
+        Invoke-QtTests $Executable "$LogDirectory/wizard-film-$scale.txt" @('-platform','offscreen','wizardFilmRespectsViewport')
+    }
 } finally {
+    $env:QT_SCALE_FACTOR = $previousScale
     $env:QT_QUICK_BACKEND = $previousBackend
     $env:QT_QPA_FONTDIR = $previousFontDirectory
 }

@@ -75,7 +75,10 @@ function displayNumber(row, name, value) {
     } else if (name === "value") {
         unit = row.unit || ""
     }
-    return String(Number(number.toFixed(4))) + (unit && unit !== "%" && !unit.startsWith("°") ? " " : "") + unit
+    // Keep fine steps visible for other adjustable inputs.
+    const label = unit === "%" || unit.startsWith("°") || unit === "K"
+        ? Bindings.readable(number) : String(Number(number.toFixed(4)))
+    return label + (unit && unit !== "%" && !unit.startsWith("°") ? " " : "") + unit
 }
 
 function hasDeviceFace(domain) {

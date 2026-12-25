@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import ".."
+import "../Bindings.js" as Bindings
 import "../../../controls"
 
 DetailView {
@@ -54,8 +55,9 @@ DetailView {
     readonly property string rangeLabel: {
         if (history.extents.size !== 1) return "";
         const [unit, range] = history.extents.entries().next().value;
-        const minimum = Number(range.min.toFixed(2)).toLocaleString(Qt.locale(), "g", 6);
-        const maximum = Number(range.max.toFixed(2)).toLocaleString(Qt.locale(), "g", 6);
+        const digits = tile?.widgetSettings?.decimals;
+        const minimum = Bindings.readable(range.min, digits);
+        const maximum = Bindings.readable(range.max, digits);
         return (minimum === maximum ? minimum : minimum + " – " + maximum) + (unit ? " " + unit : "");
     }
     onHistoryChanged: plot.requestPaint()
@@ -172,7 +174,8 @@ DetailView {
                     wrapMode: Text.NoWrap
                     elide: Text.ElideRight
                     color: Theme.ink
-                    text: preview.sample ? [preview.sample.raw, preview.sample.unit].filter(v => v !== "").join(" ")
+                    text: preview.sample ? [Bindings.readable(preview.sample.raw, chart.tile?.widgetSettings?.decimals),
+                                            preview.sample.unit].filter(v => v !== "").join(" ")
                           + " · " + Qt.formatTime(new Date(preview.sample.x), "hh:mm:ss") : ""
                 }
             }

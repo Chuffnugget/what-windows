@@ -180,7 +180,7 @@ ApplicationWindow {
         Shortcut {
             sequence: "Ctrl+I"
             enabled: board.profileReady && !lovelaceEditor.visible && !studio.visible
-            onActivated: board.isDashboard ? board.openLovelace("dashboard") : sidebar.togglePanel("widget")
+            onActivated: sidebar.togglePanel("widget")
         }
         Shortcut {
             sequence: "Escape"

@@ -23,7 +23,12 @@ function series(items) {
     const result = [];
     for (const entry of list(items)) {
         const entity = id(typeof entry === "string" ? entry : entry?.entity);
-        if (entity) result.push({entity, name: literal(entry?.name || entry?.label)});
+        if (entity) {
+            const row = {entity, name: literal(entry?.name || entry?.label)};
+            const digits = entry?.precision ?? entry?.decimals ?? entry?.float_precision;
+            if (Number.isInteger(digits) && digits >= 0 && digits <= 6) row.precision = digits;
+            result.push(row);
+        }
     }
     return result;
 }

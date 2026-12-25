@@ -30,17 +30,23 @@ isolated copy cannot replace your regular startup entry.
 2. In Home Assistant, configure the discovered PC or add the WHAT integration.
    Use the pairing details shown in the Wizard. Keep tokens and passwords private.
 3. Try the Desktop preview, choose whether to enable it and decide how to open
-   it at startup. You can pause the animated examples.
-4. Enable only the modules you want. Choose **Finish and choose sensors** to
-   review local and cloud sharing. Enabling a module and choosing which
-   readings to share are separate decisions.
+   it at startup.
+4. Enable the modules you want. Choose **Review setup** to check your saved
+   choices. Under **This PC**, use **Sharing** to open the service controls.
+   **Stop** disconnects all active API and MQTT connections. **Restart**
+   briefly interrupts both. Local sensor collection continues.
+5. Choose **Finish and choose sensors** to review local and cloud sharing.
+   Enabling a module and choosing which readings to share are separate decisions.
 
 If you edit a connection, save it or choose **Discard edits** before switching
 homes or skipping setup. Visiting another page in WHAT keeps the draft while
-the app is running. Discarding clears any password you typed.
+the app is running. A prefix added to distinguish two homes with the same
+name leaves your draft intact. If the saved connection itself changes, review
+your edits before using **Reload saved settings**, which replaces the draft.
+Discarding clears any password you typed.
 
 Some module editors have their own **Save** or **Apply** button. If you try
-to leave the step with unsaved changes, the Wizard opens the first affected
+to finish with unsaved changes, the Wizard opens the first affected
 module. Save your changes there or choose **Discard edits** for that module,
 then continue. Repeat for any other modules with unsaved changes.
 

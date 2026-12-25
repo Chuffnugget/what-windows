@@ -5,7 +5,7 @@ project(
     LANGUAGES C CXX RC
 )
 # Leave empty for stable releases; use beta.1, beta.2, etc. for prereleases.
-set(WHAT_PRERELEASE "beta.24")
+set(WHAT_PRERELEASE "beta.32")
 if(WHAT_PRERELEASE AND NOT WHAT_PRERELEASE MATCHES "^beta\\.[1-9][0-9]*$")
     message(FATAL_ERROR "WHAT_PRERELEASE must be empty or beta.N")
 endif()
@@ -152,6 +152,7 @@ qt_add_executable(
     src/comms/NetworkService.h
     src/app/ControllerMqtt.cpp
     src/app/ControllerInstallations.cpp
+    src/app/ConnectionTest.cpp
     src/modules/wallpaper/WallpaperEngine.cpp
     src/modules/wallpaper/ControllerWallpaper.cpp
     src/modules/beacn/ControllerBeacn.cpp
@@ -289,6 +290,8 @@ set(WHAT_QML_FILES
     qml/controls/OpenCloseLayer.qml
     qml/components/InstallationList.qml
     qml/components/InstallationEditor.qml
+    qml/components/InstallationSettings.js
+    qml/components/ConnectionTest.qml
     qml/components/InstallationPairing.qml
     qml/controls/PopupMotion.qml
     qml/controls/Theme.qml
@@ -339,6 +342,7 @@ set(WHAT_QML_FILES
     qml/pages/WizardPage.qml
     qml/pages/WizardConnection.qml
     qml/pages/WizardModules.qml
+    qml/pages/WizardReview.qml
     qml/pages/WizardFilm.qml
     qml/pages/HomeAssistantWebPage.qml
     qml/components/HomeAssistantWebHost.qml
@@ -377,7 +381,13 @@ qt_add_shaders(WHAT openclose_shader
     BASE "qml/shaders"
     FILES qml/shaders/openclose.frag
 )
-# Keep the application's module icons and its QML test resources identical.
+# Keep the application's artwork and its QML test resources identical.
+set(WHAT_WIZARD_ART
+    assets/wizard/cloud.svg
+    assets/wizard/graph.svg
+    assets/wizard/home.svg
+    assets/wizard/pointer.svg
+)
 set(WHAT_MODULE_ICON_FILES
     assets/brands/what-sensors.svg
     assets/brands/what-commands.svg
@@ -391,6 +401,7 @@ qt_add_resources(
     "/"
     FILES
     ${WHAT_QML_FILES}
+    ${WHAT_WIZARD_ART}
     src/modules/windows/specs/SpecsInventory.ps1
     assets/logo-roof.svg
     assets/app-icon.png
@@ -513,6 +524,7 @@ if(BUILD_TESTING)
         src/comms/NetworkService.h
         src/app/ControllerMqtt.cpp
         src/app/ControllerInstallations.cpp
+        src/app/ConnectionTest.cpp
         src/modules/wallpaper/WallpaperEngine.cpp
         src/modules/wallpaper/ControllerWallpaper.cpp
         src/modules/beacn/ControllerBeacn.cpp
@@ -594,6 +606,7 @@ if(BUILD_TESTING)
         "/"
         FILES
         ${WHAT_QML_FILES}
+        ${WHAT_WIZARD_ART}
         src/modules/windows/specs/SpecsInventory.ps1
         tests/specs_inventory_fixture.ps1
         packaging/Setup.cs

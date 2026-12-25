@@ -18,6 +18,7 @@ public:
     explicit MqttBridge(QObject *parent = nullptr);
     ~MqttBridge();
     void configure(QJsonObject options, QString device, QString token);
+    void testBroker(QJsonObject options);
     void stop();
     void start();
 
@@ -44,6 +45,7 @@ private:
     QJsonObject config;
     QString device, secret, epoch, base;
     bool online = false;
+    bool testingBroker = false;
     std::atomic<int> generation{0}, queued{0}, outgoing{0};
     QSet<QString> usedSessions;
     QTimer announce, retry;

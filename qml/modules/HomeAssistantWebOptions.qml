@@ -2,11 +2,13 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import "../controls"
+import "../components"
 
 ColumnLayout {
     id: options
 
-    required property var web
+    required property var controller
+    readonly property var web: controller.homeAssistantWeb
     property var draft: ({})
     property var saved: ({})
     Layout.fillWidth: true
@@ -93,6 +95,7 @@ ColumnLayout {
         }
 
         InputField {
+            id: cloudAddress
             objectName: "hawebCloudUrl"
             Layout.fillWidth: true
             text: options.draft.cloudUrl || ""
@@ -100,6 +103,14 @@ ColumnLayout {
             maximumLength: 2048
             ToolTip.text: "Optional HTTPS fallback address. Used only if the primary server cannot be reached or returns a server error. Certificate and authentication failures never trigger fallback."
             onTextEdited: options.update("cloudUrl", text.trim())
+        }
+
+        ConnectionTest {
+            objectName: "hawebCloudTest"
+            Layout.fillWidth: true
+            controller: options.controller
+            route: "webCloud"
+            configuration: ({url: cloudAddress.text})
         }
 
         OptionCheckBox {

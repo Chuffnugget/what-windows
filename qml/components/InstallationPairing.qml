@@ -18,7 +18,14 @@ ColumnLayout {
     readonly property bool blocksWebView: editor.blocksWebView || tokenDialog.blocksWebView
     signal renewCertificateRequested()
     signal notification(string message)
+    signal installationChosen(string id)
     spacing: Theme.spaceM
+
+    function chooseInstallation(id) {
+        chosenInstallationId = id;
+        syncSelection();
+        installationChosen(selectedInstallationId);
+    }
 
     // Model refreshes must not move the selection to another installation's token.
     function syncSelection() {
@@ -36,10 +43,7 @@ ColumnLayout {
         objectName: "pairingInstallationEditor"
         controller: pairing.controller
         backdropSource: pairing.backdropSource
-        onSaved: id => {
-            pairing.chosenInstallationId = id;
-            pairing.syncSelection();
-        }
+        onSaved: id => pairing.chooseInstallation(id)
     }
 
     PairingTokenDialog {
@@ -72,10 +76,7 @@ ColumnLayout {
             enabled: count > 0
             displayText: count ? currentText : "No Installations Yet"
             ToolTip.text: "Choose the Home Assistant server you want to pair. Each installation has its own token."
-            onActivated: {
-                pairing.chosenInstallationId = currentValue;
-                pairing.syncSelection();
-            }
+            onActivated: pairing.chooseInstallation(currentValue)
         }
 
         ActionButton {

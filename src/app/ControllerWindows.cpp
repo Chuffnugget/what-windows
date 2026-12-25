@@ -111,6 +111,7 @@ bool windowsBrowserRowAllowed(const Row &row, const QJsonObject &options, bool d
 bool Controller::startService() {
     if (server.isListening() || server.isStarting())
         return true;
+    emit lanEndpointChanged();
     settings.setValue("service_enabled", true);
     connectionWaitingSince = QDateTime::currentMSecsSinceEpoch();
     scheduleSettingsFlush();
@@ -159,6 +160,7 @@ void Controller::stopService() {
     snapshotTasks.clear();
     snapshotPending = false;
     server.close();
+    emit lanEndpointChanged();
     server.replaceSnapshot({});
     discovery.stop();
     clientCount = 0;

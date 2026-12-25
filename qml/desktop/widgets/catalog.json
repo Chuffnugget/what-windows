@@ -35,7 +35,7 @@
     "pickerCategory": "Desktop",
     "title": "Document viewer",
     "icon": "mdi:file-document-outline",
-    "description": "Drop a PDF, Word, PowerPoint, spreadsheet or text file onto the board.",
+    "description": "Drop an image, animated GIF, PDF, Office document or text file onto the board.",
     "group": "Desktop",
     "version": 1,
     "view": "widgets/DocumentWidget.qml",

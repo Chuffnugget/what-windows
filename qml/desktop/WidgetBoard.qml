@@ -72,7 +72,6 @@ Item {
             }
         }
         if (!dashboard) {
-            if (isDashboard) return qsTr("Use Add card to place a card in this view.");
             const key = id || addWidget("HaLovelace", undefined, undefined, undefined, false);
             if (!key || !patchWidgetSettings(key, settings)) return qsTr("Could not add this card to the grid.");
             if (!id) selectWidget(key);
@@ -568,11 +567,11 @@ Item {
         _persistCardResized(selectedWidgetId, width, height);
     }
 
-    function viewportForLayout() {
+    function viewportForLayout(viewWidth = width) {
         return {
             x: (offsetX + 32) / zoom,
             y: (offsetY + 32) / zoom,
-            width: Math.max(320, (width - 64) / zoom),
+            width: Math.max(320, (viewWidth - 64) / zoom),
             height: (height - 64) / zoom
         };
     }
@@ -612,6 +611,8 @@ Item {
     function fitToWidgets() {
         if (activeDashboard) {
             activeDashboard.resetPage();
+            // Older profiles can contain native viewers outside the default page.
+            if (cardsModel.count) revealWidgetBounds(BoardLayout.bounds(getWidgetsSnapshot(true)));
             return;
         }
         const area = BoardLayout.bounds(getWidgetsSnapshot(true));
@@ -623,6 +624,34 @@ Item {
         zoom = clamp(Math.min(1, (width - 64) / area.width, (height - 64) / area.height), minZoom, maxZoom);
         targetZoom = zoom;
         centerOnWorldPoint(area.x + area.width / 2, area.y + area.height / 2);
+    }
+
+    function placementWidth(openingInspector = false) {
+        // Reserve the full drawer even before its slide animation starts.
+        return width - (openingInspector || inspectorOpen ? inspectorGlowRect.width : 0);
+    }
+
+    function placeAtPoint(point, w, h, count, viewWidth) {
+        const viewport = {x: (offsetX + 16) / zoom, y: (offsetY + 16) / zoom,
+            width: Math.max(1, viewWidth - 32) / zoom, height: Math.max(1, height - 32) / zoom};
+        return BoardLayout.placeBlock(getWidgetsSnapshot(true), viewport, point,
+                                      w, h, count, snapToGrid ? gridSize : 0);
+    }
+
+    function revealWidgetBounds(area, viewWidth = width) {
+        if (!area || viewWidth <= 32 || height <= 32) return;
+        cancelZoom();
+        const next = Math.max(minZoom, Math.min(zoom, (viewWidth - 32) / area.width, (height - 32) / area.height));
+        function shift(offset, start, length, size) {
+            // If a very large batch exceeds minimum zoom, keep its first viewer accessible.
+            const first = start * next - 16;
+            const last = (start + length) * next - size + 16;
+            return Math.min(first, Math.max(last, offset * next / zoom));
+        }
+        offsetX = shift(offsetX, area.x, area.width, viewWidth);
+        offsetY = shift(offsetY, area.y, area.height, height);
+        zoom = next;
+        targetZoom = next;
     }
 
     function setViewZoom(value) {
@@ -1536,8 +1565,9 @@ Item {
     }
 
     function getWidgetsSnapshot(forLayout = false) {
-        if (isDashboard) return forLayout ? [] : [dashboardWidget];
-        const out = [];
+        // Keep the imported YAML as the first record. Native widgets share
+        // its camera, but only these widgets participate in automatic layout.
+        const out = isDashboard && !forLayout ? [dashboardWidget] : [];
         for (let i = 0; i < cardsModel.count; i++) {
             const m = cardsModel.get(i);
             if (m.removing)
@@ -1740,11 +1770,11 @@ Item {
         applyDefaultView();
 
         const w = (p.widgets !== undefined ? p.widgets : null);
-        const only = w && _listLen(w) === 1 ? w[0] : null;
-        dashboardWidget = only?.kind === "HaLovelace" && only.settings?.dashboard === true ? only : null;
-        if (isDashboard) inspectorOpen = false;
-        if (!isDashboard && w && _listLen(w) > 0)
-            applyWidgetsSnapshot(w, true, p.widgetState);
+        const first = w && _listLen(w) ? w[0] : null;
+        dashboardWidget = first?.kind === "HaLovelace" && first.settings?.dashboard === true ? first : null;
+        const widgets = isDashboard ? Array.from(w).slice(1) : w;
+        if (widgets && _listLen(widgets))
+            applyWidgetsSnapshot(widgets, true, p.widgetState);
         else
             cardsModel.clear();
 
@@ -1852,10 +1882,6 @@ Item {
     function showWidgetMenu(anchor) {
         if (exiting || !profileReady)
             return;
-        if (isDashboard) {
-            openLovelace("append");
-            return;
-        }
         cancelZoom();
         if (ctx.visible && !ctx.placeAtPointer) {
             ctx.close();
@@ -1914,27 +1940,50 @@ Item {
         return true;
     }
     function dropDocuments(urls, px, py) {
-        if (!profileReady || isDashboard || exiting || _applyingProfile || _exitRunning) return 0;
-        const at = Qt.point((px + offsetX) / zoom, (py + offsetY) / zoom);
-        let added = 0;
+        if (!profileReady || exiting || _applyingProfile || _exitRunning || _activeProfileName !== currentProfileName()) return 0;
+        const room = backendManager.maximumWidgets - cardsModel.count - (isDashboard ? 1 : 0);
+        const documents = [];
         for (const url of urls) {
+            if (documents.length >= room) {
+                showWidgetLimit();
+                break;
+            }
             const file = backendManager.linkDocument(url);
-            if (!file.reference) continue;
-            const id = addWidget("Document", undefined, undefined, at, false);
-            if (!id) break;
-            if (attachDocument(id, file)) ++added;
+            if (file.reference) documents.push(file);
         }
+        if (!documents.length) return 0;
+        cancelZoom();
+        const at = Qt.point((px + offsetX) / zoom, (py + offsetY) / zoom);
+        const viewWidth = placementWidth();
+        const def = definition("Document");
+        const w = def.initialWidth, h = def.initialHeight;
+        const block = placeAtPoint(at, w, h, documents.length, viewWidth);
+        let added = 0;
+        for (let i = 0; i < documents.length; ++i) {
+            const position = {x: block.x + (i % block.columns) * block.dx,
+                              y: block.y + Math.floor(i / block.columns) * block.dy};
+            const id = appendWidget("Document", position, w, h);
+            if (attachDocument(id, documents[i])) ++added;
+        }
+        if (added) revealWidgetBounds(block, viewWidth);
         return added;
     }
     DropArea {
         id: files
         objectName: "documentDropArea"
         anchors.fill: parent
-        enabled: board.profileReady && !board.isDashboard && !board.exiting
+        enabled: board.profileReady && !board.exiting
         z: 85
         onEntered: drag => {
-            drag.accepted = drag.hasUrls && !!(drag.supportedActions & Qt.CopyAction)
-                && Array.from(drag.urls).some(url => backendManager.acceptsDocument(url));
+            if (drag.hasUrls && (drag.supportedActions & Qt.CopyAction)
+                    && Array.from(drag.urls).some(url => backendManager.acceptsDocument(url)))
+                drag.accept(Qt.CopyAction);
+            else drag.accepted = false;
+        }
+        // Explorer can propose Move for a drag from the same drive.
+        onPositionChanged: drag => {
+            if (drag.supportedActions & Qt.CopyAction) drag.accept(Qt.CopyAction);
+            else drag.accepted = false;
         }
         onDropped: drop => {
             if ((drop.supportedActions & Qt.CopyAction) && board.dropDocuments(drop.urls, drop.x, drop.y))
@@ -1966,12 +2015,12 @@ Item {
         }
     }
 
-    function addEntityWidget(installation, entity, worldPosition, inspect) {
+    function addEntityWidget(installation, entity, worldPosition, inspect, standalone = false) {
         if (exiting || _exitRunning || _applyingProfile)
             return "";
         // Sensor Browser can add while the canvas is still showing its startup animation.
         loadAfterSplash();
-        if (isDashboard) {
+        if (isDashboard && !standalone) {
             const binding = dashboardSettings.display;
             if (!dashboardData?.document?.views || dashboardData.error || !binding?.installationId || binding.reviewRequired ||
                     binding.installationId !== installation.id || dashboardView < 0) {
@@ -2015,8 +2064,12 @@ Item {
         return definition("HaEntity").initialHeight;
     }
 
+    function showWidgetLimit() {
+        widgetLimitReached(qsTr("This grid has reached its limit of %1 widgets. Remove a widget or choose another profile.").arg(backendManager.maximumWidgets));
+    }
+
     function addWidget(kind, screenX, screenY, worldPosition, inspect, entity) {
-        if (isDashboard || !profileReady || _applyingProfile || _exitRunning || _activeProfileName !== currentProfileName())
+        if (!profileReady || _applyingProfile || _exitRunning || _activeProfileName !== currentProfileName())
             return "";
         if (exiting || !definition(kind).view && !definition(kind).page)
             return "";
@@ -2029,22 +2082,34 @@ Item {
             openInspector(page);
             return "";
         }
-        if (cardsModel.count >= backendManager.maximumWidgets) {
-            widgetLimitReached(qsTr("This grid has reached its limit of %1 widgets. Remove a widget or choose another profile.").arg(backendManager.maximumWidgets));
+        if (cardsModel.count + (isDashboard ? 1 : 0) >= backendManager.maximumWidgets) {
+            showWidgetLimit();
             return "";
         }
         const baseW = kind === "JumpLink" ? measuredJumpWidth(qsTr("Choose destination")) : kind === "HomeMarker" ? measuredJumpWidth(qsTr("Home")) : definition(kind).initialWidth || 320;
         const baseH = kind === "HaEntity" && entity ? initialEntityHeight(entity)
             : isNavigationKind(kind) ? 44 : definition(kind).initialHeight || 200;
-        const viewport = viewportForLayout();
-        if (worldPosition) {
-            viewport.x = safeNumber(worldPosition.x, viewport.x);
-            viewport.y = safeNumber(worldPosition.y, viewport.y);
-        } else if (screenX !== undefined)
-            viewport.x = (offsetX + clamp(screenX, 32, Math.max(32, width - baseW * zoom - 32))) / zoom;
-        if (!worldPosition && screenY !== undefined)
-            viewport.y = (offsetY + clamp(screenY, 32, Math.max(32, height - baseH * zoom - 32))) / zoom;
-        const spawn = BoardLayout.openPosition(getWidgetsSnapshot(true), viewport, baseW, baseH, snapToGrid ? gridSize : 0);
+        const openEditor = inspect !== false && !!definition(kind).editor;
+        const viewWidth = placementWidth(openEditor);
+        let spawn;
+        if (worldPosition || screenX !== undefined || screenY !== undefined) {
+            const point = Qt.point(safeNumber(worldPosition?.x, (offsetX + safeNumber(screenX, 32)) / zoom),
+                                   safeNumber(worldPosition?.y, (offsetY + safeNumber(screenY, 32)) / zoom));
+            spawn = placeAtPoint(point, baseW, baseH, 1, viewWidth);
+        } else {
+            spawn = BoardLayout.openPosition(getWidgetsSnapshot(true), viewportForLayout(viewWidth),
+                                             baseW, baseH, snapToGrid ? gridSize : 0);
+        }
+        const newId = appendWidget(kind, spawn, baseW, baseH);
+        if (inspect !== false)
+            selectWidget(newId);
+        revealWidgetBounds({x: spawn.x, y: spawn.y, width: baseW, height: baseH}, viewWidth);
+        if (openEditor)
+            openInspector("widget", newId);
+        return newId;
+    }
+
+    function appendWidget(kind, spawn, baseW, baseH) {
         const newId = _newIdKey();
         const number = _nextIndexForKind(kind);
         cardsModel.append({
@@ -2063,12 +2128,6 @@ Item {
         });
         tidyUndo = [];
         layoutRevision++;
-        if (inspect !== false)
-            selectWidget(newId);
-        if (spawn.y * zoom - offsetY + baseH * zoom > height - 16)
-            centerOnWidgetId(newId);
-        if (inspect !== false && definition(kind).editor)
-            openInspector("widget", newId);
         scheduleAutoSave("addWidget");
         return newId;
     }
@@ -2124,7 +2183,7 @@ Item {
         id: world
         objectName: "world"
         enabled: !board.exiting
-        z: 0
+        z: board.isDashboard ? 11 : 0
         x: -board.offsetX
         y: -board.offsetY
         scale: board.zoom
@@ -2448,7 +2507,7 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         anchors.top: parent.top
         anchors.topMargin: 4
-        z: 11
+        z: 12
         visible: dashboardLoader.active && (!board.dashboardSettings.display?.installationId ||
             !!board.dashboardSettings.display?.reviewRequired)
         text: qsTr("Review dashboard and choose a home")

@@ -13,6 +13,7 @@ ColumnLayout {
     required property var controller
     property bool active: visible
     readonly property bool browsingHomeAssistant: origin.currentIndex === 1
+    function showPcReadings() { origin.currentIndex = 0; }
     onBrowsingHomeAssistantChanged: {
         if (!ready) return;
         if (browsingHomeAssistant) {

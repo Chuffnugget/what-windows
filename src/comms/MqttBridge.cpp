@@ -124,6 +124,7 @@ void MqttBridge::reportTraffic() {
 void MqttBridge::configure(QJsonObject options, QString id, QString token) {
     stop();
     emit progress("disabled");
+    testingBroker = false;
     config = options;
     device = id;
     secret = token;
@@ -135,6 +136,17 @@ void MqttBridge::configure(QJsonObject options, QString id, QString token) {
     }
     if (!config["enabled"].toBool())
         emit status("MQTT disabled");
+    start();
+}
+
+// A dedicated, short-lived client, using the same trust store, certificates
+// and credentials as normal operation. Stop at CONNACK before any subscribe.
+void MqttBridge::testBroker(QJsonObject options) {
+    Q_ASSERT(!client);
+    testingBroker = true;
+    config = options;
+    config["enabled"] = true;
+    device = "test";
     start();
 }
 
@@ -174,12 +186,16 @@ void MqttBridge::start() {
     attemptClock.start();
     lastReceived.invalidate();
     debug("connection attempt started; MQTT 3.1.1; clean session; keepalive=15 s; connect_timeout=10 s");
-    for (const auto &name : {"ca", "certificate", "key"}) {
-        const auto path = config[name].toString();
-        if (!path.isEmpty() && (!QFileInfo(path).isFile() || !QFileInfo(path).isReadable())) {
-            emit status("MQTT certificate/key file is not readable; check the configured paths");
-            emit progress("failed");
-            return;
+    const bool tls = config["tls"].toBool(true);
+    // Preserve dormant paths for a later switch back to TLS without touching the files.
+    if (tls) {
+        for (const auto &name : {"ca", "certificate", "key"}) {
+            const auto path = config[name].toString();
+            if (!path.isEmpty() && (!QFileInfo(path).isFile() || !QFileInfo(path).isReadable())) {
+                emit status("MQTT certificate/key file is not readable; check the configured paths");
+                emit progress("failed");
+                return;
+            }
         }
     }
     usedSessions.clear();
@@ -189,7 +205,7 @@ void MqttBridge::start() {
     auto host = config["host"].toString();
     if (host.contains(':') && !host.startsWith('['))
         host = "[" + host + "]";
-    const auto uri = (config["tls"].toBool(true) ? "ssl://" : "tcp://") + host + ":" +
+    const auto uri = (tls ? "ssl://" : "tcp://") + host + ":" +
                      QString::number(config["port"].toInt(8883));
     const auto clientId = ("what-" + device + "-" + epoch.left(8)).toUtf8();
     MQTTAsync_createOptions create = MQTTAsync_createOptions_initializer;
@@ -210,7 +226,7 @@ void MqttBridge::start() {
     ca = config["ca"].toString().toUtf8();
     certificate = config["certificate"].toString().toUtf8();
     key = config["key"].toString().toUtf8();
-    if (config["tls"].toBool(true) && ca.isEmpty()) {
+    if (tls && ca.isEmpty()) {
         // Paho/OpenSSL does not load the Windows certificate store itself.
         defaultCa = std::make_unique<QTemporaryFile>();
         if (!defaultCa->open()) {
@@ -242,7 +258,7 @@ void MqttBridge::start() {
     ssl.trustStore = ca.isEmpty() ? nullptr : ca.constData();
     ssl.keyStore = certificate.isEmpty() ? nullptr : certificate.constData();
     ssl.privateKey = key.isEmpty() ? nullptr : key.constData();
-    if (config["tls"].toBool(true))
+    if (tls)
         options.ssl = &ssl;
     emit progress("connecting");
     const int rc = MQTTAsync_connect(client, &options);
@@ -278,6 +294,10 @@ void MqttBridge::callbackFailure(const char *operation, int code) {
             // Do not copy Paho's raw error text: it may contain endpoint details.
             debug(QString("%1 failed; code=%2; elapsed_ms=%3; retry=5 s")
                       .arg(operation).arg(code).arg(attemptClock.elapsed()));
+            if (testingBroker) {
+                emit progress(code == 4 || code == 5 ? "denied" : "failed");
+                return;
+            }
             if (qstrcmp(operation, "connect") == 0 && (code == 4 || code == 5))
                 debug("broker refused authentication; check credentials and broker access rules");
             lost();
@@ -319,6 +339,10 @@ int MqttBridge::message(void *context, char *topic, int length, MQTTAsync_messag
 void MqttBridge::connected() {
     if (!client)
         return;
+    if (testingBroker) {
+        emit progress("accepted");
+        return;
+    }
     online = true;
     debug(QString("broker connected; elapsed_ms=%1; subscribing to what/<device>/in")
               .arg(attemptClock.elapsed()));

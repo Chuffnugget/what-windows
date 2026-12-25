@@ -142,7 +142,7 @@ Popup {
             return;
         }
         if (entry.kind === "HaEntity" && entity && installation) {
-            board.addEntityWidget(installation, entity, position, true);
+            board.addEntityWidget(installation, entity, position, true, true);
             close();
             return;
         }
@@ -250,6 +250,17 @@ Popup {
                     glyph: "close"
                     Accessible.name: qsTr("Close widget picker")
                     onClicked: root.close()
+                }
+            }
+            ActionButton {
+                objectName: "appendLovelaceCard"
+                Layout.fillWidth: true
+                visible: !!root.board?.isDashboard && !root.browsing && !root.selectedEntity
+                glyph: "dashboard"
+                text: qsTr("Add Lovelace card to this view")
+                onClicked: {
+                    root.close();
+                    root.board.openLovelace("append");
                 }
             }
             ActionButton {

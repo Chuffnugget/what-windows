@@ -276,8 +276,25 @@ function controlValue(row, field) {
 function attributeValue(row, binding) {
     return binding.attribute ? (row.attributes || {})[binding.attribute] : row.state;
 }
-function readable(value) {
-    return value === undefined || value === null || typeof value === "object" ? "—" : String(value);
+// Local samples bypass the publishing policy. Format only the label, keeping
+// the original state for plots, templates, comparisons and control inputs.
+function readable(value, digits, row) {
+    if (value == null || typeof value === "object") return "—";
+    const text = String(value);
+    const explicit = Number.isInteger(digits) && digits >= 0 && digits <= 6;
+    if (typeof value !== "number" && (typeof value !== "string" || !text.trim())) return text;
+    if (!explicit && typeof value === "string") {
+        // A text field, option, zero-padded identifier or version is not a measurement.
+        if (["input_text", "text", "input_select", "select", "update"].includes(row?.domain)
+            || !/^[+-]?(?:(?:0|[1-9]\d*)(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(text)) return text;
+    }
+    const number = Number(value);
+    if (!Number.isFinite(number) || Math.abs(number) > Number.MAX_SAFE_INTEGER) return text;
+    if (explicit) return number.toLocaleString(Qt.locale(), "f", digits);
+    if (Number.isInteger(number)) return String(number);
+    const fixed = number.toFixed(2);
+    const places = fixed.endsWith(".00") ? 0 : fixed.endsWith("0") ? 1 : 2;
+    return (Number(fixed) || 0).toLocaleString(Qt.locale(), "f", places);
 }
 
 function requestedLightState(service, data, wasOn) {

@@ -7,20 +7,32 @@ import "../components"
 DragScrollView {
     id: settingsScroll
 
-    function saveConnection() {
-        if (!ready || !connectionDirty || !port.acceptableInput)
-            return;
-        connectionDirty = false;
+    // The port stays a draft across focus changes and connection tests.
+    // Changing the live listener can disconnect every paired home.
+    function applyPort() {
+        if (!ready || !connectionDirty || !validPort) return;
+        lanTest.reset();
         controller.saveApiPort(Number(port.text));
-        port.text = String(controller.configuredPort());
+        savedPort = controller.configuredPort();
+        // Leave a rejected port in the field for correction or another test.
+        if (Number(port.text) === savedPort) port.text = String(savedPort);
     }
 
-    // Debounce typing; do not save the initial values while controls are being populated.
-    function queueConnectionSave() {
-        if (ready) {
-            connectionDirty = true;
-            connectionSave.restart();
+    Connections {
+        target: settingsScroll.controller
+        function onApiPortChangeFailed(rejectedPort, message) {
+            // A late bind failure must not overwrite a newer edit or its test.
+            if (Number(port.text) !== rejectedPort) return;
+            settingsScroll.savedPort = settingsScroll.controller.configuredPort();
+            lanTest.reset();
+            lanTest.notice = message;
         }
+    }
+
+    function flushHeartbeat() {
+        if (!heartbeatSave.running) return;
+        heartbeatSave.stop();
+        controller.saveHeartbeat(publishing.value);
     }
 
     Timer {
@@ -30,16 +42,10 @@ DragScrollView {
         onTriggered: controller.saveHeartbeat(publishing.value)
     }
 
-    Timer {
-        id: connectionSave
-
-        interval: 650
-        onTriggered: settingsScroll.saveConnection()
-    }
-
     Component.onCompleted: {
         publishing.value = status.publishSeconds;
-        port.text = String(status.configuredPort);
+        savedPort = controller.configuredPort();
+        port.text = String(savedPort);
         Qt.callLater(function () {
             settingsScroll.ready = true;
         });
@@ -50,11 +56,14 @@ DragScrollView {
         const sections = {
             portable: portableSection,
             connection: connectionSection,
+            localDelivery: localDeliverySection,
+            startup: startupSection,
             updates: updatesSection
         };
         const section = sections[name];
         if (!section)
             return;
+        if (section === localDeliverySection) connectionSection.expanded = true;
         section.expanded = true;
         Qt.callLater(section.reveal);
     }
@@ -70,11 +79,15 @@ DragScrollView {
     required property var updater
     property string configurationMessage: ""
     property bool ready: false
-    property bool connectionDirty: false
+    property int savedPort: 0
+    readonly property bool connectionDirty: port.text !== String(savedPort)
+    readonly property bool validPort: port.acceptableInput && /^[0-9]{4,5}$/.test(port.text)
     // A late listener failure can restore the previous port after a save.
     onStatusChanged: {
-        if (ready && !connectionDirty && port.text !== String(status.configuredPort))
-            port.text = String(status.configuredPort);
+        if (!ready || savedPort === status.configuredPort) return;
+        const keepDraft = connectionDirty;
+        savedPort = controller.configuredPort();
+        if (!keepDraft) port.text = String(savedPort);
     }
     signal notification(string message)
     signal entityCleanupRequested(string homeId, string homeName)
@@ -305,10 +318,11 @@ DragScrollView {
             }
 
             SettingsSection {
+                id: localDeliverySection
                 title: "Local Pairing and Delivery"
                 detail: "Shared listening port and connection heartbeat"
                 query: settingsSearch.text
-                keywords: "api websocket local port heartbeat"
+                keywords: "api websocket local port heartbeat test LAN connection"
                 HintLabel {
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
@@ -322,9 +336,7 @@ DragScrollView {
                         implicitWidth: 130
                         maximumLength: 5
                         validator: IntValidator { bottom: 1024; top: 65535; locale: "C" }
-                        onTextEdited: settingsScroll.queueConnectionSave()
-                        onEditingFinished: settingsScroll.saveConnection()
-                        ToolTip.text: "Shared TLS port used when Home Assistant connects to this PC. Update paired installations if you change it."
+                        ToolTip.text: qsTr("Test a port without changing sharing. Choose Apply port to switch the listener.")
                     }
                     HintLabel { text: "Heartbeat" }
                     NumberInput {
@@ -335,6 +347,36 @@ DragScrollView {
                         unit: "s"
                         onValueModified: heartbeatSave.restart()
                         ToolTip.text: "How often WHAT sends a keepalive update to Home Assistant, even when readings have not changed. This does not control the Overview ECG. The ECG marks replies to separate checks sent every 5 seconds, confirming the Home Assistant integration is responding. Sensor sampling and Normal/Fast publishing use their own intervals."
+                    }
+                }
+                ConnectionTest {
+                    id: lanTest
+                    objectName: "settingsLanTest"
+                    Layout.fillWidth: true
+                    controller: settingsScroll.controller
+                    route: "lan"
+                    configuration: ({port: settingsScroll.validPort ? Number(port.text) : 0})
+                }
+                HintLabel {
+                    visible: settingsScroll.connectionDirty
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    text: settingsScroll.validPort
+                        ? qsTr("Saved port is %1. Applying a new port restarts active sharing. Update the port in Home Assistant too.").arg(settingsScroll.savedPort)
+                        : qsTr("Enter a port between 1024 and 65535. Saved port is %1.").arg(settingsScroll.savedPort)
+                }
+                RowLayout {
+                    visible: settingsScroll.connectionDirty
+                    ActionButton {
+                        objectName: "applyApiPort"
+                        text: qsTr("Apply port")
+                        enabled: settingsScroll.validPort && !lanTest.pending
+                        onClicked: settingsScroll.applyPort()
+                    }
+                    QuietButton {
+                        objectName: "resetApiPort"
+                        text: qsTr("Undo")
+                        onClicked: port.text = String(settingsScroll.savedPort)
                     }
                 }
                 HintLabel {

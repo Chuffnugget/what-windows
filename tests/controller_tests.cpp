@@ -575,6 +575,10 @@ private slots:
     void wizardKeepsSeparateRouteChoices();
     void wizardGuardsModuleDrafts();
     void wizardGuardsHomeDrafts();
+    void wizardKeepsDraftAcrossHomeLabelChanges();
+    void wizardReviewFollowsTransport();
+    void wizardReviewFollowsTraySharing();
+    void wizardFilmRespectsViewport();
     void ddcInputCapabilities();
     void ddcMonitorIdentity();
     void ddcLevelControl();
@@ -1467,6 +1471,14 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(editor, "edit", Q_ARG(QVariant, QVariantMap{})));
         auto *name = editor->findChild<QObject *>("installationName");
         QVERIFY(name);
+        QVERIFY(editor->findChild<QObject *>("installationLanTestButton"));
+        QVERIFY(editor->findChild<QObject *>("installationMqttTestButton"));
+        auto *test = editor->findChild<QObject *>("installationCloudTestButton");
+        QVERIFY(test && QMetaObject::invokeMethod(test,"clicked"));
+        auto *result = editor->findChild<QObject *>("installationCloudTestResult");
+        QVERIFY(result);
+        QTRY_VERIFY(!result->property("text").toString().isEmpty());
+        QCOMPARE(local.installations().size(), 1);
         name->setProperty("text", "Test House");
         QVERIFY(QMetaObject::invokeMethod(editor, "save"));
         QCOMPARE(local.installations().size(), 2);
@@ -1485,6 +1497,23 @@ private slots:
             QTest::qWait(400);
             QVERIFY(window->grabWindow().save(preview + "/installation-editor.png"));
         }
+        auto withPassword = local.installations().last().toMap();
+        withPassword["enabled"] = false;
+        withPassword["type"] = "mqtt";
+        withPassword["mqtt"] = QVariantMap{{"host","localhost"},{"port",1883},{"scope","local"},
+            {"tls",false},{"username","user"},{"ca",""},{"certificate",""},{"key",""}};
+        QVERIFY(local.saveInstallation(withPassword, "saved-fixture"));
+        QVERIFY(QMetaObject::invokeMethod(editor, "edit", Q_ARG(QVariant, local.installations().last())));
+        auto *password = editor->findChild<QObject *>("installationMqttPassword");
+        auto *clear = editor->findChild<QObject *>("installationClearMqttPassword");
+        QVERIFY(password && clear);
+        password->setProperty("text", "new-fixture");
+        clear->setProperty("checked", true);
+        QVERIFY(password->property("text").toString().isEmpty());
+        QVERIFY(!password->property("enabled").toBool());
+        QVERIFY(local.installations().last().toMap()["hasPassword"].toBool());
+        QVERIFY(QMetaObject::invokeMethod(editor, "save"));
+        QVERIFY(!local.installations().last().toMap()["hasPassword"].toBool());
     }
 
     void homeAssistantWebSettings() {
@@ -2530,6 +2559,18 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(window));
         QVERIFY(QMetaObject::invokeMethod(window, "openModule", Q_ARG(QVariant, QString("haweb"))));
         local.setModuleEnabled("haweb", true);
+        auto *fallback = visualItem(window->contentItem(), "hawebCloudUrl");
+        auto *testFallback = visualItem(window->contentItem(), "hawebCloudTestButton");
+        auto *fallbackResult = visualItem(window->contentItem(), "hawebCloudTestResult");
+        auto *primaryResult = visualItem(window->contentItem(), "hawebTestResult");
+        QVERIFY(fallback && testFallback && fallbackResult && primaryResult);
+        fallback->setProperty("text", "http://127.0.0.1/lovelace");
+        QVERIFY(QMetaObject::invokeMethod(testFallback, "clicked"));
+        QTRY_VERIFY(fallbackResult->property("text").toString().contains("HTTPS"));
+        QVERIFY(primaryResult->property("text").toString().isEmpty());
+        QVERIFY(local.homeAssistantWeb->options()["cloudUrl"].toString().isEmpty());
+        fallback->setProperty("text", "");
+        QVERIFY(fallbackResult->property("text").toString().isEmpty());
         const QMap<QString, QVariant> fields{{"hawebAddress", "https://example.com/dashboard"},
                                              {"hawebHotkey", "Ctrl+Alt+F12"},
                                              {"hawebScale", 125}, {"hawebMode", 1}};
@@ -13403,6 +13444,191 @@ private slots:
         QTRY_COMPARE(client.state(),QAbstractSocket::UnconnectedState);
     }
 
+    void cloudTestChecksOnlyHomeAssistantGreeting() {
+        QTemporaryDir dir;
+        const auto identity = TlsIdentity::renew(dir.path(), true);
+        const auto original = QSslConfiguration::defaultConfiguration();
+        auto trust = original;
+        trust.addCaCertificate(identity.certificate);
+        QSslConfiguration::setDefaultConfiguration(trust);
+        auto restore = qScopeGuard([&] { QSslConfiguration::setDefaultConfiguration(original); });
+        auto ssl = trust;
+        ssl.setLocalCertificate(identity.certificate);
+        ssl.setPrivateKey(identity.key);
+        ssl.setPeerVerifyMode(QSslSocket::VerifyNone);
+        Controller local(dir.path(), true);
+        local.stopService();
+        const auto saved = local.installationConfiguration();
+        QWebSocketServer cloud("Home Assistant", QWebSocketServer::SecureMode);
+        cloud.setSslConfiguration(ssl);
+        QVERIFY(cloud.listen(QHostAddress::LocalHost, 0));
+        int connections = 0;
+        int messages = 0;
+        connect(&cloud, &QWebSocketServer::newConnection, &cloud, [&] {
+            auto *socket = cloud.nextPendingConnection();
+            socket->setParent(&cloud);
+            QCOMPARE(socket->requestUrl().path(), "/api/websocket");
+            QVERIFY(!socket->requestUrl().hasQuery());
+            connect(socket, &QWebSocket::textMessageReceived, socket, [&] { ++messages; });
+            connect(socket, &QWebSocket::binaryMessageReceived, socket, [&] { ++messages; });
+            socket->sendTextMessage(++connections == 2 ? R"({"type":"unrelated"})" : R"({"type":"auth_required"})");
+        });
+        QSignalSpy results(&local, &Controller::connectionTestFinished);
+        const auto address = QString("https://127.0.0.1:%1").arg(cloud.serverPort());
+        for (int i = 1; i <= 2; ++i) {
+            local.testConnection("cloud", {{"url", address}}, {}, false);
+            QTRY_COMPARE_WITH_TIMEOUT(results.size(), i, 10000);
+            QCOMPARE(connections, i);
+            QVERIFY2(results.last()[1].toBool() == (i == 1), qPrintable(results.last()[2].toString()));
+        }
+        local.testConnection("webCloud", {{"url", address + "/dashboard/kitchen?view=1#panel"}}, {}, false);
+        QTRY_COMPARE_WITH_TIMEOUT(results.size(), 3, 10000);
+        QVERIFY2(results.last()[1].toBool(), qPrintable(results.last()[2].toString()));
+        QCOMPARE(connections, 3);
+        QCOMPARE(messages, 0);
+        QCOMPARE(local.installationConfiguration(), saved);
+    }
+
+    void lanResultsFollowSharingLifecycle() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        QTRY_VERIFY(local.server.isListening());
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl("qrc:/qml/components/ConnectionTest.qml"));
+        std::unique_ptr<QObject> test(component.createWithInitialProperties({
+            {"controller", QVariant::fromValue(&local)}, {"route","lan"}, {"objectName","lan"},
+            {"configuration", QVariantMap{{"port",local.activePort}}}}));
+        QVERIFY2(test, qPrintable(component.errorString()));
+        auto *button = test->findChild<QObject *>("lanButton");
+        QVERIFY(button && QMetaObject::invokeMethod(button, "clicked"));
+        QTRY_VERIFY(test->property("success").toBool());
+        local.stopTrayConnection();
+        QVERIFY(!test->property("success").toBool());
+        QVERIFY(test->property("result").toString().isEmpty());
+        QSignalSpy results(&local, &Controller::connectionTestFinished);
+        QVERIFY(QMetaObject::invokeMethod(button, "clicked"));
+        QTRY_COMPARE(results.size(), 1);
+        QVERIFY(local.startService());
+        QVERIFY(test->property("result").toString().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(button, "clicked"));
+        QVERIFY(!test->property("pending").toString().isEmpty());
+        local.stopTrayConnection();
+        QVERIFY(test->property("pending").toString().isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(results.size(), 2, 7000);
+        QVERIFY(test->property("result").toString().isEmpty());
+    }
+
+    void optionalConnectionTestsLeaveInstallationsUntouched() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true);
+        QTRY_VERIFY(local.server.isListening() && local.activePort > 0);
+        const auto saved = local.installationConfiguration();
+        QSignalSpy results(&local, &Controller::connectionTestFinished);
+        const auto lan = local.testConnection("lan", {{"port", local.activePort}}, {}, false);
+        QTRY_COMPARE(results.size(), 1);
+        QCOMPARE(results.first()[0].toString(), lan);
+        QVERIFY2(results.first()[1].toBool(), qPrintable(results.first()[2].toString()));
+
+        const auto bad = local.testConnection("cloud", {{"url", "http://example.invalid"}}, {}, false);
+        QTRY_COMPARE(results.size(), 2);
+        QCOMPARE(results.last()[0].toString(), bad);
+        QVERIFY(!results.last()[1].toBool());
+
+        QWebSocketServer web("Home Assistant", QWebSocketServer::NonSecureMode);
+        QVERIFY(web.listen(QHostAddress::LocalHost, 0));
+        connect(&web, &QWebSocketServer::newConnection, &web, [&] {
+            auto *socket = web.nextPendingConnection();
+            socket->setParent(&web);
+            QCOMPARE(socket->requestUrl().path(), "/api/websocket");
+            socket->sendTextMessage(R"({"type":"auth_required"})");
+        });
+        local.testConnection("web", {{"url", QString("http://127.0.0.1:%1/lovelace").arg(web.serverPort())}}, {}, false);
+        QTRY_COMPARE(results.size(), 3);
+        QVERIFY2(results.last()[1].toBool(), qPrintable(results.last()[2].toString()));
+
+        QTcpServer broker;
+        QVERIFY(broker.listen(QHostAddress::LocalHost, 0));
+        QList<QByteArray> packets;
+        connect(&broker, &QTcpServer::newConnection, &broker, [&] {
+            auto *socket = broker.nextPendingConnection();
+            const auto index = packets.size();
+            packets.append(QByteArray{});
+            connect(socket, &QTcpSocket::readyRead, socket, [&, socket, index] {
+                auto &request = packets[index];
+                request += socket->readAll();
+                if (request.size() >= 2 && request.size() == 2 + quint8(request[1]))
+                    socket->write(QByteArray::fromHex("20020000"));
+            });
+        });
+        QVariantMap options{{"host","127.0.0.1"},{"port",broker.serverPort()},{"username","fixture"},
+                            {"tls",false},{"scope","local"},{"ca",""},{"certificate",""},{"key",""}};
+        local.testConnection("mqtt", {{"mqtt",options}}, "test-only", false);
+        QTRY_COMPARE(results.size(), 4);
+        QVERIFY2(results.last()[1].toBool(), qPrintable(results.last()[2].toString()));
+        QCOMPARE(packets.size(), 1);
+        const auto request = packets.first();
+        QVERIFY(request.contains("test-only"));
+        QVERIFY(!results.last()[2].toString().contains("test-only"));
+        QCOMPARE(quint8(request[0]), 0x10);
+        const auto remainder = request.mid(2 + quint8(request[1]));
+        QVERIFY(remainder.isEmpty() || remainder == QByteArray::fromHex("e000"));
+        QCOMPARE(local.installationConfiguration(),saved);
+
+        // A certificate-only edit must use exactly the credentials Save would retain.
+        local.stopService();
+        auto home = saved.first().toMap();
+        home["type"] = "mqtt";
+        home["enabled"] = false;
+        auto previous = options;
+        previous["ca"] = "previous-ca.pem";
+        previous["certificate"] = "previous-client.pem";
+        previous["key"] = "previous-client.key";
+        home["mqtt"] = previous;
+        QVERIFY(local.saveInstallation(home, "stored-fixture"));
+        const auto stored = local.installationConfiguration();
+        const auto probe = [&](QString password, bool clear, bool expectStored) {
+            const auto count = results.size();
+            const auto packetCount = packets.size();
+            local.testConnection("mqtt", {{"id", home["id"]}, {"mqtt", options}}, password, clear);
+            QTRY_COMPARE(results.size(), count + 1);
+            QVERIFY2(results.last()[1].toBool(), qPrintable(results.last()[2].toString()));
+            QCOMPARE(packets.size(), packetCount + 1);
+            QCOMPARE(packets.last().contains("stored-fixture"), expectStored);
+            if (!password.isEmpty()) QVERIFY(packets.last().contains(password.toUtf8()));
+            QVERIFY(!results.last()[2].toString().contains("stored-fixture"));
+            QCOMPARE(local.installationConfiguration(), stored);
+        };
+        probe({}, false, true);
+        probe("replacement", false, false);
+        probe({}, true, false);
+        // Conflicting actions must neither send nor persist the replacement.
+        QVERIFY(!local.saveInstallation(home, "replacement", true));
+        const auto priorCount = results.size();
+        const auto priorPackets = packets.size();
+        local.testConnection("mqtt", {{"id",home["id"]},{"mqtt",options}}, "replacement", true);
+        QTRY_COMPARE(results.size(), priorCount + 1);
+        QVERIFY(!results.last()[1].toBool());
+        QVERIFY(results.last()[2].toString().contains("Clear Saved Password"));
+        QCOMPARE(packets.size(), priorPackets);
+        options["ca"] = dir.filePath("missing-ca.pem");
+        options["certificate"] = dir.filePath("missing-client.pem");
+        probe({}, false, true);
+        auto secure = options;
+        secure["tls"] = true;
+        const auto beforeTls = results.size();
+        local.testConnection("mqtt", {{"mqtt",secure}}, {}, false);
+        QTRY_COMPARE(results.size(), beforeTls + 1);
+        QVERIFY(!results.last()[1].toBool());
+        QVERIFY(results.last()[2].toString().contains("private key"));
+        secure["key"] = dir.filePath("missing-client.key");
+        local.testConnection("mqtt", {{"mqtt",secure}}, {}, false);
+        QTRY_COMPARE(results.size(), beforeTls + 2);
+        QVERIFY(!results.last()[1].toBool());
+        QCOMPARE(packets.size(), priorPackets + 1);
+        options["username"] = "other-user";
+        probe({}, false, false);
+    }
+
     void wizardGuidedSetup() {
         QTemporaryDir dir;
         Controller local(dir.path(), true);
@@ -13420,6 +13646,11 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(window));
         const auto find = [&](const QString &name) { return visualItem(window->contentItem(),name); };
         auto clickItem = [&](const QString &name) {
+            // The return button changes the page geometry when it appears or
+            // disappears. Hit-test the layout a user can actually see.
+            QSignalSpy rendered(window, &QQuickWindow::frameSwapped);
+            window->update();
+            QTRY_VERIFY(!rendered.isEmpty());
             auto *item = find(name);
             QVERIFY2(item && item->isVisible() && item->isEnabled(), qPrintable(name));
             const auto centre = item->mapToScene(QPointF(item->width()/2,item->height()/2)).toPoint();
@@ -13444,15 +13675,10 @@ private slots:
             auto *film = find("wizardFilm");
             QVERIFY(film);
             QCOMPARE(film->property("desktop").toBool(), desktop);
-            QVERIFY(!film->property("playing").toBool());
-            clickItem("wizardPlayback");
+            QVERIFY(!find("wizardPlayback"));
+            QCOMPARE(film->property("time").toReal(), 0.);
+            local.setAnimationsEnabled(true);
             QTRY_VERIFY(film->property("time").toReal() > 0.005);
-            clickItem("wizardPlayback");
-            const qreal progress = film->property("time").toReal();
-            QTest::qWait(75);
-            QCOMPARE(film->property("time").toReal(), progress);
-            clickItem("wizardPlayback");
-            QTRY_VERIFY(film->property("time").toReal() > progress);
             window->hide();
             QTRY_VERIFY(!film->property("presented").toBool());
             const qreal hidden = film->property("time").toReal();
@@ -13461,6 +13687,8 @@ private slots:
             window->show();
             QVERIFY(QTest::qWaitForWindowExposed(window));
             QTRY_VERIFY(film->property("time").toReal() > hidden);
+            local.setAnimationsEnabled(false);
+            QTRY_VERIFY(!window->property("animationsEnabled").toBool());
         };
         exercisePreview(false);
         clickItem("wizardNoConnection");
@@ -13482,9 +13710,48 @@ private slots:
         find("wizardRoute")->setProperty("currentIndex",2);
         clickItem("wizardNext");
         QCOMPARE(wizard->property("step").toInt(),0); // Cloud requires an address.
+        QVERIFY(find("wizardLanTestButton") && find("wizardCloudTestButton"));
+        clickItem("wizardStep1");
+        clickItem("wizardStep3");
+        clickItem("wizardStep4");
+        QVERIFY(find("wizardReview"));
+        // Review jumps to the real settings, retaining the unsaved Connection form.
+        QTRY_VERIFY(find("wizardReview_localDelivery") && find("wizardReview_localDelivery")->isVisible());
+        clickItem("wizardReview_localDelivery");
+        QTRY_COMPARE(window->property("previewPage").toInt(), 2);
+        QTRY_VERIFY(find("portInput") && find("portInput")->isVisible());
+        QTRY_VERIFY(find("heartbeatInput") && find("heartbeatInput")->isVisible());
+        const int originalPort = local.configuredPort();
+        find("portInput")->setProperty("text", originalPort == 18879 ? "18880" : "18879");
+        find("heartbeatInput")->setProperty("value", 17);
+        QVERIFY(QMetaObject::invokeMethod(find("heartbeatInput"), "valueModified"));
+        clickItem("returnToWizardReview");
+        QTRY_COMPARE(window->property("previewPage").toInt(), 10);
+        QCOMPARE(find("wizardPage"), wizard);
+        QCOMPARE(wizard->property("step").toInt(), 4);
+        QCOMPARE(local.configuredPort(), originalPort);
+        QCOMPARE(local.publishTimer.interval(), 17000);
+        clickItem("wizardReview_startup");
+        QTRY_VERIFY(find("windowsStartupSetting") && find("windowsStartupSetting")->isVisible());
+        clickItem("returnToWizardReview");
+        QTRY_VERIFY(find("wizardReview_sensors")->isVisible());
+        clickItem("wizardReview_sensors");
+        QTRY_COMPARE(window->property("previewPage").toInt(), 1);
+        QTRY_VERIFY(find("sensorBrowserOrigin") && find("sensorBrowserOrigin")->isVisible());
+        QCOMPARE(find("sensorBrowserOrigin")->property("currentIndex").toInt(), 0);
+        clickItem("returnToWizardReview");
+        QTRY_COMPARE(window->property("previewPage").toInt(), 10);
+        QTRY_VERIFY(find("wizardStep0")->isVisible());
+        clickItem("wizardStep0");
+        QCOMPARE(wizard->property("step").toInt(), 0);
+        QCOMPARE(find("wizardName")->property("text").toString(), QString("Fixture"));
+        QCOMPARE(find("wizardRoute")->property("currentIndex").toInt(), 2);
         QVERIFY(find("wizardUrl"));
         find("wizardUrl")->setProperty("text","https://home.example.invalid");
+        capture("dual");
         clickItem("wizardNext");
+        if (wizard->property("step").toInt() == 0)
+            capture("validation");
         QTRY_COMPARE(wizard->property("step").toInt(),1);
         QCOMPARE(local.installations().size(),1);
         const auto saved = local.installations().first().toMap();
@@ -13509,8 +13776,14 @@ private slots:
         QVERIFY(!find("wizardEditor_desktop"));
         capture("modules");
         clickItem("wizardNext");
+        QCOMPARE(wizard->property("step").toInt(),4);
+        QVERIFY(find("wizardReview"));
+        capture("review");
+        clickItem("wizardNext");
         QTRY_COMPARE(window->property("previewPage").toInt(),0);
         QVERIFY(!local.wizardState()["showOnLaunch"].toBool());
+        // Finish changes the destination before the outgoing page is unloaded.
+        QTRY_VERIFY(draftPage.isNull());
         // Simulate an upgrade. Existing settings are not part of this flow.
         local.newWizardFeatures = {"obs","network","update_restart"};
         emit local.wizardStateChanged();
@@ -15127,6 +15400,9 @@ private slots:
         port->setProperty("text", "18879");
         QVERIFY(QMetaObject::invokeMethod(port, "textEdited"));
         QVERIFY(QMetaObject::invokeMethod(port, "editingFinished"));
+        QCOMPARE(local.configuredPort(), 18878);
+        auto *apply = page->findChild<QObject *>("applyApiPort");
+        QVERIFY(apply && QMetaObject::invokeMethod(apply, "clicked"));
         QCOMPARE(local.configuredPort(), 18879);
         QCOMPARE(local.publishTimer.interval(), 17000);
         QCOMPARE(local.settings.value("publish_seconds").toInt(), 17);
@@ -15137,6 +15413,21 @@ private slots:
         QCOMPARE(local.configuredPort(), 18879);
         QCOMPARE(local.sampleTimer.interval(), 2500);
         QCOMPARE(local.settings.value("license").toString(), QString("free"));
+
+        // A delayed bind rejection keeps the rejected draft and restores Undo's target.
+        auto *feedback = page->findChild<QObject *>("settingsLanTestResult");
+        auto *undo = page->findChild<QObject *>("resetApiPort");
+        QVERIFY(feedback && undo);
+        local.settings.setValue("port", 18878);
+        emit local.apiPortChangeFailed(18879, "Port 18879 became unavailable.");
+        QCOMPARE(port->property("text").toString(), QString("18879"));
+        QVERIFY(feedback->property("text").toString().contains("18879"));
+        port->setProperty("text", "18880");
+        emit local.apiPortChangeFailed(18879, "Stale error");
+        QCOMPARE(port->property("text").toString(), QString("18880"));
+        QVERIFY(feedback->property("text").toString().isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(undo, "clicked"));
+        QCOMPARE(port->property("text").toString(), QString("18878"));
     }
 
     void qmlScopedSharingAndCloudPermissions() {
@@ -23036,6 +23327,21 @@ private slots:
         freePort.close();
         port->setProperty("text", QString::number(nextPort));
         QVERIFY(QMetaObject::invokeMethod(port, "textEdited"));
+        QVERIFY(QMetaObject::invokeMethod(port, "editingFinished"));
+        QTest::qWait(750); // Neither losing focus nor the old debounce can apply the draft.
+        QCOMPARE(local.activePort, oldPort);
+        auto *testLan = item("settingsLanTestButton");
+        auto *apply = item("applyApiPort");
+        auto *undo = item("resetApiPort");
+        QVERIFY(testLan && apply && apply->isEnabled() && undo);
+        QSignalSpy results(&local, &Controller::connectionTestFinished);
+        QVERIFY(QMetaObject::invokeMethod(testLan, "clicked"));
+        QTRY_COMPARE(results.size(), 1);
+        QVERIFY2(results.last()[1].toBool(), qPrintable(results.last()[2].toString()));
+        QVERIFY(results.last()[2].toString().contains(QString::number(nextPort)));
+        QCOMPARE(local.activePort, oldPort);
+        QCOMPARE(local.configuredPort(), oldPort);
+        QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
         QTRY_COMPARE(local.activePort, nextPort);
         QVERIFY(local.server.isListening());
         QCOMPARE(local.settings.value("port").toInt(), nextPort);
@@ -23045,6 +23351,18 @@ private slots:
         port->setProperty("text", QString::number(occupied.serverPort()));
         QVERIFY(QMetaObject::invokeMethod(port, "textEdited"));
         QVERIFY(QMetaObject::invokeMethod(port, "editingFinished"));
+        QVERIFY(QMetaObject::invokeMethod(testLan, "clicked"));
+        QTRY_COMPARE(results.size(), 2);
+        QVERIFY2(!results.last()[1].toBool(), qPrintable(results.last()[2].toString()));
+        QVERIFY(results.last()[2].toString().contains(QString::number(occupied.serverPort())));
+        QCOMPARE(local.activePort, nextPort);
+        QVERIFY(QMetaObject::invokeMethod(apply, "clicked"));
+        QCOMPARE(port->property("text").toString(), QString::number(occupied.serverPort()));
+        auto *feedback = item("settingsLanTestResult");
+        QVERIFY(feedback && feedback->property("text").toString().contains(QString::number(occupied.serverPort())));
+        QCOMPARE(local.configuredPort(), nextPort);
+        QVERIFY(local.server.isListening());
+        QVERIFY(QMetaObject::invokeMethod(undo, "clicked"));
         QCOMPARE(port->property("text").toString(), QString::number(nextPort));
         QCOMPARE(local.configuredPort(), nextPort);
         window->setProperty("previewPage", 5);

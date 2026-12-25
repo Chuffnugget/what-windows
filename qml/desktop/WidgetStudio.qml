@@ -23,7 +23,7 @@ Popup {
     readonly property bool configuring: page === "properties" && !!widget
 
     function begin() {
-        if (!board.profileReady || board.isDashboard || board.exiting) return;
+        if (!board.profileReady || board.exiting) return;
         board.prepareStudio();
         page = "gallery";
         open();
@@ -110,7 +110,7 @@ Popup {
         id: entities
         EntityPicker {
             bridge: backendManager.homeAssistant
-            onChosen: (installation, row) => studio.configure(studio.board.addEntityWidget(installation, row, undefined, false))
+            onChosen: (installation, row) => studio.configure(studio.board.addEntityWidget(installation, row, undefined, false, true))
         }
     }
     Component {

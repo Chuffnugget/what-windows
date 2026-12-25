@@ -200,7 +200,7 @@ public:
     Q_INVOKABLE bool saveObs(int port, const QString &password, bool clear);
     Q_INVOKABLE bool checkNetwork(const QString &target, bool ping);
     Q_INVOKABLE void setPollingInterval(const QString &module, int milliseconds);
-    bool moduleEnabled(const QString &module) const;
+    Q_INVOKABLE bool moduleEnabled(const QString &module) const;
     bool readingModuleEnabled(const QJsonObject &row) const;
     bool readingBrowserEnabled(const QJsonObject &row) const;
 
@@ -378,6 +378,7 @@ public:
     Q_INVOKABLE void setSidebarLayout(int width, bool collapsed);
     Q_SIGNAL void sidebarChanged();
     QVariantMap wizardState() const;
+    Q_INVOKABLE QVariantMap wizardReviewInfo() const;
     Q_SIGNAL void wizardStateChanged();
     Q_INVOKABLE void finishWizard();
     Q_INVOKABLE QString routeChangeNotice(const QString &id, bool allowLan, const QString &url) const;
@@ -443,6 +444,9 @@ public:
     Q_INVOKABLE bool setDefaultInstallation(const QString &id);
     QVariantMap installationStatus() const;
     QString installationError() const { return installationFailure; }
+    Q_INVOKABLE bool canReuseBrokerPassword(const QVariantMap &home, const QVariantMap &mqtt) const;
+    Q_INVOKABLE QString testConnection(const QString &route, const QVariantMap &values,
+                                       const QString &password, bool clearPassword);
     Q_INVOKABLE bool saveInstallation(const QVariantMap &definition, const QString &password = {},
                                       bool clearPassword = false);
     Q_INVOKABLE bool setInstallationEnabled(const QString &id, bool enabled);
@@ -477,6 +481,9 @@ signals:
     void fluxControlResult(bool ok, const QString &message);
     void installationsChanged();
     void installationConfigurationChanged();
+    void connectionTestFinished(const QString &request, bool ok, const QString &message);
+    void lanEndpointChanged();
+    void apiPortChangeFailed(int port, const QString &message);
     void installationSaved(const QString &id);
     void certificateRenewalFinished(bool ok, const QString &message);
     void diagnosticReportChanged();
@@ -1003,6 +1010,7 @@ private:
     QString deviceId, token, fingerprint, serverStatus, discoveryStatus;
     int activePort = 0;
     QTimer sampleTimer, publishTimer;
+    int pendingConnectionTests = 0;
     NetworkService server;
     Discovery discovery;
     int clientCount = 0;

@@ -1,6 +1,8 @@
 #include "DesktopDocuments.h"
 #include "OfficePreview.h"
+#include <QBuffer>
 #include <QDir>
+#include <QImageReader>
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
@@ -32,7 +34,8 @@
 namespace {
 using winrt::check_hresult;
 using winrt::com_ptr;
-const QStringList formats = QStringLiteral("pdf docx pptx xlsx doc ppt xls txt log md rst csv tsv yaml yml json jsonl xml ini cfg conf toml sql css js ts py cpp h ps1 bat cmd html htm srt").split(' ');
+const QStringList pictures = QStringLiteral("png jpg jpeg bmp webp gif").split(' ');
+const QStringList formats = pictures + QStringLiteral("pdf docx pptx xlsx doc ppt xls txt log md rst csv tsv yaml yml json jsonl xml ini cfg conf toml sql css js ts py cpp h ps1 bat cmd html htm srt").split(' ');
 constexpr int maxText = 256 * 1024;
 constexpr int maxPart = 8 * 1024 * 1024;
 constexpr int maxPages = 2048;
@@ -393,6 +396,52 @@ QVariantMap DesktopDocuments::link(const QUrl &url) {
 }
 
 namespace {
+QVariantMap picture(const QString &path, const QString &extension) {
+    constexpr int maxPayload = 16 * 1024 * 1024;
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) return error("Cannot open this image.");
+    const bool gif = extension == "gif";
+    if (file.size() > (gif ? maxPayload : 64 * 1024 * 1024))
+        return error(gif ? "GIF previews support up to 16 MiB." : "Image previews support up to 64 MiB.");
+
+    // Inspect the exact bytes we will play. Do not expose a local file URL
+    // or allow a renamed file to select an unrelated image decoder.
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    if (gif) {
+        bytes = file.read(maxPayload + 1);
+        if (bytes.size() > maxPayload) return error("GIF previews support up to 16 MiB.");
+        buffer.open(QIODevice::ReadOnly);
+    }
+    QImageReader reader(gif ? static_cast<QIODevice *>(&buffer) : &file,
+                        extension == "jpg" ? QByteArray("jpeg") : extension.toLatin1());
+    reader.setAutoDetectImageFormat(false);
+    reader.setAutoTransform(true);
+    const auto size = reader.size();
+    const auto pixels = qint64(size.width()) * size.height();
+    if (size.isEmpty() || pixels > 48000000 || size.width() > 32768 || size.height() > 32768)
+        return error("Invalid image or dimensions above the 48 megapixel preview limit.");
+    if (gif) {
+        // AnimatedImage needs a frame cache to loop a sequential data URL.
+        const int frames = reader.imageCount();
+        if (frames < 1 || frames > 2000 || pixels * frames > 32 * 1024 * 1024)
+            return error("This GIF is too large to play in a widget.");
+        if (reader.read().isNull()) return error("Cannot decode this GIF.");
+    } else {
+        if (size.width() > 2048 || size.height() > 2048)
+            reader.setScaledSize(size.scaled(2048, 2048, Qt::KeepAspectRatio));
+        auto image = reader.read();
+        if (image.isNull()) return error("Cannot decode this image.");
+        image = image.convertToFormat(QImage::Format_ARGB32);
+        buffer.open(QIODevice::WriteOnly);
+        if (!image.save(&buffer, "PNG") || bytes.size() > maxPayload)
+            return error("Image too large to preview.");
+    }
+    const auto prefix = gif ? "data:image/gif;base64," : "data:image/png;base64,";
+    return {{"page", 0}, {"count", 1}, {"mode", gif ? "GIF" : "Image"}, {"animated", gif},
+            {"image", QString::fromLatin1(prefix) + QString::fromLatin1(bytes.toBase64())}};
+}
+
 QVariantMap readFile(const QString &reference, int page) {
     if (reference.isEmpty() || reference.size() > 180000) return error("Choose a document to preview.");
     const auto raw = QByteArray::fromBase64(reference.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
@@ -409,6 +458,7 @@ QVariantMap readFile(const QString &reference, int page) {
         return error("File missing or moved. Restore it and reload, or choose another document.");
     }
     const auto ext = info.suffix().toLower();
+    if (pictures.contains(ext)) return picture(path, ext);
     if (!QStringList{"pdf","docx","pptx","xlsx","doc","ppt","xls"}.contains(ext)) return plain(path);
     if (info.size() > 128 * 1024 * 1024) return error("Preview supports documents up to 128 MiB.");
     try {

@@ -63,10 +63,31 @@ use the [beta installers on Windows releases](https://github.com/Chuffnugget/wha
    extract it completely and run `WHAT.exe`.
 2. Install the [Home Assistant integration](https://github.com/Chuffnugget/what-integration#readme).
 3. Open **Wizard** to choose the connection, configure pairing and try the
-   animated Desktop preview. Reopening **Wizard** from the sidebar loads your
+   animated Desktop preview. Click any step to switch sections without losing a
+   draft. **Pairing** remembers your selection between steps, even while you
+   have edits open for a different home. **Review** reads saved settings
+   when you enter the step and distinguishes homes with the same name.
+   During a connection change it shows the active protocol and the one
+   being checked separately. It updates when the check succeeds or WHAT
+   keeps the previous connection.
+   Under **This PC**, open the relevant settings or choose which readings to
+   share. Use **Back to Wizard review** to see your saved changes.
+   The optional **Test connection** buttons in the Wizard and Settings use the
+   values in the form. You can finish setup while Home Assistant is offline.
+   The LAN check tests the running API or checks whether a proposed port is
+   available on this PC. In Settings, only **Apply port** changes the listener.
+   The cloud check looks for Home Assistant's sign-in prompt without signing in
+   or attempting WHAT pairing. In **Home Assistant Web > Connection and Recovery**,
+   **Test cloud fallback** checks the separate HTTPS fallback address before saving.
+   MQTT checks broker sign-in without subscribing or publishing.
+   Reopening **Wizard** from the sidebar loads your
    default home. Choose a different home at the top to review it without changing
    the default. Saved passwords stay hidden. A blank MQTT password keeps the
-   existing one for the same broker account. To pair another home, use **Overview > Pair This
+   existing one for Test and Save when the home, broker host, port, TLS mode
+   and username match, even if you change the certificate paths. Select **Clear
+   Saved Password** to test without a password and remove it on Save. Uncheck it
+   to enter a replacement. Local brokers with TLS off ignore certificate paths.
+   To pair another home, use **Overview > Pair This
    PC** or **Settings > Home Assistant
    Installations**. Add or select an installation, choose **WHAT API (Recommended)**
    or **MQTT**, and open its **Pairing** details.
@@ -155,7 +176,7 @@ PC access. See [remote API setup](documentation/REMOTE.md) and
 | --- | --- |
 | OBS Studio | Read-only scene, streaming, recording and performance sensors from the local OBS WebSocket server |
 | PC connectivity | Adapter, network and connection status plus one-time DNS and ping checks |
-| WHAT Desktop | Home Assistant readings and controls, a fullscreen widget editor, local document previews, Lovelace import, profiles, Home markers and jump links |
+| WHAT Desktop | Home Assistant readings and controls, sidebar and fullscreen editors, local document and animated GIF previews, Lovelace import, profiles, Home markers and jump links |
 | Windows | System sensors, security status, audio, media, displays, notifications, Dynamic Lighting and optional PC actions |
 | HWiNFO | Hardware readings exposed through HWiNFO shared memory |
 | Core Temp | Per-core and highest core temperatures, per-core load, clocks and supported voltage/power readings |

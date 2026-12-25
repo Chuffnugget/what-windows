@@ -13,24 +13,50 @@ ColumnLayout {
     property int step: 0
     property bool updatesOnly: false
     property bool skippedPairing: false
+    property bool modulesVisited: false
     property var features: []
-    property string installationId: controller.defaultInstallationId
+    // The connection editor resolves the default on entry. Keep its selection
+    // stable if the default is later changed from Settings.
+    property string installationId: ""
     readonly property bool blocksWebView: pairing.item?.blocksWebView === true
     readonly property var status: controller.info
-    readonly property var titles: ["Connection", "Pairing", "Desktop", "Modules"]
+    readonly property var titles: [qsTr("Connection"), qsTr("Pairing"), qsTr("Desktop"), qsTr("Modules"), qsTr("Review")]
     readonly property var prompts: ["How do you use Home Assistant?", "Pair this PC with your home",
-                                    "Would you like WHAT Desktop?", "Choose your modules"]
-    readonly property bool finalStep: step === 3
+                                    "Would you like WHAT Desktop?", "Choose your modules", qsTr("Review your setup")]
+    readonly property bool finalStep: step === 4 || (updatesOnly && step === 3)
     readonly property Item draft: connection.status === Loader.Ready && connection.item?.dirty ? connection.item
         : modules.status === Loader.Ready ? (modules.item?.draft ?? null) : null
     property bool reviewDraft: false
     onDraftChanged: reviewDraft = false
-    readonly property var homeState: controller.installationStatus[installationId] || {}
+    // Keep the choice outside the step loader. It can differ from the home
+    // being edited until the user explicitly selects or saves a connection.
+    property string pairingChoice: ""
+    readonly property string pairingHomeId: pairing.item?.selectedInstallationId || pairingChoice || installationId
+    readonly property var homeState: controller.installationStatus[pairingHomeId] || {}
     readonly property var desktop: controller.desktop
     signal action(string name)
+    signal pcSettingsRequested(string section)
     signal notify(string message)
     signal leave(int destination)
     spacing: Theme.spaceM
+
+    function selectConnection(id) {
+        pairingChoice = "";
+        installationId = id;
+    }
+
+    function refreshReview() {
+        reviewLoader.item?.snapshot();
+    }
+
+    Connections {
+        target: wizard.controller
+        function onInstallationConfigurationChanged() {
+            if (wizard.pairingChoice && !wizard.controller.installationConfiguration.some(
+                    home => home.id === wizard.pairingChoice))
+                wizard.pairingChoice = "";
+        }
+    }
 
     Component.onCompleted: {
         const state = controller.wizardState;
@@ -43,8 +69,9 @@ ColumnLayout {
         // Commit typed SpinBox values before checking for pending edits.
         wizard.forceActiveFocus();
         if (!draft) return true;
+        step = draft === connection.item ? 0 : 3;
         reviewDraft = true;
-        if (finalStep) {
+        if (step === 3) {
             draft.collapsed = false;
             draft.reveal();
         }
@@ -64,6 +91,15 @@ ColumnLayout {
         leave(destination);
     }
 
+    function goTo(index) {
+        // Tabs only navigate. Keep unfinished fields intact until an explicit
+        // save or discard, even when the user jumps straight to Review.
+        wizard.forceActiveFocus();
+        reviewDraft = false;
+        skippedPairing = false;
+        step = index;
+    }
+
     function next() {
         wizard.forceActiveFocus();
         if (step === 0) {
@@ -75,6 +111,8 @@ ColumnLayout {
     }
 
     onStepChanged: {
+        if (step === 3) modulesVisited = true;
+        if (connection.item && !connection.item.stale) connection.item.error = "";
         wizard.forceActiveFocus();
         scroll.contentItem.contentY = 0;
     }
@@ -85,22 +123,38 @@ ColumnLayout {
         visible: !wizard.updatesOnly
         Repeater {
             model: wizard.titles
-            delegate: ColumnLayout {
+            delegate: Button {
+                id: tab
                 required property int index
                 required property string modelData
+                objectName: "wizardStep" + index
                 Layout.fillWidth: true
+                Layout.minimumWidth: 0
                 Layout.preferredWidth: 1
-                spacing: Theme.spaceS
-                HintLabel {
-                    text: (parent.index + 1) + "   " + parent.modelData
-                    color: parent.index === wizard.step ? Theme.ink : Theme.muted
+                hoverEnabled: true
+                text: modelData
+                Accessible.name: text
+                Accessible.selected: index === wizard.step
+                onClicked: wizard.goTo(index)
+                contentItem: HintLabel {
+                    text: (tab.index + 1) + "   " + tab.text
+                    color: tab.index === wizard.step || tab.hovered ? Theme.ink : Theme.muted
                     font.weight: Font.DemiBold
+                    elide: Text.ElideRight
+                    verticalAlignment: Text.AlignVCenter
                 }
-                Rectangle {
-                    Layout.fillWidth: true
-                    implicitHeight: 3
-                    color: parent.index <= wizard.step ? Theme.accent : Theme.outline
-                    Behavior on color { ColorAnimation { duration: Theme.animationsEnabled ? 160 : 0 } }
+                background: Rectangle {
+                    implicitHeight: 40
+                    color: tab.hovered || tab.visualFocus ? Qt.alpha(Theme.accent, 0.10) : "transparent"
+                    radius: 5
+                    Rectangle {
+                        anchors.bottom: parent.bottom
+                        width: parent.width
+                        height: 3
+                        radius: 1.5
+                        color: tab.index === wizard.step || tab.visualFocus ? Theme.accent : Theme.outline
+                        Behavior on color { ColorAnimation { duration: Theme.animationsEnabled ? 160 : 0 } }
+                    }
                 }
             }
         }
@@ -136,7 +190,7 @@ ColumnLayout {
             }
 
             HintLabel {
-                visible: wizard.finalStep
+                visible: wizard.step === 3
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
                 text: wizard.updatesOnly
@@ -154,8 +208,8 @@ ColumnLayout {
 
                 Loader {
                     id: connection
-                    active: wizard.step === 0
-                    visible: active
+                    active: !wizard.updatesOnly
+                    visible: wizard.step === 0
                     Layout.fillWidth: true
                     Layout.preferredWidth: 340
                     Layout.minimumWidth: 0
@@ -163,9 +217,9 @@ ColumnLayout {
                     sourceComponent: WizardConnection {
                         controller: wizard.controller
                         installationId: wizard.installationId
-                        onHomeSelected: id => wizard.installationId = id
+                        onHomeSelected: id => wizard.selectConnection(id)
                         onReviewRequested: wizard.canLeave()
-                        onSaved: id => wizard.installationId = id
+                        onSaved: id => wizard.selectConnection(id)
                     }
                 }
 
@@ -225,7 +279,7 @@ ColumnLayout {
                     Layout.minimumWidth: 0
                     Layout.preferredWidth: 380
                     Layout.alignment: Qt.AlignTop
-                    Layout.preferredHeight: width * 0.59 + 44
+                    Layout.preferredHeight: width * 0.59
                     sourceComponent: WizardFilm {
                         inViewport: introduction.y + preview.y + preview.height > scroll.contentItem.contentY
                             && introduction.y + preview.y < scroll.contentItem.contentY + scroll.availableHeight
@@ -266,17 +320,39 @@ ColumnLayout {
                 sourceComponent: InstallationPairing {
                     controller: wizard.controller
                     backdropSource: wizard.backdropSource
-                    chosenInstallationId: wizard.installationId
-                    onSelectedInstallationIdChanged: if (selectedInstallationId) wizard.installationId = selectedInstallationId
+                    chosenInstallationId: wizard.pairingChoice || wizard.installationId
+                    onInstallationChosen: id => {
+                        if (connection.item?.dirty) wizard.pairingChoice = id;
+                        else wizard.selectConnection(id);
+                    }
                     onRenewCertificateRequested: wizard.action("certificate")
                     onNotification: message => wizard.notify(message)
                 }
             }
 
             Loader {
-                id: modules
-                active: wizard.finalStep && wizard.features.length > 0
+                id: reviewLoader
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                active: wizard.step === 4
                 visible: active
+                sourceComponent: WizardReview {
+                    controller: wizard.controller
+                    dirty: !!wizard.draft
+                    onPcSettingsRequested: section => wizard.pcSettingsRequested(section)
+                    onRequested: (index, homeId) => {
+                        wizard.goTo(index);
+                        if (!homeId || homeId === wizard.installationId) return;
+                        if (connection.item?.dirty) wizard.canLeave();
+                        else wizard.selectConnection(homeId);
+                    }
+                }
+            }
+
+            Loader {
+                id: modules
+                active: wizard.modulesVisited && wizard.features.length > 0
+                visible: wizard.step === 3
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
                 sourceComponent: WizardModules {
@@ -296,9 +372,9 @@ ColumnLayout {
             Layout.fillWidth: true
             wrapMode: Text.WordWrap
             color: Theme.warning
-            text: !wizard.draft ? "" : wizard.finalStep
+            text: !wizard.draft ? "" : wizard.step === 3
                 ? qsTr("%1 has unsaved changes. Save or apply them in the module, or discard them before continuing.").arg(wizard.draft.heading)
-                : qsTr("Save this connection or discard your edits before switching homes or skipping setup.")
+                : qsTr("Save this connection or discard your edits before switching homes or finishing setup.")
         }
         QuietButton {
             objectName: "wizardDiscard"
@@ -311,7 +387,7 @@ ColumnLayout {
         Layout.fillWidth: true
         text: connection.item?.error ?? ""
         textFormat: Text.PlainText
-        visible: !!text
+        visible: wizard.step === 0 && !!text
         wrapMode: Text.WordWrap
         color: Theme.warning
     }
@@ -337,8 +413,7 @@ ColumnLayout {
             objectName: "wizardBack"
             visible: !wizard.updatesOnly && wizard.step > 0
             text: "Back"
-            onClicked: if (wizard.canLeave())
-                wizard.step = wizard.step === 2 && wizard.skippedPairing ? 0 : wizard.step - 1
+            onClicked: wizard.goTo(wizard.step === 2 && wizard.skippedPairing ? 0 : wizard.step - 1)
         }
         Item { Layout.fillWidth: true }
         QuietButton {
@@ -366,7 +441,7 @@ ColumnLayout {
         ActionButton {
             objectName: "wizardNext"
             text: wizard.step === 0 ? (connection.item?.startOnSave ? "Save and start sharing" : "Save connection")
-                : wizard.finalStep ? "Finish" : "Next"
+                : wizard.finalStep ? "Finish" : wizard.step === 3 ? qsTr("Review setup") : "Next"
             primary: true
             onClicked: wizard.next()
         }

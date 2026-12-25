@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import ".."
+import "../Bindings.js" as Bindings
 import "../../../controls"
 
 DetailView {
@@ -36,7 +37,8 @@ DetailView {
             }
             PanelLabel {
                 Layout.maximumWidth: row.width / 2
-                text: [row.modelData.state, row.modelData.unit].filter(part => part !== undefined && part !== null && part !== "").join(" ")
+                text: [Bindings.readable(row.modelData.state ?? "", undefined, row.modelData), row.modelData.unit]
+                    .filter(part => part !== undefined && part !== null && part !== "").join(" ")
                 color: Theme.ink
                 maximumLineCount: 1
                 elide: Text.ElideRight

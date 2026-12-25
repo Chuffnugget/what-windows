@@ -490,7 +490,8 @@ ColumnLayout {
                     horizontalAlignment: Text.AlignRight
                     color: result.snapshotOnly || result.reading.available === false ? Theme.muted : Theme.secondary
                     text: result.reading.available === false ? qsTr("Unavailable")
-                          : [result.reading.state, result.reading.unit].filter(value => value != null && value !== "").join(" ")
+                          : [Bindings.readable(result.reading.state ?? "", undefined, result.reading), result.reading.unit]
+                              .filter(value => value != null && value !== "").join(" ")
                     wrapMode: Text.NoWrap
                     elide: Text.ElideRight
                     maximumLineCount: 1

@@ -380,8 +380,8 @@ bool Controller::saveInstallation(const QVariantMap &input, const QString &passw
     definition["name"] = definition["name"].toString().trimmed();
     definition["url"] = definition["url"].toString().trimmed();
     installationFailure = InstallationConfig::validate(definition);
-    if (password.size() > 4096)
-        installationFailure = "The MQTT password is too long.";
+    if (installationFailure.isEmpty())
+        installationFailure = InstallationConfig::validateBrokerPassword(password, clearPassword);
     if (!installationFailure.isEmpty()) {
         emit installationsChanged();
         return false;

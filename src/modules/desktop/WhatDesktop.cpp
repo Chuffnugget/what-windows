@@ -261,9 +261,12 @@ bool WhatDesktop::addEntityWidget(const QString &installationId, const QVariantM
         if (!showCanvas(window_ ? windowed_ : windowed(), false)) return false;
         auto *board = window_->property("workspaceBoard").value<QObject *>();
         QVariant widgetId;
+        // Sensor Browser adds to the current dashboard view when one is active.
+        const QVariant inspect = false;
+        const QVariant standalone = false;
         return board && QMetaObject::invokeMethod(board, "addEntityWidget", Q_RETURN_ARG(QVariant, widgetId),
             Q_ARG(QVariant, entry), Q_ARG(QVariant, QVariant(entity)), Q_ARG(QVariant, QVariant()),
-            Q_ARG(QVariant, QVariant(false))) && !widgetId.toString().isEmpty();
+            Q_ARG(QVariant, inspect), Q_ARG(QVariant, standalone)) && !widgetId.toString().isEmpty();
     }
     return false;
 }

@@ -97,9 +97,7 @@ function state(card, row) {
         const reading = key === "state" ? row.state : Bindings.actionValue(row.attributes, key)
         if (reading == null || typeof reading === "object") return "—"
         const unit = card.unit ?? (key === "state" ? row.unit : "")
-        const numeric = typeof reading === "number" || (typeof reading === "string" && reading.trim() && Number.isFinite(Number(reading)))
-        const value = numeric && Number.isInteger(card.precision) && card.precision >= 0 && card.precision <= 6
-            ? Number(reading).toLocaleString(Qt.locale(), "f", card.precision) : String(reading)
+        const value = Bindings.readable(reading, card.precision ?? card.decimals, row)
         return value + (unit ? " " + text(unit) : "")
     }).filter(Boolean).join(" · ")
 }

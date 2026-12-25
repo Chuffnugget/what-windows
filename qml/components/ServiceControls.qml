@@ -26,7 +26,7 @@ RowLayout {
     }
 
     ActionButton {
-        ToolTip.text: "Start the Home Assistant API service on the saved port. MQTT is controlled separately."
+        ToolTip.text: qsTr("Start sharing with all enabled Home Assistant installations using their saved API or MQTT settings.")
         text: "Start"
         primary: !controller.info.running
         enabled: !controller.info.running
@@ -38,14 +38,14 @@ RowLayout {
     }
 
     ActionButton {
-        ToolTip.text: "Stop Home Assistant API connections. Local collection and icons continue; MQTT is controlled separately."
+        ToolTip.text: qsTr("Stop sharing with all Home Assistant installations, including MQTT. Local sensor collection and icons continue.")
         text: "Stop"
         enabled: controller.info.running
         onClicked: controller.stopService()
     }
 
     ActionButton {
-        ToolTip.text: "Restart the Home Assistant API service using the saved settings. API clients will briefly disconnect."
+        ToolTip.text: qsTr("Restart sharing with the saved settings. All active API and MQTT connections will briefly disconnect.")
         text: "Restart"
         enabled: controller.info.running
 

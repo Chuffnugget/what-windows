@@ -1,7 +1,5 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Layouts
-import QtQuick.Shapes
 import "../controls"
 
 // Vector walkthroughs run on the scene graph at the display's refresh rate.
@@ -13,9 +11,8 @@ Item {
     required property bool mqtt
     required property int route
     property bool inViewport: true
-    property bool playing: Theme.animationsEnabled
     property real time: 0
-    readonly property real t: Theme.animationsEnabled || playing || time > 0 ? time : 0.79
+    readonly property real t: Theme.animationsEnabled ? time : 0.79
     readonly property bool presented: inViewport && visible && !!Window.window?.visible && Window.window.visibility !== Window.Minimized
     readonly property color cyan: "#40d6ff"
     readonly property color mint: "#89edbd"
@@ -28,13 +25,12 @@ Item {
     }
 
     FrameAnimation {
-        running: film.presented && film.playing
+        running: film.presented && Theme.animationsEnabled
         onTriggered: film.time = (film.time + Math.min(0.05, frameTime) / 8) % 1
     }
-    Connections {
-        target: Theme
-        function onAnimationsEnabledChanged() { film.playing = Theme.animationsEnabled; }
-    }
+    onRouteChanged: time = 0
+    onMqttChanged: time = 0
+    onDesktopChanged: time = 0
 
     component Caption: Text {
         font.family: "Segoe UI"
@@ -47,6 +43,12 @@ Item {
         radius: 15
         border.color: "#345773"
         color: "#182c41"
+    }
+
+    // Cache the fixed vector paths as images. The software renderer then clips them
+    // with the rest of the film, including on fractional-scale displays.
+    component SvgIcon: Image {
+        sourceSize: Qt.size(width * 2, height * 2)
     }
 
     Rectangle {
@@ -136,18 +138,9 @@ Item {
                 x: 40; y: 180; width: 270; height: 120
                 Caption { x: 18; y: 12; text: "Office" }
                 Caption { x: 169; y: 12; text: "21.8 °C"; color: film.cyan }
-                Shape {
-                    x: 16; y: 40
-                    ShapePath {
-                        fillColor: "transparent"
-                        strokeColor: film.cyan
-                        strokeWidth: 4
-                        capStyle: ShapePath.RoundCap
-                        startX: 0; startY: 53
-                        PathCubic { control1X: 31; control1Y: 53; control2X: 32; control2Y: 20; x: 65; y: 34 }
-                        PathCubic { control1X: 118; control1Y: 59; control2X: 131; control2Y: 2; x: 163; y: 25 }
-                        PathCubic { control1X: 197; control1Y: 47; control2X: 211; control2Y: 12; x: 236; y: 17 }
-                    }
+                SvgIcon {
+                    x: 13; y: 40; width: 242; height: 64
+                    source: "../../assets/wizard/graph.svg"
                 }
             }
             Rectangle {
@@ -179,21 +172,44 @@ Item {
                     }
                 }
             }
-            Shape {
-                x: demo.cursorX; y: demo.cursorY
+            SvgIcon {
+                x: demo.cursorX - 2; y: demo.cursorY - 2; width: 34; height: 38
+                transformOrigin: Item.TopLeft
                 scale: 1 - 0.32 * (film.ramp(0.65,0.68) - film.ramp(0.68,0.73))
-                ShapePath {
-                    strokeColor: "#102030"; strokeWidth: 2; fillColor: "#ffffff"
-                    startX: 0; startY: 0
-                    PathLine { x: 5; y: 30 }
-                    PathLine { x: 12; y: 22 }
-                    PathLine { x: 19; y: 34 }
-                    PathLine { x: 25; y: 30 }
-                    PathLine { x: 18; y: 19 }
-                    PathLine { x: 29; y: 17 }
-                    PathLine { x: 0; y: 0 }
+                source: "../../assets/wizard/pointer.svg"
+            }
+        }
+    }
+
+    component Pathway: Item {
+        id: path
+        required property real dx
+        required property real dy
+        required property real progress
+        required property color shade
+        transformOrigin: Item.TopLeft
+        rotation: Math.atan2(dy, dx) * 180 / Math.PI
+        width: Math.hypot(dx, dy)
+        Rectangle { width: path.width; height: 3; radius: 1.5; color: Qt.alpha(path.shade, 0.25) }
+        Rectangle {
+            width: Math.min(1, path.progress) * path.width
+            height: 3; radius: 1.5; color: path.shade
+            Repeater {
+                model: 2
+                Rectangle {
+                    required property int index
+                    width: 13; height: 4; radius: 2
+                    x: parent.width - width; y: -0.5
+                    rotation: index ? 38 : -38
+                    transformOrigin: Item.Right
+                    color: path.shade
                 }
             }
+        }
+        Rectangle {
+            x: (path.progress % 1) * path.width - 5
+            y: -3.5; width: 10; height: 10; radius: 5
+            color: path.shade
         }
     }
 
@@ -201,39 +217,73 @@ Item {
         id: routes
         Item {
             id: connection
-            readonly property bool both: film.route === 2
-            Caption { x: 38; y: 28; text: film.mqtt ? "MQTT broker" : "WHAT API"; font.pixelSize: 21 }
-            Repeater {
-                model: connection.both ? 2 : 1
-                Item {
-                    id: track
-                    required property int index
-                    readonly property bool remote: index === 1 || film.route === 1
-                    readonly property real shift: (film.t * 3 + index * 0.5) % 1
-                    x: 156
-                    y: connection.both ? 125 + 76 * index : 165
-                    width: 248; height: 2
-                    Rectangle { anchors.fill: parent; color: "#43657d" }
-                    Caption {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        y: -33
-                        text: track.remote ? "Cloud" : "LAN"
-                        color: track.remote ? film.mint : film.cyan
-                    }
+            readonly property bool both: !film.mqtt && film.route === 2
+            readonly property real failed: both ? film.ramp(0.25, 0.31) : 0
+            readonly property real remote: both ? film.ramp(0.37, 0.51) : film.route === 1 ? 1 : 0
+            readonly property real travel: Math.max(0, (film.t - (both ? 0.48 : 0.05)) * 5)
+            readonly property color red: "#ff7d82"
+            opacity: 1 - film.ramp(0.94, 1) * 0.65
+            Caption {
+                anchors.horizontalCenter: parent.horizontalCenter; y: 18
+                text: film.mqtt ? (film.route ? qsTr("Cloud MQTT broker") : qsTr("Local MQTT broker"))
+                    : connection.both ? qsTr("LAN + cloud") : film.route ? qsTr("Cloud") : qsTr("Local network")
+            }
+            Item {
+                width: parent.width
+                visible: !film.mqtt && film.route !== 1
+                opacity: 1 - connection.remote * 0.27
+                Pathway {
+                    x: 401; y: 157; dx: connection.both ? -100 : -242; dy: 0
+                    progress: connection.both ? film.ramp(0.04, 0.25) : film.t * 4
+                    shade: connection.failed ? connection.red : film.cyan
+                }
+                Caption {
+                    x: 261; y: 136; text: "×"; font.pixelSize: 36
+                    color: connection.red
+                    scale: connection.failed
+                    opacity: connection.failed
+                }
+                Caption {
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    y: 186
+                    text: connection.failed ? qsTr("Out of LAN range") : qsTr("WHAT API")
+                    color: connection.failed ? connection.red : film.cyan
+                }
+            }
+            Item {
+                width: parent.width
+                visible: !film.mqtt && connection.remote > 0
+                opacity: connection.remote
+                y: (1 - connection.remote) * -28
+                Pathway { x: 158; y: 104; dx: 65; dy: -19; progress: connection.travel; shade: film.mint }
+                Pathway { x: 338; y: 85; dx: 63; dy: 19; progress: Math.max(0, connection.travel - 0.6); shade: film.mint }
+                SvgIcon {
+                    objectName: "wizardCloud"
+                    x: 228; y: 48; width: 104; height: 62
+                    source: "../../assets/wizard/cloud.svg"
+                }
+                Caption { anchors.horizontalCenter: parent.horizontalCenter; y: 113; text: qsTr("Cloud"); color: film.mint }
+            }
+            Item {
+                width: parent.width
+                visible: film.mqtt
+                Pathway { x: 158; y: 155; dx: 74; dy: 0; progress: film.t * 6; shade: film.cyan }
+                Pathway { x: 328; y: 155; dx: 74; dy: 0; progress: Math.max(0, film.t * 6 - 1); shade: film.mint }
+                Tile {
+                    x: 238; y: 111; width: 84; height: 87
                     Repeater {
-                        model: 5
+                        model: 3
                         Rectangle {
                             required property int index
-                            width: 12 - index * 1.5; height: width; radius: width/2
-                            color: track.remote ? film.mint : film.cyan
-                            opacity: 1 - index * 0.18
-                            x: (track.remote ? track.shift : 1-track.shift) * track.width
-                                + (track.remote ? -1 : 1) * (index * 14) - radius
-                            y: 1-radius
-                            visible: x >= 0 && x <= track.width
+                            x: 12; y: 13 + index * 22; width: 60; height: 17; radius: 4; color: "#345773"
+                            Rectangle {
+                                x: 7; y: 5; width: 7; height: 7; radius: 4
+                                color: Math.floor(film.t * 18) % 3 === index ? film.mint : film.muted
+                            }
                         }
                     }
                 }
+                Caption { anchors.horizontalCenter: parent.horizontalCenter; y: 204; text: qsTr("Broker") }
             }
             Tile {
                 x: 32; y: 91; width: 126; height: 147
@@ -248,51 +298,21 @@ Item {
             }
             Tile {
                 x: 402; y: 91; width: 126; height: 147
-                Shape {
-                    x: 23; y: 21
-                    ShapePath {
-                        strokeColor: film.mint; strokeWidth: 4; fillColor: "#204941"
-                        startX: 4; startY: 35
-                        PathLine { x: 40; y: 4 }
-                        PathLine { x: 76; y: 35 }
-                        PathLine { x: 76; y: 69 }
-                        PathLine { x: 49; y: 69 }
-                        PathLine { x: 49; y: 45 }
-                        PathLine { x: 31; y: 45 }
-                        PathLine { x: 31; y: 69 }
-                        PathLine { x: 4; y: 69 }
-                        PathLine { x: 4; y: 35 }
-                    }
+                SvgIcon {
+                    x: 23; y: 21; width: 80; height: 74
+                    source: "../../assets/wizard/home.svg"
                 }
                 Caption { anchors.horizontalCenter: parent.horizontalCenter; y: 107; text: "Home" }
             }
             Caption {
                 anchors.horizontalCenter: parent.horizontalCenter
-                y: 270; color: film.muted
-                text: film.mqtt ? "One shared broker" : connection.both ? "Local first, cloud fallback"
-                    : film.route === 1 ? "Outbound connection" : "Direct connection"
+                y: 269; color: film.pale
+                text: film.mqtt ? qsTr("Both sides connect to the broker")
+                    : connection.both ? (connection.remote > 0 ? qsTr("Away from home · switching to cloud")
+                        : connection.failed ? qsTr("LAN unavailable") : qsTr("Trying the local network first"))
+                    : film.route ? qsTr("This PC connects to your HTTPS address")
+                    : qsTr("Home Assistant connects directly to this PC")
             }
         }
-    }
-
-    Rectangle {
-        y: viewport.height
-        width: parent.width * film.t
-        height: 2
-        color: Theme.accent
-    }
-    QuietButton {
-        id: play
-        objectName: "wizardPlayback"
-        anchors.top: viewport.bottom
-        text: film.playing ? "Ⅱ   Pause preview" : "▷   Play preview"
-        onClicked: film.playing = !film.playing
-    }
-    Text {
-        anchors.right: parent.right
-        anchors.verticalCenter: play.verticalCenter
-        text: "0:0" + Math.min(8, Math.floor(film.t * 8)) + "  /  0:08"
-        color: Theme.muted
-        font.pixelSize: Theme.fontCaption
     }
 }

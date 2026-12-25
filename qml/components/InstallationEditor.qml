@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
 import "../controls"
+import "InstallationSettings.js" as InstallationSettings
 
 Dialog {
     id: editor
@@ -46,15 +47,6 @@ Dialog {
     background: GlassSurface {}
     Overlay.modal: GlassBackdrop { sourceItem: editor.backdropSource }
 
-    // A transport rollback can change the saved connection while this dialog is open.
-    // Ignore presentation changes such as a new label for duplicate home names.
-    function settingsKey(row) {
-        const broker = row.mqtt || {};
-        return JSON.stringify([row.id, row.name, row.type, row.enabled, row.controls, row.url,
-            row.allowLan !== false, row.hasPassword === true, broker.host, broker.port, broker.tls,
-            broker.scope, broker.username, broker.ca, broker.certificate, broker.key]);
-    }
-
     function currentHome() {
         return controller.installationConfiguration.find(row => row.id === installationId);
     }
@@ -64,14 +56,14 @@ Dialog {
             return;
         const row = currentHome();
         removed = !row;
-        stale = removed || settingsKey(row) !== savedConfig;
+        stale = removed || InstallationSettings.key(row) !== savedConfig;
     }
 
     function edit(row) {
         const value = row || {};
         const mqtt = value.mqtt || {};
         installationId = value.id || "";
-        savedConfig = settingsKey(value);
+        savedConfig = InstallationSettings.key(value);
         stale = false;
         removed = false;
         nameField.text = value.name || "";
@@ -86,7 +78,7 @@ Dialog {
         localField.checked = mqtt.scope === "local";
         userField.text = mqtt.username || "";
         passwordField.text = "";
-        clearPassword.checked = false;
+        clearPasswordBox.checked = false;
         hasPassword = value.hasPassword === true;
         caField.text = mqtt.ca || "";
         certificateField.text = mqtt.certificate || "";
@@ -97,16 +89,8 @@ Dialog {
             open();
     }
 
-    function save() {
-        checkForChanges();
-        if (stale)
-            return;
-        if (routeNotice && !routeConsent.checked) {
-            errorText.text = "Review the connection change and confirm before saving.";
-            routeConsent.forceActiveFocus();
-            return;
-        }
-        const value = {
+    function connectionValues() {
+        return {
             id: installationId,
             name: nameField.text,
             type: typeField.currentIndex === 1 ? "mqtt" : "api",
@@ -121,9 +105,21 @@ Dialog {
                 certificate: certificateField.text, key: keyField.text
             }
         };
+    }
+
+    function save() {
+        checkForChanges();
+        if (stale)
+            return;
+        if (routeNotice && !routeConsent.checked) {
+            errorText.text = "Review the connection change and confirm before saving.";
+            routeConsent.forceActiveFocus();
+            return;
+        }
+        const value = connectionValues();
         // Ignore saves from other editors or connection recovery callbacks.
         saving = true;
-        const succeeded = controller.saveInstallation(value, passwordField.text, clearPassword.checked);
+        const succeeded = controller.saveInstallation(value, passwordField.text, clearPasswordBox.checked);
         saving = false;
         if (succeeded)
             close();
@@ -227,6 +223,14 @@ Dialog {
                     checked: true
                     ToolTip.text: "Turn this off for cloud-only WHAT API access. Your HTTPS address is then required."
                 }
+                ConnectionTest {
+                    objectName: "installationLanTest"
+                    Layout.fillWidth: true
+                    visible: localApi.checked
+                    controller: editor.controller
+                    route: "lan"
+                    configuration: ({port: controller.info.configuredPort})
+                }
                 HintLabel { text: localApi.checked ? "Home Assistant HTTPS Address (Optional)" : "Home Assistant HTTPS Address" }
                 InputField {
                     id: urlField
@@ -235,6 +239,13 @@ Dialog {
                     maximumLength: 2048
                     placeholderText: "https://your-instance.ui.nabu.casa"
                     ToolTip.text: "Leave blank for Home Assistant to connect directly to this PC. Set an HTTPS address for WHAT to connect when this installation's direct connection is unavailable."
+                }
+                ConnectionTest {
+                    objectName: "installationCloudTest"
+                    Layout.fillWidth: true
+                    controller: editor.controller
+                    route: "cloud"
+                    configuration: ({url: urlField.text})
                 }
                 HintLabel {
                     Layout.fillWidth: true
@@ -287,19 +298,24 @@ Dialog {
                 InputField {
                     id: passwordField
                     objectName: "installationMqttPassword"
+                    enabled: !clearPasswordBox.checked
                     Layout.fillWidth: true
                     echoMode: TextInput.Password
-                    placeholderText: editor.hasPassword ? "Saved for the current broker and username" : "Broker password (optional)"
+                    placeholderText: clearPasswordBox.checked ? qsTr("Password will be removed on save")
+                        : mqttTest.keepsPassword ? qsTr("Password saved · leave blank to keep it") : qsTr("Broker password (optional)")
                     ToolTip.text: "The password is protected by Windows and is never shown in the installation list or logs."
                 }
                 OptionCheckBox {
-                    id: clearPassword
+                    id: clearPasswordBox
+                    objectName: "installationClearMqttPassword"
                     text: "Clear Saved Password"
                     visible: editor.hasPassword
+                    onCheckedChanged: if (checked) passwordField.clear()
                 }
                 SettingsSection {
                     title: "Certificates"
-                    detail: "Optional CA and client authentication files"
+                    detail: tlsField.checked ? qsTr("Optional CA and client authentication files")
+                        : qsTr("Certificate paths are ignored while TLS is off")
                     InputField {
                         id: caField
                         Layout.fillWidth: true
@@ -318,6 +334,17 @@ Dialog {
                         placeholderText: "Client private key path"
                         ToolTip.text: "Private key matching the client certificate. Supply both files together."
                     }
+                }
+                ConnectionTest {
+                    id: mqttTest
+                    objectName: "installationMqttTest"
+                    enabled: !editor.stale
+                    Layout.fillWidth: true
+                    controller: editor.controller
+                    route: "mqtt"
+                    configuration: editor.connectionValues()
+                    password: passwordField.text
+                    clearPassword: clearPasswordBox.checked
                 }
                 HintLabel {
                     Layout.fillWidth: true

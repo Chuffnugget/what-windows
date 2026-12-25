@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Layouts
 import ".."
 import "../details"
+import "../Bindings.js" as Bindings
 import "../controls/EntityPresentation.js" as Presentation
 import "../../../controls"
 
@@ -18,6 +19,7 @@ ColumnLayout {
     spacing: Theme.spaceXs
 
     function formatAttribute(value) {
+        if (typeof value === "number") return Bindings.readable(value);
         if (typeof value === "object")
             return value && typeof value.length === "number" ? Array.from(value).join(", ") : "";
         return value === null || value === undefined ? "" : String(value);

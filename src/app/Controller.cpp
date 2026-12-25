@@ -439,6 +439,7 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent, Profil
             "TLS unavailable. Keep the bundled OpenSSL DLLs and tls plugins beside WHAT.exe.");
     auto acceptIdentity = [this](const TlsIdentity &identity) {
         fingerprint = identity.fingerprint;
+        emit lanEndpointChanged();
         auto ssl = QSslConfiguration::defaultConfiguration();
         ssl.setLocalCertificate(identity.certificate);
         ssl.setPrivateKey(identity.key);
@@ -463,6 +464,7 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent, Profil
                               });
     connect(&server, &NetworkService::listenFinished, this,
             [this](quint64, bool ok, quint16 port, QString error) {
+                emit lanEndpointChanged();
                 if (!settings.value("service_enabled", true).toBool())
                     return;
                 const auto desired = qBound(1024, settings.value("port", 48765).toInt(), 65535);
@@ -476,11 +478,16 @@ Controller::Controller(const QString &dir, bool testing, QObject *parent, Profil
                     log(serverStatus);
                     if (activePort && port != activePort) {
                         settings.setValue("port", activePort);
+                        scheduleSettingsFlush();
+                        settingsStatus = tr("Could not use port %1. The saved port is still %2.").arg(port).arg(activePort);
+                        emit apiPortChangeFailed(port, settingsStatus);
                         server.listenAsync(QHostAddress::Any, quint16(activePort));
                     }
                     emit changed();
                     return;
                 }
+                if (port != activePort)
+                    settingsStatus = tr("Port %1 applied. Reconfigure this PC's port in Home Assistant.").arg(port);
                 activePort = port;
                 serverStatus = QString("WebSocket server listening · TLS on port %1").arg(port);
                 discovery.start(deviceId, port);
@@ -1360,14 +1367,18 @@ void Controller::saveApiPort(int port) {
     const auto oldPort = activePort;
     const bool wasRunning = server.isListening();
     bool portAccepted = true;
-    if (fluxReceiver.isListening() && port == fluxPort()) {
+    if (server.isStarting() && port != configuredPort()) {
+        // Keep the last working port available until the pending bind completes.
+        settingsStatus = tr("Sharing is starting. Try applying port %1 again in a moment.").arg(port);
+        portAccepted = false;
+    } else if (fluxReceiver.isListening() && port == fluxPort()) {
         settingsStatus = tr("Port %1 is in use by f.lux. Choose a different API port.").arg(port);
         portAccepted = false;
     } else if (wasRunning && port != oldPort) {
         QTcpServer probe;
         if (!probe.listen(testMode ? QHostAddress::LocalHost : QHostAddress::Any, quint16(port))) {
             settingsStatus =
-                QString("Port %1 is unavailable. Still running on port %2; other settings saved.")
+                tr("Port %1 is unavailable. Sharing is still running on port %2.")
                     .arg(port)
                     .arg(oldPort);
             portAccepted = false;
@@ -1388,12 +1399,18 @@ void Controller::saveApiPort(int port) {
     }
     if (portAccepted) {
         settings.setValue("port", port);
-        if (!wasRunning)
+        if (!wasRunning && !server.isStarting() && port != oldPort) {
             activePort = port;
-        settingsStatus =
-            port != oldPort && wasRunning
-                ? QString("Port %1 applied. Reconfigure this PC's port in Home Assistant.").arg(port)
-                : "Settings saved and applied";
+            emit lanEndpointChanged();
+        }
+        if (server.isStarting())
+            settingsStatus = tr("Starting sharing on port %1…").arg(port);
+        else if (port != oldPort && wasRunning)
+            settingsStatus = tr("Port %1 applied. Reconfigure this PC's port in Home Assistant.").arg(port);
+        else
+            settingsStatus = "Settings saved and applied";
+    } else {
+        emit apiPortChangeFailed(port, settingsStatus);
     }
     settings.sync();
     log(settingsStatus);
@@ -1457,6 +1474,7 @@ void Controller::renewCertificate() {
             tlsConfiguration.setProtocol(QSsl::TlsV1_2OrLater);
             tlsConfiguration.setPeerVerifyMode(QSslSocket::VerifyNone);
             fingerprint = result.first.fingerprint;
+            emit lanEndpointChanged();
             tlsReady = true;
             server.configure(deviceId, token, tlsConfiguration);
             if (shouldRun)
