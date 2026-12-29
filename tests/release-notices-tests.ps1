@@ -7,6 +7,13 @@ $build = Get-Content -LiteralPath "$root/scripts/Build-Release.ps1" -Raw
 if (!$build.Contains('& "$PSScriptRoot/Copy-ReleaseNotices.ps1" -Runtime $runtime -QtRoot $tools.Qt -Architecture $Architecture')) {
     throw 'Release staging must use the target Qt kit for third-party notices.'
 }
+$workflow = Get-Content -LiteralPath "$root/.github/workflows/windows-release.yml" -Raw
+if ($workflow -notmatch '(?m)install-qt windows desktop [^\r\n]+ -m [^\r\n]*\bqtimageformats\b') {
+    throw 'The Windows CI kits must explicitly install the Qt Image Formats add-on.'
+}
+if ($workflow -notmatch '(?m)key: windows-qt-.*hashFiles\(.*windows-release\.yml.*qt-release\.json') {
+    throw 'The Qt cache key must track the installation recipe and required release modules.'
+}
 $modules = @('qtbase', 'qtdeclarative', 'qtimageformats', 'qtsvg', 'qtwebsockets')
 $version = '6.11.2'
 $OutputDirectory = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
@@ -29,6 +36,20 @@ foreach ($architecture in @('x64','arm64')) {
             ConvertTo-Json | Set-Content -LiteralPath "$kit/sbom/$stem.spdx.json" -Encoding UTF8
         @("DocumentName: $module","DocumentNamespace: https://example.invalid/$target") |
             Set-Content -LiteralPath "$kit/sbom/$stem.source.spdx" -Encoding UTF8
+    }
+    & $copy -VerifyOnly -QtRoot $kit -Architecture $architecture
+    foreach ($suffix in @('spdx.json', 'source.spdx')) {
+        $name = "qtimageformats-$version.$suffix"
+        $file = "$kit/sbom/$name"
+        Rename-Item -LiteralPath $file -NewName "$name.missing"
+        try {
+            & $copy -VerifyOnly -QtRoot $kit -Architecture $architecture
+            throw "Accepted a cached $architecture kit without $name."
+        } catch {
+            if ($_.Exception.Message -notlike "Missing Qt inventory for MSVC $architecture *$name'*") { throw }
+        } finally {
+            Rename-Item -LiteralPath "$file.missing" -NewName $name
+        }
     }
     & $copy -Runtime $runtime -QtRoot $kit -Architecture $architecture
     if (@(Get-ChildItem -LiteralPath "$notices/sbom" -File).Count -ne 2 * $modules.Count) {

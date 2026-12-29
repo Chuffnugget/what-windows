@@ -49,7 +49,8 @@ jobs:
         id: qt-cache
         with:
           path: ${{ runner.temp }}/what-qt
-          key: windows-qt-6.11.2-msvc2022-x64-arm64-openssl3-websockets-shadertools-v3
+          # Fingerprint the install command, downloader and required inventories together.
+          key: windows-qt-msvc2022-x64-arm64-${{ hashFiles('.github/workflows/windows-release.yml', 'scripts/aqt_qt611.py', 'scripts/aqt-ci.ini', 'scripts/qt-release.json') }}
       - name: Install Qt 6.11.2 x64 and ARM64 kits
         if: steps.qt-cache.outputs.cache-hit != 'true'
         run: |
@@ -59,7 +60,7 @@ jobs:
           python -m pip install aqtinstall==3.3.0 py7zr==1.1.3
           if ($LASTEXITCODE -ne 0) { throw 'Could not install Qt downloader' }
           foreach ($architecture in @('win64_msvc2022_64', 'win64_msvc2022_arm64_cross_compiled')) {
-            python scripts/aqt_qt611.py --config scripts/aqt-ci.ini install-qt windows desktop 6.11.2 $architecture -m qtwebsockets qtshadertools --external "$sevenZip" --outputdir "$env:RUNNER_TEMP/what-qt"
+            python scripts/aqt_qt611.py --config scripts/aqt-ci.ini install-qt windows desktop 6.11.2 $architecture -m qtimageformats qtwebsockets qtshadertools --external "$sevenZip" --outputdir "$env:RUNNER_TEMP/what-qt"
             if ($LASTEXITCODE -ne 0) { throw "Qt 6.11.2 installation failed: $architecture" }
           }
           python -m aqt --config scripts/aqt-ci.ini install-tool windows desktop tools_ninja --external "$sevenZip" --outputdir "$env:RUNNER_TEMP/what-qt"
@@ -73,6 +74,9 @@ jobs:
           $version = & "$armQt/bin/host-qmake.bat" -query QT_VERSION
           if ($LASTEXITCODE -ne 0 -or $version.Trim() -ne '6.11.2') { throw 'Expected Qt 6.11.2 ARM64 with working x64 host tools' }
           if ((Get-Content "$armQt/mkspecs/qconfig.pri" -Raw) -notmatch 'QT_ARCH\s*=\s*arm64') { throw 'Expected the ARM64 target kit' }
+          # Check both fresh and restored kits before compiling either architecture.
+          ./scripts/Copy-ReleaseNotices.ps1 -VerifyOnly -QtRoot $qt -Architecture x64
+          ./scripts/Copy-ReleaseNotices.ps1 -VerifyOnly -QtRoot $armQt -Architecture arm64
           "QT_ROOT_DIR=$qt" >> $env:GITHUB_ENV
           "IQTA_TOOLS=$env:RUNNER_TEMP/what-qt/Tools" >> $env:GITHUB_ENV
       - name: Configure CI tool paths
