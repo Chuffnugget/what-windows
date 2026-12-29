@@ -5,7 +5,7 @@ project(
     LANGUAGES C CXX RC
 )
 # Leave empty for stable releases; use beta.1, beta.2, etc. for prereleases.
-set(WHAT_PRERELEASE "beta.32")
+set(WHAT_PRERELEASE "beta.42")
 if(WHAT_PRERELEASE AND NOT WHAT_PRERELEASE MATCHES "^beta\\.[1-9][0-9]*$")
     message(FATAL_ERROR "WHAT_PRERELEASE must be empty or beta.N")
 endif()
@@ -115,6 +115,7 @@ add_library(
     beacn_backend STATIC
     src/modules/beacn/BeacnBackend.cpp src/modules/beacn/BeacnBackend.h
     src/modules/beacn/InstalledFiles.cpp src/modules/beacn/BeacnModule.cpp
+    src/modules/beacn/BeacnAudio.h src/modules/beacn/BeacnAudio.cpp
     src/modules/beacn/BeacnModule.h src/modules/beacn/NativeLayout.h
 )
 target_compile_features(beacn_backend PRIVATE cxx_std_20)
@@ -166,10 +167,12 @@ qt_add_executable(
     src/app/DiagnosticReport.cpp
     src/app/AppRuntime.cpp
     src/app/ControllerApp.cpp
+    src/app/ControllerWizard.cpp
     src/app/ColourPalette.cpp
     src/app/ColourPalette.h
     src/app/SoftwareVersions.cpp
     src/app/ConfigurationFile.cpp
+    src/app/ExportDestination.h
     src/app/ControllerConfiguration.cpp
     src/app/Controller.h
     src/app/LocalDiagnostics.h
@@ -342,6 +345,8 @@ set(WHAT_QML_FILES
     qml/pages/WizardPage.qml
     qml/pages/WizardConnection.qml
     qml/pages/WizardModules.qml
+    qml/pages/WizardGuide.js
+    qml/pages/WizardSensors.qml
     qml/pages/WizardReview.qml
     qml/pages/WizardFilm.qml
     qml/pages/HomeAssistantWebPage.qml
@@ -505,6 +510,9 @@ set_target_properties(icue_runtime_probe PROPERTIES
 target_link_options(icue_runtime_probe PRIVATE $<$<CXX_COMPILER_ID:GNU>:-municode>)
 target_link_libraries(icon_builder PRIVATE Qt6::Gui)
 include(CTest)
+# Desktop GPU timings and the offscreen shader tests use QRhi from our pinned Qt kit.
+set(QT_NO_PRIVATE_MODULE_WARNING ON)
+find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
 add_subdirectory(qml/desktop)
 if(BUILD_TESTING)
     add_library(icue_sdk_fixture SHARED tests/icue_sdk_fixture.cpp)
@@ -538,6 +546,7 @@ if(BUILD_TESTING)
         src/app/DiagnosticReport.cpp
         src/app/AppRuntime.cpp
         src/app/ControllerApp.cpp
+        src/app/ControllerWizard.cpp
         src/app/ColourPalette.cpp
         src/app/ColourPalette.h
         src/app/SoftwareVersions.cpp
@@ -791,9 +800,6 @@ if(TARGET controller_tests)
 endif()
 
 if(BUILD_TESTING)
-    # Offscreen shader readback tests use QRhi; the Qt kit is pinned exactly above.
-    set(QT_NO_PRIVATE_MODULE_WARNING ON)
-    find_package(Qt6 REQUIRED COMPONENTS GuiPrivate)
     foreach(name desktop_tests desktop_border_tests desktop_grid_tests desktop_module_tests)
         qt_add_executable(${name} tests/${name}.cpp)
         if(MSVC AND name STREQUAL "desktop_tests")
@@ -808,6 +814,8 @@ if(BUILD_TESTING)
             set_tests_properties(${name} PROPERTIES ENVIRONMENT "QT_QUICK_BACKEND=software")
         endif()
     endforeach()
+    # Full Desktop runs exceed three minutes even on the x64 release host.
+    set_tests_properties(desktop_tests PROPERTIES TIMEOUT 480)
     target_link_libraries(desktop_grid_tests PRIVATE Qt6::GuiPrivate)
     target_link_libraries(desktop_module_tests PRIVATE Qt6::GuiPrivate)
 endif()
