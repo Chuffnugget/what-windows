@@ -35,6 +35,76 @@ bool validCameraJpeg(QStringView image) {
     return !size.isEmpty() && size.width() <= DesktopCameraFlow::maxWidth
                            && size.height() <= DesktopCameraFlow::maxHeight;
 }
+
+// Apply Lovelace's structural limits before converting untrusted JSON to a
+// QVariant tree. Card and widget budgets apply later to the selected views.
+bool boundedDashboard(const QJsonValue &value, int &remaining, int depth = 0) {
+    if (--remaining < 0 || (depth >= 32 && (value.isObject() || value.isArray()))) return false;
+    if (value.isObject()) {
+        const auto object = value.toObject();
+        if (object.size() > 4096) return false;
+        remaining -= int(object.size());
+        for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+            const auto key = it.key();
+            if (key.isEmpty() || key.size() > 1024 || key.contains(QChar::Null) || !key.isValidUtf16() ||
+                key == "<<" || key == "__proto__" || key == "constructor" || key == "prototype" ||
+                !boundedDashboard(it.value(), remaining, depth + 1)) return false;
+        }
+    } else if (value.isArray()) {
+        for (const auto &item : value.toArray())
+            if (!boundedDashboard(item, remaining, depth + 1)) return false;
+    } else if (value.isString()) {
+        const auto text = value.toString();
+        return !text.contains(QChar::Null) && text.isValidUtf16();
+    } else if (value.isDouble()) {
+        return std::abs(value.toDouble()) <= 9007199254740991.0;
+    }
+    return true;
+}
+}
+
+DesktopDashboardRead::Status DesktopDashboardRead::receive(const QJsonObject &data, QVariantMap &result) {
+    int remaining = 50000;
+    if (listing) {
+        const auto boards = data["dashboards"].toArray();
+        if (!data["dashboards"].isArray() || boards.size() > 256 || !boundedDashboard(boards, remaining))
+            return Status::Invalid;
+        QSet<QString> paths;
+        for (const auto &item : boards) {
+            const auto row = item.toObject();
+            const auto path = row["url_path"].toString();
+            const auto title = row["title"].toString();
+            if (!validPath(row["url_path"]) || paths.contains(path) || title.trimmed().isEmpty() ||
+                title.size() > 256 || title.toUcs4().size() > 128) return Status::Invalid;
+            paths.insert(path);
+        }
+        result.insert("dashboards", boards.toVariantList());
+        return Status::Complete;
+    }
+
+    constexpr int chunkLimit = 192 * 1024;
+    constexpr int byteLimit = 2 * 1024 * 1024;
+    constexpr int partLimit = (byteLimit + chunkLimit - 1) / chunkLimit;
+    const int total = data["parts"].toInt(-1);
+    const auto chunk = data["chunk"].toString();
+    if (data["part"].toInt(-1) != next || total < 1 || total > partLimit || (parts && total != parts) ||
+        chunk.isEmpty() || chunk.size() % 4 || chunk.size() > chunkLimit / 3 * 4) return Status::Invalid;
+    const auto encoded = chunk.toLatin1();
+    const auto decoded = QByteArray::fromBase64Encoding(encoded, QByteArray::AbortOnBase64DecodingErrors);
+    if (!decoded || decoded.decoded.toBase64() != encoded || bytes.size() + decoded.decoded.size() > byteLimit)
+        return Status::Invalid;
+    parts = total;
+    bytes.append(decoded.decoded);
+    if (++next < parts) return Status::Pending;
+
+    // A part may end mid-codepoint. Parse UTF-8 only after joining the bytes.
+    const auto object = QJsonDocument::fromJson(bytes).object();
+    const auto views = object["views"].toArray();
+    if (views.isEmpty() || !boundedDashboard(object, remaining)) return Status::Invalid;
+    for (const auto &view : views)
+        if (!view.isObject()) return Status::Invalid;
+    result = object.toVariantMap();
+    return Status::Complete;
 }
 
 void NetworkWorker::initialize() {
@@ -193,8 +263,7 @@ void NetworkWorker::stop() {
     emit connectionProgress("mqtt", "disabled");
     emit connectionProgress("remote", "disabled");
     remoteRetry->stop();
-    if (outbound)
-        outbound->abort();
+    retireRemoteSocket();
     for (auto &client : commandClients)
         *client.alive = false;
     timer->stop();
@@ -551,11 +620,9 @@ void NetworkWorker::attachPeer(WirePeer *s) {
     connect(s, &WirePeer::binaryMessageReceived, s,
             [s] { s->close(QWebSocketProtocol::CloseCodeDatatypeNotSupported); });
     connect(s, &WirePeer::textMessageReceived, this, [this, s](QString message) {
-        if (installationAlive && !installationAlive->load()) {
-            // A queued settings edit will either stop this worker or issue
-            // new command sessions. Discard traffic in the meantime.
+        const bool revoked = installationAlive && !installationAlive->load();
+        if (revoked && (!desktopAlive || !desktopAlive->load() || !authenticated.contains(s)))
             return;
-        }
         const auto bytes = message.toUtf8();
         auto object = QJsonDocument::fromJson(bytes).object();
         if (bytes.size() > 32768 && !(desktopPeers.contains(s) && desktopPeer == s &&
@@ -567,8 +634,8 @@ void NetworkWorker::attachPeer(WirePeer *s) {
         if (authenticated.contains(s)) {
             if (s->closed || control->identityGeneration.load() != appliedIdentity)
                 return;
-            if (control->generation.load() != appliedGeneration) {
-                // A PC publishing-policy change pauses telemetry and commands,
+            if (revoked || control->generation.load() != appliedGeneration) {
+                // A PC control or publishing-policy change pauses telemetry and commands,
                 // but does not invalidate the active HA-authorized Desktop route.
                 // Dropping its one-shot ready or either in-flight frame can stall it.
                 if (isActiveInstallationPeer(s))
@@ -881,6 +948,8 @@ void NetworkWorker::changeDesktopPeer(WirePeer *peer) {
     desktopPending.clear();
     desktopCameras.clear();
     desktopCameraStreaming = false;
+    desktopDashboardImport = false;
+    desktopDashboard = {};
     desktopSubscription.clear();
     desktopRequestedSubscription.clear();
     desktopRouteId = peer ? QUuid::createUuid().toString(QUuid::Id128) : QString{};
@@ -903,6 +972,11 @@ bool NetworkWorker::receiveDesktopMessage(WirePeer *peer, const QJsonObject &mes
         return true;
     if (type == "desktop_ready") {
         changeDesktopPeer(peer);
+        desktopDashboardImport = message["dashboard_import"].toBool();
+        if (!desktopDashboardImport && !desktopDashboard.id.isEmpty()) {
+            desktopPending.remove(desktopDashboard.id);
+            desktopDashboard = {};
+        }
         desktopCameraStreaming = !peer->cloud && !peer->mqtt && message["camera_stream"].toBool();
         if (!desktopCameraStreaming) {
             for (const auto &id : desktopCameras.keys()) desktopPending.remove(id);
@@ -910,6 +984,7 @@ bool NetworkWorker::receiveDesktopMessage(WirePeer *peer, const QJsonObject &mes
         }
         emit desktopMessage(installationId, desktopRouteId, {{"type", "desktop_ready"},
                             {"widget_templates", message["widget_templates"].toBool()},
+                            {"dashboard_import", desktopDashboardImport},
                             {"camera_stream", desktopCameraStreaming},
                             {"web_url", message["web_url"].toString().left(2048)}});
         return true;
@@ -939,6 +1014,28 @@ bool NetworkWorker::receiveDesktopMessage(WirePeer *peer, const QJsonObject &mes
         if (it == desktopPending.end())
             return true;
         const bool expired = it.value().hasExpired();
+        if (!id.isEmpty() && id == desktopDashboard.id) {
+            QVariantMap result{{"type", type}, {"id", id}, {"ok", false}};
+            if (!expired && desktopDashboardImport && message["ok"].toBool()) {
+                QVariantMap data;
+                const auto status = desktopDashboard.receive(message["data"].toObject(), data);
+                if (status == DesktopDashboardRead::Status::Pending) return true;
+                if (status == DesktopDashboardRead::Status::Complete) {
+                    result.insert("ok", true);
+                    result.insert("data", data);
+                } else {
+                    result.insert("code", "invalid_dashboard");
+                    result.insert("message", "Home Assistant sent an invalid or oversized dashboard response.");
+                }
+            } else {
+                result.insert("code", message["code"].toString().left(64));
+                result.insert("message", message["message"].toString("Home Assistant could not read the dashboard.").left(1024));
+            }
+            desktopPending.erase(it);
+            desktopDashboard = {};
+            if (!expired) emit desktopMessage(installationId, desktopRouteId, result);
+            return true;
+        }
         desktopPending.erase(it);
         desktopCameras.remove(id);
         if (expired || !message["ok"].isBool())
@@ -970,8 +1067,13 @@ void NetworkWorker::sendDesktopRequest(QString id, QString route, QJsonObject re
         if (!code.isEmpty()) failure.insert("code", code);
         emit desktopMessage(id, route, failure);
     };
+    const auto op = request["op"].toString();
+    // Keep existing stream credits and subscriptions moving while command
+    // leases rotate. A queued action still needs the current installation.
+    const bool maintenance = op == "subscribe" || op == "camera_ack" || op == "cancel";
     if (stopped || control->identityGeneration.load() != appliedIdentity ||
-        !installationAlive || !installationAlive->load() || !desktopPeer ||
+        !installationAlive || (!installationAlive->load() && !(maintenance && desktopAlive && desktopAlive->load())) ||
+        !desktopPeer ||
         desktopPeer->closed || !authenticated.contains(desktopPeer) || !isActiveInstallationPeer(desktopPeer)) {
         fail("Home Assistant disconnected before the request was sent.");
         return;
@@ -979,12 +1081,12 @@ void NetworkWorker::sendDesktopRequest(QString id, QString route, QJsonObject re
     for (auto it = desktopPending.begin(); it != desktopPending.end();) {
         if (it.value().hasExpired()) {
             desktopCameras.remove(it.key());
+            if (desktopDashboard.id == it.key()) desktopDashboard = {};
             it = desktopPending.erase(it);
         }
         else ++it;
     }
     const auto bytes = QJsonDocument(request).toJson(QJsonDocument::Compact);
-    const auto op = request["op"].toString();
     const auto target = request["target"].toString();
     if (bytes.size() > 64 * 1024) {
         fail("Home Assistant Desktop request limit reached.");
@@ -1002,6 +1104,7 @@ void NetworkWorker::sendDesktopRequest(QString id, QString route, QJsonObject re
     if (op == "cancel") {
         desktopPending.remove(target);
         desktopCameras.remove(target);
+        if (desktopDashboard.id == target) desktopDashboard = {};
         // Desktop has already retired this read. The peer may reply, but
         // nothing consumes the result. Leave the slot free for a replacement.
         desktopPeer->sendTextMessage(QString::fromUtf8(bytes));
@@ -1011,6 +1114,22 @@ void NetworkWorker::sendDesktopRequest(QString id, QString route, QJsonObject re
     if (desktopPending.size() >= 64) {
         fail("Home Assistant Desktop request limit reached.", "busy");
         return;
+    }
+    if (DesktopDashboardRead::isRequest(op)) {
+        if (!desktopDashboardImport) {
+            fail("Dashboard imports are disabled for this connection.", "dashboard_unavailable");
+            return;
+        }
+        if (requestId.isEmpty() || (op == "dashboard_get" && !DesktopDashboardRead::validPath(request["url_path"]))) {
+            fail("Invalid dashboard request.", "invalid_dashboard");
+            return;
+        }
+        if (!desktopDashboard.id.isEmpty()) {
+            fail("A dashboard request is already in progress.", "busy");
+            return;
+        }
+        desktopDashboard.id = requestId;
+        desktopDashboard.listing = op == "dashboard_list";
     }
     if (op == "camera_open") {
         if (desktopCameras.size() >= DesktopCameraFlow::maxStreams) {
@@ -1029,6 +1148,7 @@ void NetworkWorker::sendDesktopRequest(QString id, QString route, QJsonObject re
         desktopRequestedSubscription = requestId;
     if (desktopPeer->sendTextMessage(QString::fromUtf8(bytes)) < 0 && desktopPending.remove(requestId)) {
         desktopCameras.remove(requestId);
+        if (desktopDashboard.id == requestId) desktopDashboard = {};
         fail("Could not send the request to Home Assistant.");
     }
 }
@@ -1262,14 +1382,23 @@ void NetworkService::enqueue(QJsonObject value, bool event) {
     });
 }
 
+void NetworkWorker::retireRemoteSocket() {
+    // A handshake can be aborted before it connects and never emit
+    // disconnected. It must not occupy the new endpoint's connection slot.
+    auto *socket = std::exchange(outbound, nullptr);
+    if (!socket) return;
+    socket->abort();
+    // Connected sockets belong to WirePeer and follow its normal teardown.
+    if (socket->parent() == this) socket->deleteLater();
+}
+
 void NetworkWorker::setRemote(QString url) {
     if (managedInstallations)
         return;
     remoteUrl = url;
     remoteDelay = 1000;
     remoteRetry->stop();
-    if (outbound)
-        outbound->abort();
+    retireRemoteSocket();
     emit connectionProgress("remote", "disabled");
     if (!stopped && !remoteUrl.isEmpty()) {
         remoteRetry->start(1000);
@@ -1295,6 +1424,14 @@ void NetworkWorker::connectRemote() {
         emit connectionProgress("remote", "failed");
         return;
     }
+    auto *socket = prepareRemoteSocket();
+    emit remoteState("Connecting securely to Home Assistant");
+    emit connectionProgress("remote", "connecting");
+    emit diagnostic("Connecting to configured Home Assistant remote endpoint");
+    if (socket == outbound && !stopped) socket->open(url);
+}
+
+QWebSocket *NetworkWorker::prepareRemoteSocket() {
     auto *socket = new QWebSocket(QString(), QWebSocketProtocol::VersionLatest, this);
     outbound = socket;
     socket->setMaxAllowedIncomingFrameSize(32768);
@@ -1323,17 +1460,14 @@ void NetworkWorker::connectRemote() {
         emit connectionProgress("remote", "authenticating");
     });
     connect(socket, &QWebSocket::disconnected, this, [this, socket, connected, retryScheduled] {
-        if (outbound == socket) {
-            outbound = nullptr;
-            const auto message =
-                socket->closeCode() == QWebSocketProtocol::CloseCodePolicyViolated
-                    ? QString(
-                          "Home Assistant rejected remote authentication; check pairing and update the WHAT integration")
-                    : QString("Remote disconnected; reconnect scheduled");
-            emit remoteState(message);
-            if (socket->closeCode() == QWebSocketProtocol::CloseCodePolicyViolated)
-                emit diagnostic(message);
-        }
+        if (outbound != socket) return;
+        outbound = nullptr;
+        const bool rejected = socket->closeCode() == QWebSocketProtocol::CloseCodePolicyViolated;
+        const auto message = rejected
+            ? QString("Home Assistant rejected remote authentication; check pairing and update the WHAT integration")
+            : QString("Remote disconnected; reconnect scheduled");
+        emit remoteState(message);
+        if (rejected) emit diagnostic(message);
         if (!*connected)
             socket->deleteLater();
         if (std::exchange(*retryScheduled, true))
@@ -1346,6 +1480,7 @@ void NetworkWorker::connectRemote() {
     });
     connect(socket, &QWebSocket::errorOccurred, this,
             [this, socket, retryScheduled](QAbstractSocket::SocketError error) {
+        if (outbound != socket || stopped) return;
         // Extract only a status code: raw Qt errors can contain the private endpoint URL.
         const auto status = QRegularExpression("(?:status code|status):?\\s*([45][0-9]{2})",
                                                QRegularExpression::CaseInsensitiveOption)
@@ -1382,6 +1517,7 @@ void NetworkWorker::connectRemote() {
         }
     });
     QTimer::singleShot(15000, socket, [this, socket] {
+        if (outbound != socket) return;
         bool found = false;
         for (auto *peer : authenticated)
             if (peer->socket == socket)
@@ -1389,10 +1525,7 @@ void NetworkWorker::connectRemote() {
         if (!found)
             socket->abort();
     });
-    emit remoteState("Connecting securely to Home Assistant");
-    emit connectionProgress("remote", "connecting");
-    emit diagnostic("Connecting to configured Home Assistant remote endpoint");
-    socket->open(url);
+    return socket;
 }
 
 void NetworkService::setRemote(QString url) {

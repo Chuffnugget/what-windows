@@ -17,6 +17,9 @@ ModuleCard {
     onDiscardRequested: readSettings()
     signal clearDataRequested
     moduleKey: "haweb"
+    function useDashboardUrl(url) {
+        address.text = url;
+    }
     heading: "Home Assistant Web"
     summary: "Your dashboard inside WHAT, on your desktop or above your apps"
     keywords: "home assistant web dashboard browser overlay fullscreen window desktop picture pip hotkey scale zoom cache login"

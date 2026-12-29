@@ -312,6 +312,39 @@ try {
     catch { $failure = $_.Exception.Message }
     if ($failure -notlike 'Release runtime tests have not passed*') { throw "Stale locator accepted: $failure" }
     Write-Host 'PASS: failed runtime re-test invalidates the stage and prevents packaging from a stale locator.'
+
+    # A source edit can happen during the runtime suite. Run the real state
+    # transitions with an empty runtime and a stand-in for the desktop worker.
+    $assertion = $commonAst.Find({ param($node) $node -is [Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Assert-ReleaseSourceHashes' }, $false)
+    Add-Content -LiteralPath "$fixture/scripts/Release.Common.ps1" -Value $assertion.Extent.Text
+    Add-Content -LiteralPath "$fixture/scripts/Release.Common.ps1" -Value @'
+function Get-SourceHashes { @{ 'main.cpp' = (Get-Content -LiteralPath "$ProjectRoot/main.cpp") } }
+'@
+    Set-Content -LiteralPath "$fixture/scripts/Invoke-TestDesktop.ps1" -Value @'
+param($Executable, $Arguments)
+if ($simulateSourceEdit) { Set-Content -LiteralPath "$PSScriptRoot/../main.cpp" -Value 'edited' }
+'@
+    foreach ($leaf in 'test-runtime', 'portable') {
+        New-Item -ItemType Directory -Path "$stage/$leaf" -Force | Out-Null
+        Set-Content -LiteralPath "$stage/$leaf/SHA256SUMS.json" -Value '{}'
+    }
+    Set-Content -LiteralPath "$fixture/main.cpp" -Value 'compiled'
+    $passed.sources = @{ 'main.cpp' = 'compiled' }
+    $passed | ConvertTo-Json | Set-Content -LiteralPath $stageRecord
+    foreach ($simulateSourceEdit in $false, $true) {
+        $failure = ''
+        try { & "$fixture/scripts/Test-ReleaseRuntime.ps1" -ReleaseDirectory $stage }
+        catch { $failure = $_.Exception.Message }
+        if (($simulateSourceEdit -and $failure -notlike 'Source changed since compilation: main.cpp*') -or
+            (!$simulateSourceEdit -and $failure)) { throw "Unexpected validation outcome for source edit $simulateSourceEdit. $failure" }
+        $expected = if ($simulateSourceEdit) { 'failed' } else { 'passed' }
+        foreach ($file in $stageRecord, $latestRecord) {
+            if ((Get-Content -LiteralPath $file -Raw | ConvertFrom-Json).tests -ne $expected) {
+                throw "Expected $expected validation in $file."
+            }
+        }
+    }
+    Write-Host 'PASS: an edit during a runtime test invalidates both release records.'
 } finally {
     $env:GITHUB_REF_TYPE = $oldRefType
 }

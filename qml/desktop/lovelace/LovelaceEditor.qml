@@ -1,3 +1,5 @@
+pragma ComponentBehavior: Bound
+
 import QtQuick
 import QtQuick.Controls.Basic
 import QtQuick.Layouts
@@ -9,6 +11,7 @@ GridPopup {
     id: dialog
     objectName: "lovelaceEditor"
     required property var board
+    readonly property var backend: backendManager
     parent: Overlay.overlay
     anchors.centerIn: parent
     width: Math.min(1040, parent ? parent.width - 32 : 1040)
@@ -35,20 +38,43 @@ GridPopup {
     property var parsed: null
     property bool visual: false
     property var edits: ({})
+    property var optionDocument: null
     property bool removing: false
     property string saveTicket: ""
+    property string afterEncoding: ""
+    property string afterValidation: ""
+    readonly property bool saving: !!saveTicket || afterValidation === "save"
     property bool reviewing: false
+    property bool browsing: false
+    property var origin: null
+    property var cardHint: null
+    property string fetched: ""
+    property string fetchedHome: ""
+    property string importWarnings: ""
+    readonly property string importNote: {
+        // Either side may still be parsing. Compare the reviewed draft, including
+        // later YAML edits, only when the result matches the current text.
+        if (!origin || mode !== "dashboard" || validation.source !== textInput.text) return importWarnings;
+        const oldTabs = board?.dashboardData?.document?.views;
+        const newTabs = (visual && optionDocument ? optionDocument : validation.result?.document)?.views;
+        if (!oldTabs || !newTabs) return importWarnings;
+        const before = new Set(Array.from(oldTabs, row => JSON.stringify(row)));
+        const kept = newTabs.filter(row => before.has(JSON.stringify(row))).length;
+        const summary = qsTr("%1 → %2 tabs, %3 new or changed.").arg(oldTabs.length).arg(newTabs.length).arg(newTabs.length - kept);
+        return importWarnings ? summary + " " + importWarnings : summary;
+    }
     readonly property bool inView: mode === "append" || mode === "edit"
+    readonly property bool homeLocked: inView || !!origin
     readonly property bool isDashboard: !!parsed?.document?.views
     readonly property bool newProfile: isDashboard && mode === "import"
-    readonly property var homes: backendManager.homeAssistant.installations
+    readonly property var homes: dialog.backend.homeAssistant.installations
     readonly property var sections: Editor.sectionNames(Editor.view(dashboard, viewIndex))
     readonly property var fieldLabels: ({type: qsTr("Card type"), title: qsTr("Title"), name: qsTr("Name"),
         entity: qsTr("Entity ID"), icon: qsTr("Icon"), heading: qsTr("Heading"), content: qsTr("Content")})
 
     function begin(action, id, location) {
         if (visible) return;
-        mode = action;
+        mode = action === "remote" ? "import" : action;
         profile = board._activeProfileName;
         widgetId = id;
         path = Array.from(location);
@@ -61,19 +87,44 @@ GridPopup {
         const settings = mode === "import" ? null : board.lovelaceSettings(id);
         original = settings?.lovelaceYaml || "";
         reviewing = !!settings?.display?.reviewRequired;
-        home = settings?.display ? settings.display.installationId || "" : backendManager.homeAssistant.defaultInstallationId;
+        home = settings?.display ? settings.display.installationId || "" : dialog.backend.homeAssistant.defaultInstallationId;
         dashboard = inView && board.dashboardData ? board.dashboardData.document : null;
         sectionChoice.currentIndex = 0;
         nameInput.text = "";
         pathInput.text = typeof settings?.dashboardPath === "string" ? settings.dashboardPath : "";
-        textInput.text = mode === "edit" ? backendManager.lovelaceYaml(Editor.itemAt(dashboard, path) || {})
+        textInput.text = mode === "edit" ? dialog.backend.lovelaceYaml(Editor.itemAt(dashboard, path) || {})
             : mode === "append" ? "" : original;
         textInput.cursorPosition = 0;
         copied = false;
         check();
+        browsing = action === "remote";
         open();
+        if (browsing) return;
         if (mode === "edit" && !error) showForm();
         else textInput.forceActiveFocus();
+    }
+    function suggestName(title) {
+        const base = dialog.backend.sanitizeProfileName((title || "Lovelace").slice(0, 80));
+        const names = dialog.backend.listProfiles().map(name => name.toLowerCase());
+        let suggestion = base;
+        for (let n = 2; names.includes(suggestion.toLowerCase()); ++n) suggestion = base + " " + n;
+        nameInput.text = suggestion;
+    }
+    function acceptImport(yaml, installation, title, source, warnings) {
+        const previous = mode === "dashboard" ? board.dashboardSettings : null;
+        pathInput.text = Editor.importLinkBase(pathInput.text, source, origin || previous?.dashboardSource,
+            installation === (origin ? home : previous?.display?.installationId));
+        origin = source;
+        fetched = yaml;
+        fetchedHome = installation;
+        importWarnings = Array.from(warnings).join(" ");
+        home = installation;
+        if (mode === "import") suggestName(title);
+        textInput.text = yaml;
+        textInput.cursorPosition = 0;
+        check();
+        browsing = false;
+        textInput.forceActiveFocus();
     }
     function check() {
         debounce.stop();
@@ -87,28 +138,37 @@ GridPopup {
                                 : qsTr("A dashboard needs a views list.");
         if (newProfile && !nameInput.text) {
             const title = typeof parsed.document.title === "string" ? parsed.document.title.trim() : "";
-            const base = backendManager.sanitizeProfileName((title || "Lovelace").slice(0, 80));
-            const names = backendManager.listProfiles().map(name => name.toLowerCase());
-            let suggestion = base;
-            for (let n = 2; names.includes(suggestion.toLowerCase()); ++n) suggestion = base + " " + n;
-            nameInput.text = suggestion;
+            suggestName(title);
         }
         return !error;
     }
     function showForm() {
-        if (!check()) return;
+        if (!check()) {
+            if (validation.busy) afterValidation = "form";
+            return;
+        }
         edits = {};
+        optionDocument = null;
         visual = true;
     }
-    function showYaml() {
+    function showYaml(next = "yaml") {
+        if (saveTicket) return false;
         if (!visual) return true;
-        if (Object.keys(edits).length) {
-            const doc = Editor.copy(parsed.document);
+        if (options.fields && !options.fields.commit()) return false;
+        if (optionDocument || Object.keys(edits).length) {
+            const doc = Object.assign({}, optionDocument || parsed.document);
             for (const key of Object.keys(edits)) {
                 if (edits[key].length) doc[key] = edits[key];
                 else delete doc[key];
             }
-            const yaml = backendManager.lovelaceYaml(doc);
+            // A full visual draft can be hundreds of KB before encoding.
+            // Only resume this exact operation when its validated YAML arrives.
+            if (textInput.text.length > 8192) {
+                afterEncoding = next;
+                saveTicket = dialog.backend.encodeLovelaceAsync(doc);
+                return false;
+            }
+            const yaml = dialog.backend.lovelaceYaml(doc);
             if (!yaml) {
                 error = qsTr("Check the card type and required fields before continuing.");
                 return false;
@@ -122,8 +182,15 @@ GridPopup {
         return true;
     }
     function apply(remove) {
-        if (saveTicket) return false;
-        if (!remove && (!showYaml() || !check())) return false;
+        if (saving) return false;
+        if (!remove && (!showYaml("save") || !check())) {
+            if (saveTicket) return true;
+            // A visual edit can produce a new YAML document above the
+            // synchronous parse limit. Complete this Save on its reply.
+            if (visual || !validation.busy) return false;
+            afterValidation = "save";
+            return true;
+        }
         let yaml = textInput.text;
         if (inView) {
             const next = Editor.change(dashboard, path, remove ? null : parsed.document,
@@ -131,10 +198,10 @@ GridPopup {
             if (next && (original.length > 8192 || yaml.length > 8192)) {
                 // Revalidate the encoded text on the worker before handing it
                 // to the board. The board still checks profile and source.
-                saveTicket = backendManager.encodeLovelaceAsync(next);
+                saveTicket = dialog.backend.encodeLovelaceAsync(next);
                 return true;
             }
-            yaml = next ? backendManager.lovelaceYaml(next) : "";
+            yaml = next ? dialog.backend.lovelaceYaml(next) : "";
             if (!yaml) {
                 error = qsTr("Cannot apply that card here. Check the view and its layout in dashboard YAML.");
                 return false;
@@ -143,20 +210,36 @@ GridPopup {
         return finishSave(yaml);
     }
     Connections {
-        target: backendManager
+        target: dialog.backend
         function onLovelaceParsed(id, result) {
             if (!dialog.saveTicket || dialog.saveTicket !== id) return;
+            const action = dialog.afterEncoding;
+            dialog.afterEncoding = "";
             dialog.saveTicket = "";
             if (!dialog.visible) return;
             if (result.error || !result.yaml) {
                 dialog.error = result.error || qsTr("Cannot save this dashboard. Check the card layout.");
                 return;
             }
-            dialog.finishSave(result.yaml);
+            if (!action) {
+                dialog.finishSave(result.yaml);
+                return;
+            }
+            dialog.visual = false;
+            dialog.edits = {};
+            dialog.optionDocument = null;
+            textInput.text = result.yaml;
+            if (!dialog.check()) return;
+            if (action === "save") dialog.apply(false);
+            else if (action === "copy") dialog.copyYaml();
         }
     }
     function finishSave(yaml) {
-        error = board.saveLovelace(profile, mode, widgetId, original, yaml, home, nameInput.text, pathInput.text, path);
+        if (origin && home !== fetchedHome) {
+            error = qsTr("The source home changed. Choose the dashboard again before saving.");
+            return false;
+        }
+        error = board.saveLovelace(profile, mode, widgetId, original, yaml, home, nameInput.text, pathInput.text, path, origin);
         if (error) return false;
         close();
         return true;
@@ -165,29 +248,42 @@ GridPopup {
     LovelaceSource {
         id: validation
         onSettled: {
-            if (dialog.visible && source === textInput.text) dialog.check();
+            const action = dialog.afterValidation;
+            dialog.afterValidation = "";
+            if (!dialog.visible || source !== textInput.text || !dialog.check()) return;
+            if (action === "save") dialog.apply(false);
+            else if (action === "form") dialog.showForm();
         }
     }
     function copyYaml() {
-        if (!showYaml()) return;
+        // Copy the freshly encoded text even when its preview is still loading.
+        if (!showYaml("copy") && (visual || !validation.busy)) return;
         textInput.selectAll();
         textInput.copy();
         textInput.deselect();
         copied = true;
     }
     function cancelSave() {
-        if (saveTicket && typeof backendManager !== "undefined" && backendManager)
-            backendManager.cancelLovelaceYaml(saveTicket);
+        afterEncoding = "";
+        afterValidation = "";
+        if (saveTicket && dialog.backend)
+            dialog.backend.cancelLovelaceYaml(saveTicket);
         saveTicket = "";
     }
-    onAboutToHide: cancelSave()
+    onAboutToHide: { browsing = false; cancelSave(); }
     Component.onDestruction: cancelSave()
     onClosed: {
         debounce.stop();
         visual = false;
         parsed = null;
+        optionDocument = null;
         dashboard = null;
         original = "";
+        origin = null;
+        cardHint = null;
+        fetched = "";
+        fetchedHome = "";
+        importWarnings = "";
         validation.source = "";
         textInput.clear();
         edits = {};
@@ -195,11 +291,11 @@ GridPopup {
     Timer { id: debounce; interval: 380; onTriggered: dialog.check() }
     EntityBrowserDialog {
         id: browser
-        bridge: backendManager.homeAssistant
+        bridge: dialog.backend.homeAssistant
         heading: qsTr("Choose a Home Assistant entity")
         initialInstallation: dialog.home
         onChosen: (installation, row) => {
-            if (dialog.inView && installation.id !== dialog.home) {
+            if (dialog.homeLocked && installation.id !== dialog.home) {
                 dialog.error = qsTr("Choose an entity from this dashboard’s home.");
             } else {
                 dialog.home = installation.id;
@@ -209,19 +305,52 @@ GridPopup {
             browser.close();
         }
     }
-    contentItem: ColumnLayout {
-        enabled: !dialog.saveTicket
+    contentItem: Item {
+        Loader {
+            anchors.fill: parent
+            active: dialog.browsing && dialog.visible
+            sourceComponent: DashboardImport {
+                bridge: dialog.backend.homeAssistant
+                backend: dialog.backend
+                initialHome: dialog.home
+                refreshing: dialog.mode === "dashboard"
+                allowCard: !refreshing && !dialog.board.isDashboard
+                previous: dialog.origin || (refreshing && dialog.home === dialog.board.dashboardSettings.display?.installationId
+                    ? dialog.board.dashboardSettings.dashboardSource : null)
+                previousCard: dialog.cardHint
+                onCanceled: dialog.browsing = false
+                onPrepared: (yaml, home, title, origin, warnings, hint) => {
+                    dialog.cardHint = hint;
+                    dialog.acceptImport(yaml, home, title, origin, warnings);
+                }
+            }
+        }
+    }
+    ColumnLayout {
+        anchors.fill: parent
+        visible: !dialog.browsing
         spacing: Theme.spaceM
         RowLayout {
+            enabled: !dialog.saving
             Glyph { name: "dashboard"; ink: Theme.accent }
             PanelLabel {
                 Layout.fillWidth: true
                 font.pixelSize: Theme.fontSection
                 font.weight: Font.DemiBold
                 color: Theme.ink
-                text: dialog.mode === "import" ? qsTr("Import Lovelace YAML")
+                text: dialog.origin ? (dialog.mode === "dashboard" ? qsTr("Review changes") : qsTr("Review import"))
+                    : dialog.mode === "import" ? qsTr("Import Lovelace YAML")
                     : dialog.mode === "dashboard" ? qsTr("Edit dashboard")
                     : dialog.mode === "append" ? qsTr("Add card to this view") : qsTr("Edit Lovelace card")
+            }
+            QuietButton {
+                objectName: "lovelaceFromHome"
+                visible: dialog.mode === "import" || dialog.mode === "dashboard"
+                enabled: !dialog.visual && textInput.text === (dialog.fetched || dialog.original)
+                text: dialog.origin ? qsTr("Change selection")
+                    : dialog.mode === "dashboard" ? qsTr("Refresh from HA") : qsTr("From Home Assistant")
+                ToolTip.text: enabled ? "" : qsTr("Finish editing or reopen the editor before choosing another source.")
+                onClicked: dialog.browsing = true
             }
             QuietButton {
                 objectName: "lovelaceToggleEditor"
@@ -237,6 +366,7 @@ GridPopup {
             }
         }
         RowLayout {
+            enabled: !dialog.saving
             Layout.fillWidth: true
             PanelLabel { text: qsTr("Home") }
             ChoiceBox {
@@ -247,7 +377,7 @@ GridPopup {
                 textRole: "displayName"
                 currentIndex: dialog.homes.findIndex(item => item.id === dialog.home)
                 displayText: currentIndex < 0 ? qsTr("Unassigned · offline") : currentText
-                enabled: !dialog.inView
+                enabled: !dialog.homeLocked
                 Accessible.name: qsTr("Home Assistant installation")
                 onActivated: index => dialog.home = dialog.homes[index].id
             }
@@ -257,7 +387,7 @@ GridPopup {
                 objectName: "lovelaceProfileName"
                 visible: dialog.newProfile
                 Layout.fillWidth: true
-                maximumLength: backendManager.maximumProfileNameLength
+                maximumLength: dialog.backend.maximumProfileNameLength
                 Accessible.name: qsTr("New dashboard profile name")
             }
             ChoiceBox {
@@ -269,6 +399,7 @@ GridPopup {
             }
         }
         RowLayout {
+            enabled: !dialog.saving
             visible: dialog.isDashboard
             Layout.fillWidth: true
             PanelLabel { text: qsTr("Dashboard path") }
@@ -284,6 +415,8 @@ GridPopup {
         PanelLabel {
             Layout.fillWidth: true
             text: !dialog.home ? qsTr("This draft stays offline until you choose a home and approve its controls.")
+                : dialog.origin && dialog.mode === "dashboard" ? qsTr("Saving replaces the local dashboard and keeps the previous version in Profiles. Review controls before approving.")
+                : dialog.origin ? qsTr("Review this local copy and its controls before saving. You can edit the YAML here. Your Home Assistant dashboard stays unchanged.")
                 : dialog.reviewing && dialog.inView ? qsTr("Editing a card keeps controls disabled. Review the whole dashboard to approve it.")
                 : dialog.reviewing ? qsTr("Review the entire YAML and selected home. Saving enables permitted controls.")
                 : dialog.inView ? qsTr("This edits a local copy. Other cards are kept. Saving reformats the dashboard YAML.")
@@ -292,6 +425,7 @@ GridPopup {
             color: dialog.reviewing ? Theme.warning : Theme.secondary
         }
         RowLayout {
+            enabled: !dialog.saving
             Layout.fillHeight: true
             Layout.fillWidth: true
             spacing: Theme.spaceM
@@ -324,10 +458,11 @@ GridPopup {
                         border.color: textInput.activeFocus ? Theme.accent : Theme.outline
                     }
                     onTextChanged: {
+                        dialog.afterValidation = "";
                         dialog.copied = false;
                         dialog.removing = false;
                         if (dialog.visible && !dialog.visual) {
-                            if (validation.source !== text && (validation.busy || text.length > 8192)) {
+                            if (validation.source !== text && (validation.busy || text.length > 8192 || validation.source.length > 8192)) {
                                 validation.source = "";
                                 dialog.parsed = null;
                                 dialog.error = "";
@@ -376,10 +511,21 @@ GridPopup {
                             }
                         }
                     }
-                    PanelLabel {
+                    Loader {
+                        id: options
+                        readonly property CardOptions fields: item as CardOptions
                         Layout.fillWidth: true
-                        text: dialog.isDashboard ? qsTr("Use Edit on the dashboard to change individual cards.")
-                            : qsTr("Use YAML for layout, features and actions.")
+                        active: dialog.visual && !!dialog.parsed?.document
+                        sourceComponent: CardOptions {
+                            document: dialog.optionDocument || dialog.parsed?.document || ({})
+                            skip: Editor.fields(dialog.parsed?.document)
+                            cardType: dialog.edits.type ?? dialog.parsed?.document?.type ?? ""
+                            onEdited: updated => {
+                                dialog.optionDocument = updated;
+                                dialog.copied = false;
+                                dialog.error = "";
+                            }
+                        }
                     }
                 }
             }
@@ -395,23 +541,29 @@ GridPopup {
                     id: previewTitle
                     x: Theme.spaceM
                     y: Theme.spaceM
-                    text: qsTr("Layout preview · controls disabled")
+                    text: preview.status === Loader.Loading ? qsTr("Preparing layout preview…")
+                        : qsTr("Layout preview · controls disabled")
                 }
                 Loader {
                     id: preview
+                    objectName: "lovelacePreview"
                     anchors.fill: parent
                     anchors.margins: Theme.spaceM
                     anchors.topMargin: previewTitle.height + Theme.spaceM * 2
-                    active: visible && !!dialog.parsed && !dialog.parsed.error
+                    // Do not force a pending preview to finish synchronously
+                    // when the next draft is short or the dialog closes.
+                    asynchronous: true
+                    active: !!parent?.visible && !!dialog.parsed && !dialog.parsed.error
+                    visible: status === Loader.Ready
                     readonly property var config: dialog.visual
-                        ? Object.assign({}, dialog.parsed?.document, dialog.edits) : dialog.parsed?.document || ({})
+                        ? Object.assign({}, dialog.optionDocument || dialog.parsed?.document, dialog.edits) : dialog.parsed?.document || ({})
                     sourceComponent: dialog.isDashboard ? dashboardPreview : cardPreview
                 }
                 Component {
                     id: dashboardPreview
                     LovelaceDashboard {
                         document: preview.config
-                        expandedViews: dialog.parsed?.expandedViews || null
+                        expandedViews: dialog.visual && dialog.optionDocument ? null : dialog.parsed?.expandedViews || null
                         dashboardPath: pathInput.text
                         board: null
                         installationId: dialog.home
@@ -441,10 +593,13 @@ GridPopup {
             color: dialog.error ? Theme.error : Theme.warning
             maximumLineCount: 3
             elide: Text.ElideRight
-            text: dialog.saveTicket ? qsTr("Saving dashboard…") : validation.busy ? qsTr("Checking dashboard…") : dialog.error || dialog.parsed?.warnings?.join(" ") || ""
+            text: dialog.afterEncoding ? qsTr("Preparing YAML…")
+                : dialog.saveTicket ? qsTr("Saving dashboard…") : validation.busy ? qsTr("Checking dashboard…")
+                : dialog.error || [dialog.importNote, dialog.parsed?.warnings?.join(" ")].filter(Boolean).join(" ")
         }
         RowLayout {
             QuietButton {
+                enabled: !dialog.saving
                 visible: dialog.mode === "edit" && dialog.path[dialog.path.length - 2] === "cards"
                 text: dialog.removing ? qsTr("Confirm removal") : qsTr("Remove card")
                 onClicked: {
@@ -453,19 +608,21 @@ GridPopup {
                 }
             }
             QuietButton {
+                enabled: !dialog.saving
                 visible: !textInput.text && dialog.mode !== "dashboard"
                 text: qsTr("Start with a tile")
                 onClicked: { textInput.text = "type: tile\nentity: light.kitchen\n"; dialog.showForm(); }
             }
             Item { Layout.fillWidth: true }
-            QuietButton { text: qsTr("Cancel"); onClicked: dialog.close() }
+            QuietButton { objectName: "lovelaceCancel"; text: qsTr("Cancel"); onClicked: dialog.close() }
             ActionButton {
                 objectName: "lovelaceApply"
                 primary: true
-                enabled: !validation.busy && (textInput.text.length <= 8192 || !!dialog.parsed)
+                enabled: !dialog.saving && !validation.busy && (textInput.text.length <= 8192 || !!dialog.parsed)
                     && !!textInput.text.trim() && (!dialog.home || site.currentIndex >= 0)
                 text: dialog.newProfile ? qsTr("Create profile")
                     : dialog.mode === "import" || dialog.mode === "append" ? qsTr("Add card")
+                    : dialog.origin ? qsTr("Back up and replace")
                     : !dialog.home || (dialog.reviewing && dialog.inView) ? qsTr("Save draft")
                     : dialog.reviewing ? qsTr("Approve and save") : qsTr("Save changes")
                 onClicked: dialog.apply(false)

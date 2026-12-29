@@ -154,6 +154,102 @@ views:
         QVERIFY(!DesktopLovelace::validate({{"type", "button"}, {"extra", QJsonObject{{"prototype", true}}}}, error));
     }
 
+    void dashboardImportsFollowRouteAndPermission() {
+        DesktopHomeAssistant bridge;
+        bridge.setInstallations({QVariantMap{{"id", "home"}, {"enabled", true}},
+                                 QVariantMap{{"id", "away"}, {"enabled", true}}});
+        bridge.setRoute("home", "old");
+        bridge.setRoute("away", "remote");
+        const QVariantMap ready{{"type", "desktop_ready"}, {"dashboard_import", true}};
+        auto enabled = [&] { return bridge.installations().first().toMap()["dashboardImport"].toBool(); };
+        QSignalSpy requests(&bridge, &DesktopHomeAssistant::request);
+        QSignalSpy results(&bridge, &DesktopHomeAssistant::result);
+        bridge.receiveMessage("home", "old", {{"type", "desktop_ready"}, {"dashboard_import", "true"}});
+        QVERIFY(!enabled());
+        const auto denied = bridge.listDashboards("home");
+        QTRY_COMPARE(results.size(), 1);
+        QCOMPARE(results.first()[0].toString(), denied);
+        QCOMPARE(results.takeFirst()[2].toMap()["code"].toString(), "dashboard_unavailable");
+        bridge.receiveMessage("home", "old", ready);
+        QVERIFY(enabled());
+        QVERIFY(!bridge.installations().last().toMap()["dashboardImport"].toBool());
+        bridge.fetchDashboard("home", "../secrets");
+        QTRY_COMPARE(results.size(), 1);
+        QCOMPARE(results.takeFirst()[2].toMap()["code"].toString(), "invalid_dashboard");
+        QVERIFY(requests.isEmpty());
+
+        const auto listId = bridge.listDashboards("home");
+        QCOMPARE(requests.size(), 1);
+        QCOMPARE(requests.takeFirst()[2].toJsonObject()["op"].toString(), "dashboard_list");
+        const QVariantList dashboards{QVariantMap{{"title", "Overview"}, {"url_path", ""}}};
+        const QVariantMap reply{{"type", "desktop_result"}, {"id", listId}, {"ok", true},
+                                {"data", QVariantMap{{"dashboards", dashboards}}}};
+        bridge.receiveMessage("home", "stale", reply);
+        bridge.receiveMessage("away", "remote", reply);
+        QVERIFY(results.isEmpty());
+        bridge.receiveMessage("home", "old", reply);
+        QCOMPARE(results.size(), 1);
+        QVERIFY(results.first()[1].toBool());
+        QCOMPARE(results.takeFirst()[2].toMap()["data"].toMap()["dashboards"].toList(), dashboards);
+
+        const auto fetch = bridge.fetchDashboard("home", "");
+        QCOMPARE(requests.size(), 1);
+        const auto message = requests.takeFirst()[2].toJsonObject();
+        QCOMPARE(message["id"].toString(), fetch);
+        QCOMPARE(message["op"].toString(), "dashboard_get");
+        QVERIFY(message["url_path"].isString() && message["url_path"].toString().isEmpty());
+        const QVariantMap dashboard{{"views", QVariantList{QVariantMap{{"title", "Main"}}}}};
+        QVariantMap full{{"type", "desktop_result"}, {"id", fetch}, {"ok", true}, {"data", dashboard}};
+        bridge.receiveMessage("home", "old", full);
+        bridge.receiveMessage("home", "old", full);
+        QCOMPARE(results.size(), 1);
+        QVERIFY(results.first()[1].toBool());
+        QCOMPARE(results.takeFirst()[2].toMap()["data"].toMap(), dashboard);
+
+        const auto canceled = bridge.fetchDashboard("home", "dashboard-tablet");
+        bridge.cancel(canceled);
+        QCOMPARE(requests.last()[2].toJsonObject()["target"].toString(), canceled);
+        full["id"] = canceled;
+        bridge.receiveMessage("home", "old", full);
+        QVERIFY(results.isEmpty());
+        const auto revoked = bridge.fetchDashboard("home", "dashboard-tablet");
+        bridge.receiveMessage("home", "old", {{"type", "desktop_ready"}});
+        QVERIFY(!enabled());
+        QCOMPARE(requests.last()[2].toJsonObject()["target"].toString(), revoked);
+        full["id"] = revoked;
+        bridge.receiveMessage("home", "old", full);
+        QTRY_COMPARE(results.size(), 1);
+        QCOMPARE(results.takeFirst()[2].toMap()["code"].toString(), "dashboard_unavailable");
+
+        bridge.receiveMessage("home", "old", ready);
+        full["id"] = bridge.fetchDashboard("home", "");
+        bridge.setRoute("home", "new");
+        bridge.receiveMessage("home", "old", ready);
+        bridge.receiveMessage("home", "old", full);
+        bridge.receiveMessage("home", "new", full);
+        QVERIFY(!enabled());
+        QTRY_COMPARE(results.size(), 1);
+        QVERIFY(!results.first()[1].toBool());
+    }
+
+    void dashboardImportTimeoutCancelsRead() {
+        DesktopHomeAssistant bridge;
+        bridge.setInstallations({QVariantMap{{"id", "home"}, {"enabled", true}}});
+        bridge.setRoute("home", "api");
+        bridge.receiveMessage("home", "api", {{"type", "desktop_ready"}, {"dashboard_import", true}});
+        QSignalSpy requests(&bridge, &DesktopHomeAssistant::request);
+        QSignalSpy results(&bridge, &DesktopHomeAssistant::result);
+        const auto id = bridge.fetchDashboard("home", "tablet");
+        QVERIFY(bridge.pending_.contains(id));
+        bridge.pending_[id].deadline = QDeadlineTimer(0);
+        QTRY_COMPARE_WITH_TIMEOUT(results.size(), 1, 2000);
+        QCOMPARE(results.last()[0].toString(), id);
+        QCOMPARE(results.last()[2].toMap()["code"].toString(), "timeout");
+        QCOMPARE(requests.last()[2].toJsonObject()["op"].toString(), "cancel");
+        QCOMPARE(requests.last()[2].toJsonObject()["target"].toString(), id);
+        QVERIFY(!bridge.deadlineTimer_.isActive());
+    }
+
     void cameraStreamsAreScopedToNegotiatedRoute() {
         DesktopHomeAssistant bridge;
         bridge.setInstallations({QVariantMap{{"id", "home"}, {"enabled", true}},
@@ -853,7 +949,7 @@ views:
         // Content timers must stop when the native desktop window is minimised.
         QObject *performance = nullptr;
         const auto findPerformance = [&](const auto &self, QQuickItem *item) -> QObject * {
-            if (item->metaObject()->indexOfProperty("fpsRendered") >= 0) return item;
+            if (item->objectName() == "hudPerformanceWidget") return item;
             for (auto *child : item->childItems())
                 if (auto *found = self(self, child)) return found;
             return nullptr;

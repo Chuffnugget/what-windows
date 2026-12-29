@@ -57,6 +57,14 @@ public:
         return tip;
     }
 
+    static QString boundedTip(const QString &text, qsizetype limit = 127) {
+        auto result = text.left(limit);
+        // Windows counts UTF-16 code units. Never split a surrogate pair.
+        if (!result.isEmpty() && result.back().isHighSurrogate())
+            result.chop(1);
+        return result;
+    }
+
     QString error() const {
         return failure;
     }
@@ -106,6 +114,7 @@ public:
 
     void hide() {
         wanted = false;
+        version4 = false;
         retry.stop();
         if (registration != Registration::None) {
             auto data = notification();
@@ -124,10 +133,12 @@ public:
                 update(/*taskbarRecreated=*/true);
         } else if (message->message == callbackMessage) {
             const auto event = LOWORD(message->lParam);
-            if (activated) {
-                if (event == WM_CONTEXTMENU)
+            if (wanted && registration != Registration::None && activated) {
+                // Legacy Shell callbacks only send mouse-up events. Version 4
+                // can deliver both, so don't handle a single click twice.
+                if (event == WM_CONTEXTMENU || (!version4 && event == WM_RBUTTONUP))
                     activated(QSystemTrayIcon::Context);
-                else if (event == NIN_SELECT || event == NIN_KEYSELECT)
+                else if (event == NIN_SELECT || event == NIN_KEYSELECT || (!version4 && event == WM_LBUTTONUP))
                     activated(QSystemTrayIcon::Trigger);
                 else if (event == WM_LBUTTONDBLCLK)
                     activated(QSystemTrayIcon::DoubleClick);
@@ -155,7 +166,7 @@ private:
         data.guidItem = identity;
         data.hIcon = handle;
         data.uCallbackMessage = callbackMessage;
-        const auto value = tip.left(127);
+        const auto value = boundedTip(tip);
         value.toWCharArray(data.szTip);
         data.szTip[value.size()] = 0;
         return data;
@@ -187,7 +198,7 @@ private:
             ok = notifyShell(NIM_ADD, &data);
             if (ok) {
                 data.uVersion = NOTIFYICON_VERSION_4;
-                notifyShell(NIM_SETVERSION, &data);
+                version4 = notifyShell(NIM_SETVERSION, &data) != FALSE;
             }
         }
         if (ok) {
@@ -211,4 +222,5 @@ private:
     enum class Registration { None, Current, Uncertain };
     Registration registration = Registration::None;
     bool wanted = false;
+    bool version4 = false;
 };

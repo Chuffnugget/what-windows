@@ -10,8 +10,9 @@ ModuleCard {
     heading: "BEACN"
     // The status pill already says "Disabled", so only show live status while enabled.
     summary: ((controller.beacn.enabled && controller.beacn.status) || "Audio mixing, devices, profiles and app controls").split("\n")[0]
-    keywords: "beacn mixer audio volume mute audience personal profile theme brightness default devices"
+    keywords: "beacn mixer audio endpoint volume mute audience personal live profile listening device VOD theme brightness default devices"
     readonly property var installation: controller.beacn.installation || ({})
+    readonly property var detected: controller.wizardDiscovery?.beacn || ({})
 
     function syncPaths() {
         if (!beacnExe.activeFocus && !beacnExe.edited)
@@ -30,16 +31,21 @@ ModuleCard {
     onPresentedChanged: if (presented) syncPaths()
 
     HintLabel {
-        text: "Keep the official BEACN app running. Readings and controls are in Sensors; remote controls appear in Home Assistant when allowed below."
+        text: controller.beacn.audio_mode
+            ? "In Sensors, Windows audio controls change playback and recording volume or mute. Saved Live Profile readings follow BEACN’s last save. Knob, routing and lighting controls are unavailable on this build."
+            : "Keep the official BEACN app running. Find readings and controls in Sensors. Allow remote controls below to use them in Home Assistant."
         wrapMode: Text.WordWrap
         Layout.fillWidth: true
     }
 
     HintLabel {
         objectName: "beacnVersions"
-        text: "BEACN App: " + (beacnModuleCard.installation.appVersion || "Not detected")
-            + " · Driver: " + (beacnModuleCard.installation.driverVersion || "Not detected")
-            + " · Driver API: " + (controller.beacn.api_version || "Not connected")
+        text: "BEACN App: " + (beacnModuleCard.installation.appVersion
+                               || (!controller.beacn.exe_override && beacnModuleCard.detected.version) || "Not detected")
+            + " · Driver: " + (beacnModuleCard.installation.driverVersion
+                               || (!controller.beacn.dll_override && beacnModuleCard.detected.driverVersion) || "Not detected")
+            + " · Driver API: " + (controller.beacn.api_version && controller.beacn.api_version !== "-"
+                                   ? controller.beacn.api_version : "Not connected")
         wrapMode: Text.WordWrap
         Layout.fillWidth: true
     }
@@ -56,7 +62,7 @@ ModuleCard {
 
             objectName: "beacnExecutablePath"
             Layout.fillWidth: true
-            placeholderText: "Automatically discover BEACN.exe"
+            placeholderText: beacnModuleCard.detected.appPath || "Automatically discover BEACN.exe"
             property bool edited: false
             Component.onCompleted: beacnModuleCard.syncPaths()
             onTextEdited: edited = true
@@ -88,7 +94,7 @@ ModuleCard {
 
             objectName: "beacnDriverPath"
             Layout.fillWidth: true
-            placeholderText: "Automatically discover BEACNUsbAudioapi_x64.dll"
+            placeholderText: beacnModuleCard.detected.driverPath || "Automatically discover BEACNUsbAudioapi_x64.dll"
             property bool edited: false
             Component.onCompleted: beacnModuleCard.syncPaths()
             onTextEdited: edited = true
@@ -131,11 +137,21 @@ ModuleCard {
 
     HintLabel {
         objectName: "beacnVerification"
-        text: controller.beacn.discovering
-            ? "Discovering and verifying BEACN…"
-            : (controller.beacn.installation || {}).status
-            || controller.beacn.status
-            || "Enable BEACN to discover its installation"
+        text: {
+            const state = controller.beacn;
+            const files = beacnModuleCard.installation;
+            if (state.discovering)
+                return "Discovering and verifying BEACN…";
+            if (state.audio_mode) {
+                const errors = (files.errors || []).join("\n");
+                if (errors)
+                    return state.status + "\n" + errors;
+                if (state.reconnect_pending)
+                    return state.status + "\nWaiting for the driver to report the sample rate.";
+                return state.status;
+            }
+            return files.status || state.status || "Enable BEACN to discover its installation";
+        }
         wrapMode: Text.WordWrap
         Layout.fillWidth: true
     }

@@ -3,10 +3,10 @@
 WHAT's LGPL licence covers its own code. Dependencies and company logos retain
 their separate terms. Include the relevant notices when distributing a build.
 
-WHAT uses the unmodified Corsair iCUE SDK 4.0.84 binary from the SDK's `redist`
-directory. The SDK also includes a general EULA with transfer restrictions;
-the scope of redistribution permission is unclear. Refer questions about that
-permission to Corsair. Binary releases include the original Overview and
+The x64 build uses the unmodified Corsair iCUE SDK 4.0.84 binary from the SDK's
+`redist` directory. The SDK also includes a general EULA with transfer restrictions.
+The scope of redistribution permission is unclear. Refer questions about that
+permission to Corsair. The x64 binaries include the original Overview and
 Reference document, including its EULA, as
 `licenses/Corsair-SDK-Overview-and-EULA.pdf`.
 

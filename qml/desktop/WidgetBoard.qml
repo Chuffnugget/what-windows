@@ -23,12 +23,18 @@ Item {
     LovelaceSource {
         id: dashboardReader
         source: board.isDashboard ? board.dashboardSettings.lovelaceYaml || "" : ""
+        onSettled: if (!board._exitRunning && dashboardLoader.status !== Loader.Loading) board.profileTransitionRunning = false
     }
     readonly property var dashboardData: dashboardReader.result
     readonly property LovelaceDashboard activeDashboard: dashboardLoader.item as LovelaceDashboard
-    readonly property int dashboardView: activeDashboard?.viewIndex ?? 0
+    readonly property bool dashboardLoading: isDashboard && (dashboardReader.busy || dashboardLoader.status === Loader.Loading
+        || (dashboardLoader.hasViews && !dashboardLoader.active))
+    // The first raw view may be hidden, restricted or a linked subview.
+    // A destination exists only after the dashboard has resolved it.
+    readonly property int dashboardView: activeDashboard?.view && !dashboardLoading ? activeDashboard.viewIndex : -1
     function openLovelace(mode, widgetId, path) {
         if (!profileReady || exiting || _applyingProfile || _exitRunning) return;
+        if (dashboardLoading && (mode === "edit" || mode === "append")) return;
         if (isDashboard && (mode === "edit" || mode === "append") && (dashboardView < 0 || !dashboardData?.document?.views)) {
             mode = "dashboard";
             path = [];
@@ -45,17 +51,39 @@ Item {
         const widget = cardsModel.get(index);
         return widget.kind === "HaLovelace" && !widget.removing ? widget.settings : null;
     }
-    function saveLovelace(profile, mode, id, original, yaml, installationId, newName, dashboardPath = "", editPath = []) {
+    function replaceDashboard(profile, replacement) {
+        if (backendManager.transferBusy) return qsTr("Wait for the profile transfer to finish before refreshing.");
+        if (!flushAutoSave() || !backendManager.flushPendingWrites())
+            return backendManager.lastError || qsTr("Could not save the existing profile. Refresh canceled.");
+        const names = backendManager.listProfiles().map(name => name.toLowerCase());
+        const base = profile.slice(0, backendManager.maximumProfileNameLength - 24) + " backup";
+        let backup = base;
+        for (let n = 2; names.includes(backup.toLowerCase()); ++n) backup = base + " " + n;
+        const settings = captureProfileSettings();
+        const widgets = getWidgetsSnapshot();
+        // Write the old snapshot and then the replacement synchronously. A
+        // failed write must never leave an autosave of the replacement queued.
+        if (!backendManager.saveProfile(backup, {profile:{name:backup, version:1}, settings, widgets}))
+            return backendManager.lastError || qsTr("Could not create a backup. Refresh canceled.");
+        widgets[0] = replacement;
+        if (!backendManager.saveProfile(profile, {profile:{name:profile, version:1}, settings, widgets}))
+            return backendManager.lastError || qsTr("Could not refresh the profile. The backup is in Profiles.");
+        return "";
+    }
+    function saveLovelace(profile, mode, id, original, yaml, installationId, newName, dashboardPath = "", editPath = [], origin = null) {
         if (!profileReady || exiting || _applyingProfile || _exitRunning ||
                 profile !== _activeProfileName || profile !== currentProfileName())
             return qsTr("The profile changed. Reopen the editor and try again.");
         const site = backendManager.homeAssistant.installations.find(home => home.id === installationId);
         if (installationId && !site) return qsTr("Choose a paired Home Assistant installation.");
+        if (origin && (!site?.connected || !site.dashboardImport))
+            return qsTr("Dashboard access changed. Reconnect and check this PC’s import permission before saving.");
         const settings = {lovelaceYaml: yaml, display: site
             ? {installationId: site.id, installationName: site.name} : {reviewRequired: true}};
         const parsed = backendManager.parseLovelaceYaml(yaml);
         if (parsed.error) return parsed.error;
         const dashboard = parsed.document.views instanceof Array;
+        if (origin && mode === "dashboard" && !dashboard) return qsTr("A dashboard needs a views list.");
         if (mode !== "import") {
             const current = lovelaceSettings(id);
             if (!current || original !== (current.lovelaceYaml || "") || dashboard !== (!id && isDashboard))
@@ -82,6 +110,8 @@ Item {
             settings.dashboardPath = LovelaceEditorLogic.dashboardPath(dashboardPath);
             if (!settings.dashboardPath) return qsTr("Enter the dashboard path only, for example /dashboard-home.");
         }
+        const source = LovelaceEditorLogic.dashboardSource(origin, mode !== "import" ? dashboardSettings : null, installationId);
+        if (source) settings.dashboardSource = source;
         if (mode !== "import") {
             // A local card save has already validated this exact source. Swap it
             // in place so the page, Back history and board camera stay attached.
@@ -89,12 +119,20 @@ Item {
                 activeDashboard?.prepareCardEdit(editPath, parsed.document);
                 dashboardReader.prepared = {source: yaml, result: parsed};
             }
-            dashboardWidget = Object.assign({}, dashboardWidget, {settings: settings});
-            scheduleAutoSave("lovelace");
+            const replacement = Object.assign({}, dashboardWidget, {settings: settings});
+            if (origin) {
+                const failure = replaceDashboard(profile, replacement);
+                if (failure) return failure;
+            }
+            dashboardWidget = replacement;
+            // Replacing the whole dashboard opens its first view. Reset here,
+            // before a slow load can overwrite a new pan or wheel gesture.
+            if (mode === "dashboard" && yaml !== original) applyDefaultView();
+            if (!origin) scheduleAutoSave("lovelace");
             return "";
         }
         const name = backendManager.sanitizeProfileName(newName);
-        if (!newName.trim() || backendManager.listProfiles().includes(name))
+        if (!newName.trim() || backendManager.listProfiles().some(item => item.toLowerCase() === name.toLowerCase()))
             return qsTr("Choose a new profile name. Existing profiles are never replaced.");
         const widget = {idKey: _newIdKey(), kind: "HaLovelace", title: "Lovelace",
                         posX: 0, posY: 0, w: 400, h: 280, settings: settings};
@@ -177,6 +215,10 @@ Item {
             }
             board.offsetX += dx;
             board.offsetY += dy;
+            if (wheelPan.running) {
+                wheelPan.toX += dx;
+                wheelPan.toY += dy;
+            }
             card.updateInteraction();
         }
     }
@@ -634,8 +676,11 @@ Item {
     function placeAtPoint(point, w, h, count, viewWidth) {
         const viewport = {x: (offsetX + 16) / zoom, y: (offsetY + 16) / zoom,
             width: Math.max(1, viewWidth - 32) / zoom, height: Math.max(1, height - 32) / zoom};
-        return BoardLayout.placeBlock(getWidgetsSnapshot(true), viewport, point,
-                                      w, h, count, snapToGrid ? gridSize : 0);
+        const block = BoardLayout.placeBlock(getWidgetsSnapshot(true), viewport, point,
+                                             w, h, count, snapToGrid ? gridSize : 0);
+        if (!block)
+            widgetLimitReached(qsTr("No space within the grid limits. Move a widget or reduce the grid size and try again."));
+        return block;
     }
 
     function revealWidgetBounds(area, viewWidth = width) {
@@ -740,6 +785,14 @@ Item {
     readonly property real maxZoom: 4.0
 
     readonly property bool navigationRunning: navigationAnimation.running
+    readonly property bool viewAnimating: navigationRunning || wheelPanning || zoomDriver.running || edgePanning
+    readonly property string movingHome: viewAnimating && visible && enabled && isDashboard
+        ? dashboardSettings.display?.installationId || "" : ""
+    onMovingHomeChanged: backendManager?.homeAssistant?.setDashboardMotion(board, movingHome)
+    // HUD state belongs to this window, outside the saved/zoomable profile.
+    property bool performancePinned: false
+    property bool profileTransitionRunning: false
+    signal pageChangeStarted()
     property point navigationFrom: Qt.point(0, 0)
     property point navigationTo: Qt.point(0, 0)
     property real navigationProgress: 0
@@ -751,7 +804,7 @@ Item {
     onHeightChanged: if (navigationRunning)
         updateNavigationPosition()
     onVisibleChanged: if (!visible) {
-        cancelNavigation();
+        cancelZoom();
         stopInteraction();
     }
     NumberAnimation {
@@ -811,12 +864,13 @@ Item {
                 board.offsetX = toX;
                 board.offsetY = toY;
                 running = false;
-                return;
+            } else {
+                const step = 1 - Math.pow(1 - dt / remaining, 3);
+                remaining -= dt;
+                board.offsetX += (toX - board.offsetX) * step;
+                board.offsetY += (toY - board.offsetY) * step;
             }
-            const step = 1 - Math.pow(1 - dt / remaining, 3);
-            remaining -= dt;
-            board.offsetX += (toX - board.offsetX) * step;
-            board.offsetY += (toY - board.offsetY) * step;
+            board.interactionCard?.updateInteraction();
         }
     }
 
@@ -826,8 +880,6 @@ Item {
 
     // Internal zoom driver state
     property real targetZoom: 1.0
-    property double _zoomLastWheelMs: 0
-    property double _zoomLastFrameMs: 0
 
     // Wheel-zoom anchor (keeps cursor point locked while zooming)
     property real _zoomAnchorWX: 0
@@ -923,6 +975,8 @@ Item {
 
     // --- Profile apply guard / tracking ---
     property bool _applyingProfile: false
+    property int _profileRevision: 0
+    property bool _incubateDashboard: false
     property string _activeProfileName: ""
 
     // Autosave debounce
@@ -1310,14 +1364,22 @@ Item {
         console.log("[WidgetBoard] _applyProfileByName name=", n, "active=", _activeProfileName);
         if (_activeProfileName === n && !_exitRunning)
             return;
+        profileTransitionRunning = true;
         const p = backendManager.loadProfile(n);
         applyProfileDataWithTransition(p, n);
     }
 
+    function selectProfile(name) {
+        return !!backendManager && flushAutoSave() && backendManager.selectProfile(name);
+    }
     Connections {
         target: backendManager
         function onProfileAboutToChange(oldName, newName) {
-            board.flushAutoSave();
+            if (!board.flushAutoSave()) {
+                backendManager.rejectProfileChange();
+                return;
+            }
+            board.pageChangeStarted();
         }
         function onProfileSnapshotRequested() { board.flushAutoSave(); }
         function onSettingsChanged(key, value) {
@@ -1384,12 +1446,11 @@ Item {
         cancelNavigation();
         _wheelAccumDy = 0;
         targetZoom = zoom;
-        _zoomLastFrameMs = 0;
         zoomDriver.running = false;
     }
 
     function worldCoordinate(v) {
-        return clamp(v, -10000000, 10000000);
+        return BoardLayout.worldCoordinate(v);
     }
 
     function gridSnap(v) {
@@ -1416,11 +1477,7 @@ Item {
         _wheelAccumDy += dy;
         _wheelAccumX = sx;
         _wheelAccumY = sy;
-        _zoomLastWheelMs = Date.now();
-        if (!zoomDriver.running) {
-            _zoomLastFrameMs = 0;
-            zoomDriver.running = true;
-        }
+        zoomDriver.running = true;
     }
 
     function wheelZoomImmediateAt(factor, screenX, screenY) {
@@ -1428,8 +1485,11 @@ Item {
         _markWheelBusy();
 
         const oldZ = Math.max(0.0001, zoom);
-        const nz = clamp(oldZ * factor, minZoom, maxZoom);
-        if (Math.abs(nz - oldZ) < 0.0000005)
+        // Each tick advances the pending target. Use the displayed zoom only
+        // for the anchor so a moving pointer stays over the same world point.
+        const base = smoothZoom && zoomDriver.running ? targetZoom : oldZ;
+        const nz = clamp(base * factor, minZoom, maxZoom);
+        if (Math.abs(nz - base) < 0.0000005)
             return;
         const wx = (screenX + offsetX) / oldZ;
         const wy = (screenY + offsetY) / oldZ;
@@ -1443,17 +1503,14 @@ Item {
             _zoomAnchorSX = screenX;
             _zoomAnchorSY = screenY;
             targetZoom = nz;
-            _zoomLastWheelMs = Date.now();
-            if (!zoomDriver.running) {
-                _zoomLastFrameMs = 0;
-                zoomDriver.running = true;
-            }
+            zoomDriver.running = true;
         } else {
             cancelZoom();
             zoom = nz;
             targetZoom = nz;
             offsetX = wx * nz - screenX;
             offsetY = wy * nz - screenY;
+            interactionCard?.updateInteraction();
         }
     }
 
@@ -1470,13 +1527,12 @@ Item {
                 board.offsetX = 0;
                 board.offsetY = 0;
                 running = false;
-                board._zoomLastFrameMs = 0;
                 return;
             }
 
-            const now = Date.now();
-            const dt = (board._zoomLastFrameMs > 0) ? (now - board._zoomLastFrameMs) : 16;
-            board._zoomLastFrameMs = now;
+            // Use the animation driver's high-resolution, monotonic interval
+            // even on the first frame of a new wheel gesture.
+            const dt = frameTime * 1000;
 
             const dy = board._wheelAccumDy;
             if (dy !== 0) {
@@ -1492,7 +1548,6 @@ Item {
                 const base = Math.pow(1.1, 1.0 / 120.0);
                 const factor = Math.pow(base, dy);
                 board.targetZoom = board.clamp(board.targetZoom * factor, board.minZoom, board.maxZoom);
-                board._zoomLastWheelMs = now;
             }
 
             var z;
@@ -1511,13 +1566,10 @@ Item {
                 board.zoom = z;
                 board.offsetX = board._zoomAnchorWX * z - board._zoomAnchorSX;
                 board.offsetY = board._zoomAnchorWY * z - board._zoomAnchorSY;
+                board.interactionCard?.updateInteraction();
             }
 
-            const idle = (now - board._zoomLastWheelMs) > 80;
-            if (idle && Math.abs(board.zoom - board.targetZoom) < 0.0002) {
-                running = false;
-                board._zoomLastFrameMs = 0;
-            }
+            if (z === board.targetZoom) running = false;
         }
     }
 
@@ -1525,6 +1577,7 @@ Item {
         cancelZoom();
         offsetX += dx;
         offsetY += dy;
+        interactionCard?.updateInteraction();
     }
 
     // ---- autosave ----
@@ -1755,6 +1808,11 @@ Item {
         console.log("[WidgetBoard] applyProfileData name=", profileName, "hasSettings=", !!p.settings, "hasWidgets=", !!p.widgets);
 
         _applyingProfile = true;
+        ++_profileRevision;
+        // A short YAML file can still create hundreds of items. Latch the
+        // choice while the old loader is inactive. Keep a small first load
+        // synchronous for the sensor browser's immediate Add to Desktop.
+        _incubateDashboard = profileReady && _activeProfileName !== profileName && !!window?.visible;
         editMode = false;
         editModifier = false;
         stopInteraction();
@@ -1788,20 +1846,22 @@ Item {
     }
 
     function applyProfileDataWithTransition(p, knownName) {
-        if (!p || !p.settings || p.widgets === undefined)
+        if (!p || !p.settings || p.widgets === undefined) {
+            profileTransitionRunning = false;
             return;
+        }
         _pendingProfileData = p;
         _pendingProfileName = String(knownName);
         if (_exitRunning)
             return;
-        if (cardsModel.count === 0) {
-            applyProfileData(_pendingProfileData, _pendingProfileName);
-            return;
-        }
-        startExitSequence(function () {
+        const apply = function () {
             applyProfileData(_pendingProfileData, _pendingProfileName);
             _pendingProfileData = null;
-        }, true);
+            // A large dashboard can still be parsing on a worker.
+            profileTransitionRunning = dashboardReader.busy || dashboardLoader.status === Loader.Loading;
+        };
+        if (cardsModel.count === 0) apply();
+        else startExitSequence(apply, true);
     }
 
     property bool _loadedAfterSplash: false
@@ -1933,8 +1993,22 @@ Item {
         for (const field of ["documentRef", "documentTitleTemplate", "documentPage", "documentScale", "documentText"])
             delete settings[field];
     }
-    function attachDocument(id, file) {
-        if (!id || !file?.reference || !patchWidgetSettings(id, {documentRef: file.reference,
+    // The file picker runs a nested event loop. A copied or reloaded profile can reuse the ID.
+    function documentTarget(id) {
+        if (!id || !profileReady || exiting || _applyingProfile || _exitRunning || _activeProfileName !== currentProfileName())
+            return null;
+        const index = indexForWidgetId(id);
+        if (index < 0) return null;
+        const item = cardsModel.get(index);
+        if (item.removing || item.kind !== "Document") return null;
+        return {id: id, revision: _profileRevision, reference: item.settings?.documentRef || ""};
+    }
+    function attachDocument(id, file, expected = null) {
+        if (!file?.reference) return false;
+        const current = documentTarget(id);
+        if (!current || (expected && (expected.id !== current.id || expected.revision !== current.revision
+                || expected.reference !== current.reference))) return false;
+        if (!patchWidgetSettings(id, {documentRef: file.reference,
                 documentTitleTemplate: false, documentPage: 0, documentScale: 0, documentText: false})) return false;
         updateWidgetTitle(id, file.name, false, true);
         return true;
@@ -1958,6 +2032,7 @@ Item {
         const def = definition("Document");
         const w = def.initialWidth, h = def.initialHeight;
         const block = placeAtPoint(at, w, h, documents.length, viewWidth);
+        if (!block) return 0;
         let added = 0;
         for (let i = 0; i < documents.length; ++i) {
             const position = {x: block.x + (i % block.columns) * block.dx,
@@ -2021,6 +2096,10 @@ Item {
         // Sensor Browser can add while the canvas is still showing its startup animation.
         loadAfterSplash();
         if (isDashboard && !standalone) {
+            if (dashboardLoading) {
+                widgetLimitReached(qsTr("The dashboard is still loading. Add this entity when its page is visible."));
+                return "";
+            }
             const binding = dashboardSettings.display;
             if (!dashboardData?.document?.views || dashboardData.error || !binding?.installationId || binding.reviewRequired ||
                     binding.installationId !== installation.id || dashboardView < 0) {
@@ -2096,6 +2175,7 @@ Item {
             const point = Qt.point(safeNumber(worldPosition?.x, (offsetX + safeNumber(screenX, 32)) / zoom),
                                    safeNumber(worldPosition?.y, (offsetY + safeNumber(screenY, 32)) / zoom));
             spawn = placeAtPoint(point, baseW, baseH, 1, viewWidth);
+            if (!spawn) return "";
         } else {
             spawn = BoardLayout.openPosition(getWidgetsSnapshot(true), viewportForLayout(viewWidth),
                                              baseW, baseH, snapToGrid ? gridSize : 0);
@@ -2482,14 +2562,88 @@ Item {
     }
 
     Loader {
+        id: hud
+        objectName: "performanceOverlay"
+        property var owner: board
+        property point position: Qt.point(16, board.height - height - 16)
+        active: board.performancePinned
+        visible: active
+        z: 90
+        width: Math.max(0, Math.min(344, board.width - 16))
+        height: Math.max(0, Math.min(378, board.height - 16))
+        x: Math.max(0, Math.min(board.width - width, position.x))
+        y: Math.max(0, Math.min(board.height - height, position.y))
+        sourceComponent: Rectangle {
+            color: Theme.surface
+            border.color: Theme.outlineStrong
+            radius: Theme.cornerRadius
+            clip: true
+            MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.AllButtons
+                onWheel: wheel => wheel.accepted = true
+            }
+            MouseArea {
+                objectName: "performanceOverlayHandle"
+                anchors { top: parent.top; left: parent.left; right: closeHud.left }
+                height: 36
+                cursorShape: pressed ? Qt.ClosedHandCursor : Qt.OpenHandCursor
+                property point grabbed
+                onPressed: mouse => grabbed = Qt.point(mouse.x, mouse.y)
+                onPositionChanged: mouse => {
+                    if (pressed)
+                        hud.position = mapToItem(hud.owner, mouse.x - grabbed.x, mouse.y - grabbed.y)
+                }
+                Text {
+                    anchors { left: parent.left; leftMargin: 12; verticalCenter: parent.verticalCenter }
+                    text: qsTr("Desktop performance")
+                    font.family: Theme.fontFamily
+                    font.pixelSize: Theme.fontBody
+                    font.weight: Font.DemiBold
+                    color: Theme.secondary
+                }
+            }
+            QuietButton {
+                id: closeHud
+                objectName: "closePerformanceOverlay"
+                anchors { top: parent.top; topMargin: 4; right: parent.right; rightMargin: 4 }
+                compact: true
+                glyph: "close"
+                text: qsTr("Close performance overlay")
+                ToolTip.text: text
+                onClicked: hud.owner.performancePinned = false
+            }
+            HUDPerformanceWidget {
+                anchors.margins: 12
+                anchors.topMargin: 36
+                board: hud.owner
+                floating: true
+            }
+        }
+    }
+
+    Loader {
         id: dashboardLoader
         anchors.fill: parent
         anchors.topMargin: dashboardReview.visible ? dashboardReview.height + 8 : 0
         z: 10
-        active: !board._applyingProfile && board.isDashboard && !!board.dashboardData?.document?.views
+        readonly property bool hasViews: board.isDashboard && !!board.dashboardData?.document?.views
+        readonly property bool canRun: board.visible && !!board.window?.visible
+            && board.window.visibility !== Window.Minimized && !board.exiting
+        // A hidden window can stop advancing incubation. Cancel partial roots
+        // but keep a finished dashboard's page, focus and navigation history.
+        property bool mounted: false
+        active: !board._applyingProfile && hasViews && (!asynchronous || canRun || mounted)
+        asynchronous: board._incubateDashboard || (board.dashboardSettings.lovelaceYaml?.length ?? 0) > 16384
+        visible: status === Loader.Ready
+        enabled: visible
+        onStatusChanged: {
+            mounted = status === Loader.Ready;
+            if (!board._applyingProfile && !board._exitRunning && !dashboardReader.busy
+                && (mounted || status === Loader.Error || !canRun))
+                board.profileTransitionRunning = false;
+        }
         property var owner: board
-        // Replacing the YAML opens the first view, which can be much shorter.
-        onLoaded: board.recenterView()
         sourceComponent: LovelaceDashboard {
             canvasBoard: dashboardLoader.owner
             board: canvasBoard
@@ -2498,7 +2652,7 @@ Item {
             dashboardPath: typeof board.dashboardSettings.dashboardPath === "string" ? board.dashboardSettings.dashboardPath : ""
             installationId: board.dashboardSettings.display?.installationId || ""
             reviewRequired: !!board.dashboardSettings.display?.reviewRequired || !installationId
-            live: visible && board.enabled && !!board.window?.visible && !board.exiting && !!installationId
+            live: visible && dashboardLoader.canRun && board.enabled && !!installationId
             onEditCard: path => board.openLovelace("edit", "", path)
         }
     }
@@ -2516,9 +2670,9 @@ Item {
     ActionButton {
         z: 11
         anchors.centerIn: parent
-        visible: board.isDashboard && !dashboardLoader.active
-        enabled: !dashboardReader.busy
-        text: dashboardReader.busy ? qsTr("Loading dashboard…") : qsTr("Repair dashboard YAML")
+        visible: board.isDashboard && dashboardLoader.status !== Loader.Ready
+        enabled: !dashboardReader.busy && dashboardLoader.status !== Loader.Loading
+        text: !enabled ? qsTr("Loading dashboard…") : qsTr("Repair dashboard YAML")
         onClicked: board.openLovelace("dashboard")
     }
     MouseArea {

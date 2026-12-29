@@ -2,12 +2,13 @@ param([Parameter(Mandatory)][string]$Runtime, [Parameter(Mandatory)][string]$Des
 $ErrorActionPreference='Stop'
 $inventory=Get-Content -LiteralPath "$Runtime/licenses/DEPENDENCIES.json" -Raw | ConvertFrom-Json
 $version=[string]$inventory.qt
-if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid Qt source version.' }
+$qt = Get-Content -LiteralPath "$PSScriptRoot/qt-release.json" -Raw | ConvertFrom-Json
+if ($version -notmatch '^\d+\.\d+\.\d+$' -or $version -cne $qt.version) { throw 'Invalid Qt source version.' }
 $minor=($version.Split('.')[0..1] -join '.')
 $cache=Join-Path (Split-Path $PSScriptRoot -Parent) 'build/dependencies/qt-source'
 New-Item -ItemType Directory -Path $cache,$Destination -Force | Out-Null
 $hashes=[ordered]@{}
-foreach($module in @('qtbase','qtdeclarative','qtimageformats','qtsvg','qtwebsockets')) {
+foreach($module in $qt.modules) {
     $name="$module-everywhere-src-$version.tar.xz"
     $url="https://download.qt.io/archive/qt/$minor/$version/submodules/$name"
     $checksum=(Invoke-WebRequest -Uri "$url.sha256" -UseBasicParsing).Content

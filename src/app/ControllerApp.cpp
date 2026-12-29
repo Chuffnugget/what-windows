@@ -277,11 +277,13 @@ const QList<Controller::CoreReading> &Controller::coreRegistry() {
         {"app_custom_enabled", "Modules", "Custom sources enabled", "binary", "", "",
          [](const Controller &c) -> QJsonValue { return c.moduleEnabled("custom"); }},
         {"app_beacn_connected", "Modules", "BEACN driver connected", "binary", "", "beacn",
-         [](const Controller &c) -> QJsonValue { return c.beacnData["connected"].toBool(); }},
+         [](const Controller &c) -> QJsonValue {
+             return c.beacnData.value("driver_connected", c.beacnData.value("connected")).toBool();
+         }},
         {"app_voicemeeter_connected", "Modules", "Voicemeeter connected", "binary", "", "voicemeeter",
          [](const Controller &c) -> QJsonValue { return c.voicemeeterHealthy(); }},
         {"app_icue_connected", "Modules", "iCUE SDK connected", "binary", "", "icue",
-         [](const Controller &c) -> QJsonValue { return c.icueDirectEnabled() && c.icueData["connected"].toBool() && c.icueClock.isValid() && c.icueClock.elapsed() < 15000; }},
+         [](const Controller &c) -> QJsonValue { return c.icueDirectHealthy(); }},
         {"app_icue_automation", "Modules", "iCUE Automation connected", "binary", "", "icue",
          [](const Controller &c) -> QJsonValue { return c.icueAutomationState()["connected"].toBool(); }},
         {"app_coretemp_connected", "Modules", "Core Temp connected", "binary", "", "coretemp",
@@ -366,9 +368,12 @@ void Controller::setDiagnosticLogging(bool enabled) {
     if (diagnosticLoggingEnabled() == enabled)
         return;
     settings.setValue("diagnostics/logging", enabled);
+    // Enabling logging (including from Home Assistant) never grants memory capture.
+    settings.setValue("diagnostics/dumps", false);
     server.setDiagnostics(enabled);
     scheduleSettingsFlush();
     emit diagnosticSettingsChanged();
+    flushSettingsAsync();
     publish();
 }
 
@@ -400,6 +405,10 @@ void Controller::handleAppCommand(const QString &session, const QJsonObject &com
             return;
         }
         setDiagnosticLogging(args["value"].toBool());
+        if (diagnosticLoggingEnabled() != args["value"].toBool() || !diagnosticPolicyError.isEmpty()) {
+            reject("WHAT could not apply the logging setting. Check Diagnostics on the PC.");
+            return;
+        }
     } else if (action == "app_publish_interval") {
         const double value = args["value"].toDouble(-1);
         const int high = appState()["high_interval_ms"].toInt();

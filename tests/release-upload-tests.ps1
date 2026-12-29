@@ -9,6 +9,7 @@ $fixtureScripts = Join-Path $sourceFixture 'scripts'
 $runtime = Join-Path $sourceFixture 'runtime'
 New-Item -ItemType Directory -Path $upstream,$fixtureScripts,"$runtime/licenses" -Force | Out-Null
 Copy-Item -LiteralPath "$root/scripts/Prepare-CorrespondingSource.ps1" -Destination $fixtureScripts -Force
+Copy-Item -LiteralPath "$root/scripts/qt-release.json" -Destination $fixtureScripts -Force
 $imagePlugins = @('qicns','qtiff','qwebp') | ForEach-Object { @{ file="imageformats/$_.dll" } }
 @{ qt='6.11.2'; libraries=@($imagePlugins) } | ConvertTo-Json -Depth 4 | Set-Content "$runtime/licenses/DEPENDENCIES.json"
 $fixtureModules = @('qtbase','qtdeclarative','qtimageformats','qtsvg','qtwebsockets')
@@ -135,17 +136,58 @@ function global:gh {
     }
     throw "Unexpected fixture CLI call: $($call -join ' ')"
 }
+function Assert-RejectedRelease([string]$Directory, [string]$ExpectedError = 'Qt source archives*') {
+    $rejected = $false
+    try { & "$root/scripts/Publish-Release.ps1" -ArtifactDirectory $Directory -Tag 'v0.0.1-beta.5' -Repository 'fixture/what' }
+    catch {
+        if ($_.Exception.Message -notlike $ExpectedError) { throw }
+        $rejected = $true
+    }
+    if (!$rejected -or $global:whatUploadFixtureCalls.Count) { throw "Invalid release reached the release destination: $Directory" }
+}
 try {
     $incomplete = Join-Path $OutputDirectory 'missing-image-sources'
     New-Item -ItemType Directory -Path $incomplete -Force | Out-Null
     Get-ChildItem -LiteralPath $OutputDirectory -File | Where-Object Name -notlike 'qtimageformats-*.tar.xz' |
         Copy-Item -Destination $incomplete
     $global:whatUploadFixtureCalls = [Collections.Generic.List[string]]::new()
-    $rejected = $false
-    try { & "$root/scripts/Publish-Release.ps1" -ArtifactDirectory $incomplete -Tag 'v0.0.1-beta.5' -Repository 'fixture/what' }
-    catch { $rejected = $_.Exception.Message -like 'Qt source archives*' }
-    if (!$rejected -or $global:whatUploadFixtureCalls.Count) { throw 'Incomplete Qt sources reached the release destination.' }
+    Assert-RejectedRelease $incomplete
     Write-Host 'PASS: missing Qt image plugin source archive is rejected before upload.'
+    # Dropping the archive and its checksum together used to pass the count check.
+    $sourceManifest.PSObject.Properties.Remove('qtimageformats-everywhere-src-6.11.2.tar.xz')
+    $sourceManifest | ConvertTo-Json | Set-Content "$incomplete/Qt-source-SHA256SUMS.json"
+    Assert-RejectedRelease $incomplete
+    Write-Host 'PASS: missing Qt image plugin archive and matching checksum are rejected together.'
+    $stale = 'qtimageformats-everywhere-src-6.11.1.tar.xz'
+    Set-Content "$incomplete/$stale" 'older module'
+    $sourceManifest | Add-Member -NotePropertyName $stale -NotePropertyValue (Get-FileHash "$incomplete/$stale").Hash
+    $sourceManifest | ConvertTo-Json | Set-Content "$incomplete/Qt-source-SHA256SUMS.json"
+    Assert-RejectedRelease $incomplete
+    Write-Host 'PASS: stale Qt module rejected even with a valid checksum and archive count.'
+
+    $wrongVersion = Join-Path $OutputDirectory 'wrong-source-version'
+    New-Item -ItemType Directory -Path $wrongVersion -Force | Out-Null
+    Get-ChildItem -LiteralPath $OutputDirectory -File | Where-Object Name -notlike '*Source.zip' |
+        Copy-Item -Destination $wrongVersion
+    Set-Content "$wrongVersion/WHAT-0.0.1-beta.4-Source.zip" 'mismatched source'
+    Assert-RejectedRelease $wrongVersion 'Expected one WHAT source archive*'
+    Write-Host 'PASS: WHAT source archive must match the release tag.'
+    foreach ($extra in @('build.log', 'WHAT-Windows-x64-Setup.exe', 'update-x64.json', 'ARTIFACTS.json')) {
+        $unexpected = Join-Path $OutputDirectory "unexpected-$extra"
+        New-Item -ItemType Directory -Path $unexpected -Force | Out-Null
+        Get-ChildItem -LiteralPath $OutputDirectory -File | Copy-Item -Destination $unexpected
+        Set-Content -LiteralPath (Join-Path $unexpected $extra) -Value 'local file'
+        Assert-RejectedRelease $unexpected "Unexpected release assets: $extra.*"
+    }
+    Write-Host 'PASS: unexpected local files and stale download aliases are rejected before contacting GitHub.'
+    # GitHub preserves asset case and the updater requires the exact spelling.
+    $wrongCase = Join-Path $OutputDirectory 'wrong-manifest-case'
+    New-Item -ItemType Directory -Path $wrongCase -Force | Out-Null
+    Get-ChildItem -LiteralPath $OutputDirectory -File | Where-Object Name -ne 'update.json' |
+        Copy-Item -Destination $wrongCase
+    Copy-Item -LiteralPath "$OutputDirectory/update.json" -Destination "$wrongCase/UPDATE.JSON"
+    Assert-RejectedRelease $wrongCase 'No supported update manifest*'
+    Write-Host 'PASS: wrong-case update manifest rejected before contacting GitHub.'
     $manifestPath = Join-Path $OutputDirectory 'update.json'
     $originalManifest = [IO.File]::ReadAllBytes($manifestPath)
     foreach ($invalid in @(@{sha256=('0' * 64)}, @{installer='wrong.msix'}, @{schema=1; minimumUpdaterVersion=1},
@@ -161,6 +203,21 @@ try {
         } finally { [IO.File]::WriteAllBytes($manifestPath, $originalManifest) }
     }
     Write-Host 'PASS: incorrect payload, checksum, schema and package version are rejected before upload.'
+    # Local packaging adds a report beside the public files. The expected
+    # remote set above deliberately contains only the public files.
+    $local = Join-Path $OutputDirectory 'local-installer-output'
+    New-Item -ItemType Directory -Path $local -Force | Out-Null
+    Get-ChildItem -LiteralPath $OutputDirectory -File | Copy-Item -Destination $local
+    $report = Join-Path $local 'artifacts.json'
+    Set-Content -LiteralPath $report -Value '{"installer":"local path"}'
+    $reportHash = (Get-FileHash -LiteralPath $report).Hash
+    $global:whatUploadFixtureCase = 'draft'
+    & "$root/scripts/Publish-Release.ps1" -ArtifactDirectory $local -Tag 'v0.0.1-beta.5' -Repository 'fixture/what'
+    $uploads = @($global:whatUploadFixtureCalls | Where-Object { $_ -like 'release upload*' })
+    if ($uploads.Count -ne 1 -or $uploads[0] -like '*artifacts.json*' -or (Get-FileHash -LiteralPath $report).Hash -ne $reportHash) {
+        throw 'The local installer report must remain on disk and out of the upload.'
+    }
+    Write-Host 'PASS: local installer report preserved and excluded from publication.'
     foreach ($case in @('new', 'draft', 'published', 'destination-lookup-failed', 'destination-invalid-json')) {
         $global:whatUploadFixtureCase = $case
         $global:whatUploadFixtureCalls = [Collections.Generic.List[string]]::new()

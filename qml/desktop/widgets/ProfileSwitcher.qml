@@ -23,8 +23,8 @@ Column {
         currentIndex: root.profiles.indexOf(root.current)
         Accessible.name: qsTr("Desktop profile · %1").arg(root.current)
         onActivated: index => {
-            if (root.board && root.board.flushAutoSave())
-                backendManager.saveSetting("profile.current", root.profiles[index]);
+            if (!root.board || !root.board.selectProfile(root.profiles[index]))
+                currentIndex = Qt.binding(() => root.profiles.indexOf(root.current));
         }
     }
     QuietButton {

@@ -59,11 +59,12 @@ try {
     Push-Location $IntegrationRoot
     try {
         "Integration contract source: $IntegrationRoot; manifest SHA256: $((Get-FileHash "$bundled/source.json" -Algorithm SHA256).Hash); WHAT version: $ExpectedVersion" | Set-Content "$OutputDirectory/revisions.txt"
-        $cases = @('tests/test_live_app.py')
-        if ($MqttFixture) {
-            $cases += @('tests/test_mqtt_transport.py::test_live_mqtt_handover_scopes_and_commands',
-                        'tests/test_multiple_installations.py::test_multiple_installations_share_and_isolate_brokers')
-        }
+        # Run the complete mirrored modules, including the offline transport
+        # cases. Only the two broker fixtures require WHAT_MQTT_TEST_EXE and
+        # their own pytest markers skip them when no fixture was supplied.
+        $cases = @('tests/test_live_app.py', 'tests/test_mqtt_transport.py',
+                   'tests/test_transport_resilience.py',
+                   'tests/test_multiple_installations.py', 'tests/test_protocol.py', 'tests/test_remote.py')
         $testArguments = @('-B','-m','pytest','-q','-p','no:cacheprovider') + $cases + @('--basetemp',"$OutputDirectory/temp",'--junitxml',"$OutputDirectory/results.xml")
         if (Test-OnPrivateDesktop) { Invoke-Checked $python $testArguments }
         else { & "$PSScriptRoot/Invoke-TestDesktop.ps1" -Executable $python -Arguments $testArguments }

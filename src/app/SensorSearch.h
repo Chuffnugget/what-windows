@@ -1,4 +1,5 @@
 #pragma once
+#include "SensorPresentation.h"
 #include <QHash>
 #include <QRegularExpression>
 #include <QStringList>
@@ -33,8 +34,7 @@ inline QString textFor(const QVariantMap &row) {
         text += " DDC/CI controls " + row.value("value").toString();
     const auto unit = row.value("unit").toString().trimmed();
     text += " " + unit;
-    if (unit == QString::fromUtf8("°C") || unit == QString::fromUtf8("°F") ||
-        unit == "C" || unit == "F" || unit == "K")
+    if (SensorPresentation::temperatureUnit(unit))
         text += " temperature temp";
     // Match complete usage labels. Upload and download rates have different meanings.
     static const QRegularExpression usageLabel(QStringLiteral(R"(\b(?:usage|utili[sz]ation|(?:work)?load)\b)"),

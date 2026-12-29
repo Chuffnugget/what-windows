@@ -58,14 +58,17 @@ State update(QSettings &run, const QString &executable, const QString &family,
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         struct Apartment { ~Apartment() { winrt::uninit_apartment(); } } apartment;
         using namespace winrt::Windows::ApplicationModel;
-        const auto task = StartupTask::GetAsync(L"WHATStartup").get();
-        auto state = task.State();
+        auto lookup = StartupTask::GetAsync(L"WHATStartup");
+        const auto task = lookupTask(lookup);
+        if (!task)
+            return {legacy, "Windows did not return the startup status within five seconds. Try again."};
+        auto state = task->State();
         const bool requestEnable = enabled.value_or(legacy);
         if (requestEnable && state == StartupTaskState::Disabled)
-            state = task.RequestEnableAsync().get();
+            state = task->RequestEnableAsync().get();
         else if (enabled && !*enabled && state == StartupTaskState::Enabled) {
-            task.Disable();
-            state = task.State();
+            task->Disable();
+            state = task->State();
         }
         // Once Windows owns startup, remove the old path even when the user has
         // disabled startup in Task Manager. A Run entry must not bypass that choice.

@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Layouts
+import WHAT.Desktop
 import ".."
 import "../../../controls"
 import "../Bindings.js" as Bindings
@@ -14,12 +15,21 @@ ColumnLayout {
     property bool autoRefresh: true
     property bool fetchDetails: true
     property var detailOptions: kind === "history" ? {hours: 1} : ({})
-    property var detailData: ({})
+    readonly property var emptyData: ({})
+    property var detailData: emptyData
     property string pending: ""
+    readonly property DesktopHomeAssistant detailBridge: tile?.bridge ?? null
+    property DesktopHomeAssistant pendingOwner: null
     property string message: ""
     property bool showStatus: true
+    // A registry-bound camera follows HA renames. A name-only binding
+    // must never silently switch to a different name.
+    readonly property string detailEntityId: (kind === "camera" || kind === "image")
+        && tile?.sourceBinding?.registryId && tile.displayRow?.registry_id === tile.sourceBinding.registryId
+        && tile.displayRow?.domain === kind && tile.displayRow?.entity_id
+        ? tile.displayRow.entity_id : tile?.sourceBinding?.entityId || ""
     readonly property string identity: tile ? JSON.stringify([Bindings.key(tile.sourceBinding),
-        tile.displayRow?.registry_id || ""]) : ""
+        tile.displayRow?.registry_id || "", kind === "history" ? tile.displayRow?.entity_id || "" : detailEntityId]) : ""
     readonly property bool ready: !!tile && tile.activeOnBoard && !!tile.sourceBinding.entityId
         && (kind === "history" ? tile.historyAccessible : tile.hasReading ||
             (kind === "image" && tile.displayRow.available === true && !tile.statusText))
@@ -29,22 +39,30 @@ ColumnLayout {
     signal reloadRequested()
     onReloadRequested: reload()
     function reload() {
-        if (!ready || !fetchDetails || !kind || pending) return;
+        if (!ready || !fetchDetails || !kind || !detailBridge || pending) return;
         const options = detailOptions;
         if (!Object.keys(detailData).length) message = "";
         if (paceRefresh) requestedAt = Date.now();
-        pending = tile.bridge.detail(tile.sourceBinding.installationId, Bindings.wire(tile.sourceBinding), kind, options);
+        const ref = Bindings.wire(tile.sourceBinding);
+        ref.entity_id = detailEntityId;
+        pendingOwner = detailBridge;
+        pending = pendingOwner.detailFor(reply, tile.sourceBinding.installationId, ref, kind, options);
     }
     function cancelPending() {
-        if (pending && tile && tile.bridge) tile.bridge.cancel(pending);
+        const owner = pendingOwner;
+        const request = pending;
+        pendingOwner = null;
         pending = "";
+        if (owner && request) owner.cancel(request);
     }
     function reset() {
         cancelPending();
-        detailData = {}; message = ""; requestedAt = 0;
+        if (detailData !== emptyData) detailData = emptyData;
+        message = ""; requestedAt = 0;
         if (ready && fetchDetails) Qt.callLater(reloadRequested);
     }
     Component.onDestruction: cancelPending()
+    onDetailBridgeChanged: reset()
     onIdentityChanged: reset()
     onReadyChanged: reset()
     onFetchDetailsChanged: {
@@ -53,14 +71,15 @@ ColumnLayout {
         cancelPending();
         if (ready && fetchDetails) Qt.callLater(reloadRequested);
     }
-    Connections {
-        target: view.tile ? view.tile.bridge : null
-        function onResult(requestId, ok, payload) {
+    DesktopDetailReply {
+        id: reply
+        onFinished: function(requestId, ok, payload) {
             if (!view.pending || requestId !== view.pending) return;
-            if (ok) view.detailData = payload.data || {};
+            if (ok) view.detailData = payload.data || view.emptyData;
             else if (payload.code !== "busy" && payload.code !== "timeout"
-                     && !(view.kind === "camera" && payload.code === "snapshot_unavailable")) view.detailData = {};
+                     && !(view.kind === "camera" && payload.code === "snapshot_unavailable")) view.detailData = view.emptyData;
             view.message = ok ? "" : payload.message || qsTr("Details unavailable.");
+            view.pendingOwner = null;
             view.pending = "";
         }
     }

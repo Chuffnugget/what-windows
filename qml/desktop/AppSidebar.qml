@@ -7,7 +7,7 @@ Rectangle {
     objectName: "workspaceSidebar"
     required property var board
     signal closeDesktopRequested()
-    signal studioRequested()
+    signal studioRequested(Item origin)
     implicitWidth: 52
     color: Theme.sidebarBackground
     radius: 0
@@ -82,14 +82,14 @@ Rectangle {
                 }
             }
             text: qsTr("Add widget in fullscreen")
-            onClicked: sidebar.studioRequested()
+            onClicked: sidebar.studioRequested(visualFocus ? fullscreenAdd : null)
         }
         RailButton {
             height: sidebar.height < 550 ? 26 : sidebar.height < 620 ? 30 : 36
             visible: sidebar.height >= 620 || sidebar.board.isDashboard
             objectName: "lovelaceButton"
             glyph: "dashboard"
-            text: sidebar.board.isDashboard ? qsTr("Edit or copy dashboard YAML") : qsTr("Import Lovelace dashboard or card")
+            text: sidebar.board.isDashboard ? qsTr("Edit, copy or refresh dashboard") : qsTr("Import from Home Assistant or paste YAML")
             onClicked: sidebar.board.openLovelace()
         }
     }

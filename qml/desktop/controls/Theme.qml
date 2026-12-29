@@ -3,6 +3,12 @@ import QtQuick
 
 QtObject {
     id: theme
+    // Qt 6.11's software layer mirrors around a physical-pixel Y origin
+    // while the source item is in logical pixels. Align its lower edge.
+    function softwareSourceRect(item, dpr) {
+        if (!item || !dpr || dpr === 1) return Qt.rect(0, 0, 0, 0);
+        return Qt.rect(0, item.height / dpr - item.height, item.width, item.height);
+    }
     // WHAT surfaces with one profile accent shared by all controls and feedback.
     property bool menuAnimations: typeof backendManager === "undefined" || backendManager.loadSetting("ui.menuAnimations", true)
     property Connections menuSettings: Connections {

@@ -52,6 +52,8 @@ ColumnLayout {
         id: iconMenu
 
         objectName: "sensorIconMenu"
+        enabled: sensorsPage.readingsActive && !sensorsPage.listLoading
+        onEnabledChanged: if (!enabled && visible) close()
         property string sensorId: ""
         property string sensorName: ""
 

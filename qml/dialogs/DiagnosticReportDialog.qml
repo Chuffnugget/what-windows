@@ -89,7 +89,8 @@ GlassDialog {
             ActionButton {
                 ToolTip.text: "Save the redacted report shown in this preview as a text file."
                 text: "Save Report…"
-                enabled: !reportDialog.controller.diagnosticReportBusy && reportDialog.controller.diagnosticReport.length > 0
+                enabled: !reportDialog.controller.diagnosticSaving && !reportDialog.controller.diagnosticReportBusy
+                    && reportDialog.controller.diagnosticReport.length > 0
                 onClicked: reportDialog.controller.exportLogs()
             }
         }

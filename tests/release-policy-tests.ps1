@@ -1,6 +1,7 @@
 param([string]$OutputDirectory = (Join-Path $env:TEMP ('what-release-tests-'+[guid]::NewGuid().ToString('N'))))
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot -Parent
+& "$PSScriptRoot/qt-slot-tests.ps1"
 & "$PSScriptRoot/desktop-icons-tests.ps1"
 & "$PSScriptRoot/private-desktop-tests.ps1"
 & "$PSScriptRoot/build-all-tests.ps1" -OutputDirectory (Join-Path $OutputDirectory 'build-all')
@@ -113,14 +114,25 @@ foreach ($name in @('src','qml','assets','tests','tools','scripts','packaging','
     New-Item -ItemType Directory -Path "$sourceFixture/$name" -Force | Out-Null
 }
 Set-Content "$sourceFixture/CMakeLists.txt" 'project(WHAT VERSION 0.1.0)'
+Set-Content "$sourceFixture/LICENSE" 'Fixture licence'
+Set-Content "$sourceFixture/assets/app-icon.ico" 'generated icon'
 Set-Content "$sourceFixture/src/app.cpp" 'int main() { return 0; }'
 Set-Content "$sourceFixture/tests/contract.py" 'VALUE = 1'
 Set-Content "$sourceFixture/documentation/GUIDE.md" '# Release guide'
 Copy-Item -LiteralPath "$root/scripts/Release.Common.ps1","$root/scripts/Write-SourceArchive.ps1" -Destination "$sourceFixture/scripts"
+function Assert-RejectedSourceChange($Snapshot, [string]$ExpectedError) {
+    try { Assert-ReleaseSourceHashes $Snapshot (Get-SourceHashes) }
+    catch {
+        if ($_.Exception.Message -notlike $ExpectedError) { throw }
+        return
+    }
+    throw "Release accepted changed inputs: $ExpectedError"
+}
 try {
     $script:ProjectRoot = $sourceFixture
     $before = Get-SourceHashes
     if (!$before.Contains('src/app.cpp')) { throw 'Source paths must be relative to the fixture root.' }
+    if (!$before.Contains('LICENSE')) { throw 'Runtime notices are missing from the release fingerprint.' }
     if (!$before.Contains('documentation/GUIDE.md')) { throw 'Documentation is missing from the release fingerprint.' }
     New-Item -ItemType Directory -Path "$sourceFixture/tests/__pycache__" | Out-Null
     foreach ($name in @('tests/__pycache__/contract.cpython-312.pyc', 'tests/__pycache__/cache-metadata',
@@ -128,10 +140,11 @@ try {
         Set-Content -LiteralPath "$sourceFixture/$name" 'generated Python cache'
     }
     $after = Get-SourceHashes
-    if ($after.Count -ne $before.Count) { throw 'Python caches changed the source file set.' }
-    foreach ($name in $before.Keys) {
-        if ($after[$name] -ne $before[$name]) { throw "Python caches changed the source hash: $name" }
-    }
+    # Compare both the in-memory cross-build snapshot and its installer representation.
+    $compiledSources = [pscustomobject]$before
+    $recordedSources = $compiledSources | ConvertTo-Json | ConvertFrom-Json
+    Assert-ReleaseSourceHashes $compiledSources $after
+    Assert-ReleaseSourceHashes $recordedSources $after
 
     $archivePath = Join-Path $sourceFixture 'Source.zip'
     & "$sourceFixture/scripts/Write-SourceArchive.ps1" -Destination $archivePath
@@ -144,12 +157,18 @@ try {
         if ($names -notcontains 'documentation/GUIDE.md') {
             throw 'Source archive omitted the documentation directory.'
         }
+        if (@($names | Where-Object { $_ -ceq 'LICENSE' }).Count -ne 1) { throw 'Expected one root licence in the source archive.' }
         if ($names | Where-Object { $_ -match '__pycache__|\.(pyc|pyo)$' }) {
             throw 'Source archive contains Python caches.'
         }
     } finally { $archive.Dispose() }
 
+    Set-Content "$sourceFixture/assets/app-icon.ico" 'changed after generation'
+    Assert-RejectedSourceChange $compiledSources 'Source changed since compilation: assets/app-icon.ico.*'
+    Set-Content "$sourceFixture/assets/app-icon.ico" 'generated icon'
+    Assert-ReleaseSourceHashes $recordedSources (Get-SourceHashes)
     Add-Content "$sourceFixture/src/app.cpp" '// changed'
+    Assert-RejectedSourceChange $recordedSources 'Source changed since compilation: src/app.cpp.*'
     $editedHash = (Get-FileHash -LiteralPath "$sourceFixture/src/app.cpp" -Algorithm SHA256).Hash
     $sourceRoots = @($sourceFixture, "$sourceFixture\")
     # GitHub's TEMP can use an 8.3 alias; Resolve-Path leaves that alias intact.
@@ -164,40 +183,16 @@ try {
         }
     }
     $script:ProjectRoot = $sourceFixture
+    $beforeAdd = [pscustomobject](Get-SourceHashes)
     Set-Content "$sourceFixture/src/added.cpp" '// new source'
-    if (!(Get-SourceHashes).Contains('src/added.cpp')) { throw 'An added source file was ignored.' }
+    Assert-RejectedSourceChange $beforeAdd 'Source files added since compilation: src/added.cpp.*'
+    $beforeRemoval = [pscustomobject](Get-SourceHashes)
     Remove-Item -LiteralPath "$sourceFixture/tests/contract.py"
-    if ((Get-SourceHashes).Contains('tests/contract.py')) { throw 'A deleted source file remains in the fingerprint.' }
+    Assert-RejectedSourceChange $beforeRemoval 'Source removed since compilation: tests/contract.py.*'
 } finally { $script:ProjectRoot = $originalProjectRoot }
-Write-Output 'PASS: Python caches excluded from release hashes and source archive; real source changes retained.'
+Write-Output 'PASS: source and icon edits, additions and removals block release; Python caches stay out of hashes and source archives.'
 
-# Documentation moves must not remove third-party notices from portable/MSIX builds.
-& {
-    $ProjectRoot = $root
-    $runtime = Join-Path $OutputDirectory 'licence staging'
-    New-Item -ItemType Directory -Path $runtime -Force | Out-Null
-    $tokens = $null
-    $errors = $null
-    $ast = [Management.Automation.Language.Parser]::ParseFile("$root/scripts/Build-Release.ps1", [ref]$tokens, [ref]$errors)
-    $copySteps = @($ast.FindAll({ param($node)
-        $node -is [Management.Automation.Language.PipelineAst] -and
-        ($node.Extent.Text.StartsWith('Copy-Item -LiteralPath "$ProjectRoot/licenses"') -or
-         $node.Extent.Text.StartsWith('Get-ChildItem -LiteralPath "$ProjectRoot/documentation/licenses"'))
-    }, $true))
-    if ($copySteps.Count -ne 2) { throw 'Expected both source licence directories in runtime staging.' }
-    foreach ($step in $copySteps) { & ([scriptblock]::Create($step.Extent.Text)) }
-    foreach ($sourceRoot in @("$root/licenses", "$root/documentation/licenses")) {
-        foreach ($file in Get-ChildItem -LiteralPath $sourceRoot -Recurse -File) {
-            $relative = $file.FullName.Substring($sourceRoot.Length + 1)
-            $deployed = Join-Path "$runtime/licenses" $relative
-            if (!(Test-Path -LiteralPath $deployed) -or
-                (Get-FileHash -LiteralPath $deployed).Hash -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {
-                throw "Runtime licence notice missing or changed: $relative"
-            }
-        }
-    }
-}
-Write-Output 'PASS: all licence notices retained when staging from documentation and licenses.'
+& "$PSScriptRoot/release-notices-tests.ps1" -OutputDirectory (Join-Path $OutputDirectory 'licence staging')
 
 function Invoke-Checked { throw 'A missing identity must fail before invoking a signing tool.' }
 foreach($config in @(@{},@{Publisher='CN=Fixture';SigningPfx="$OutputDirectory/missing.pfx";SigningCertificate="$OutputDirectory/missing.cer"})){

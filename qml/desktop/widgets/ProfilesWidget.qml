@@ -157,6 +157,10 @@ Item {
         }
     }
 
+    function canLoad(name) {
+        return name !== activeProfile || (!!board && !board.profileReady);
+    }
+
     function loadProfile(name) {
         if (!backendManager || !name)
             return;
@@ -169,23 +173,12 @@ Item {
         }
         const safeName = backendManager.sanitizeProfileName(inputName);
 
-        if (safeName === activeProfile) {
+        if (!canLoad(safeName)) {
             showToast(qsTr("Already active: %1").arg(safeName), false);
             return;
         }
 
-        console.log("[ProfilesWidget] loadProfile -> set profile.current =", safeName, "hasBoard=", (board ? true : false));
-
-        // Validate profile exists (nice error) but DO NOT apply here.
-        // WidgetBoard listens to profile.current and will do the animated transition.
-        const data = backendManager.loadProfile(safeName);
-        if (!data || (!data.settings && !data.widgets)) {
-            showToast("Profile not found/empty: " + safeName, true);
-            console.warn("[ProfilesWidget] loadProfile empty data for", safeName, data);
-            return;
-        }
-
-        if (!backendManager.saveSetting("profile.current", safeName)) {
+        if (!(board ? board.selectProfile(safeName) : backendManager.selectProfile(safeName))) {
             showToast("Could not load profile: " + safeName, true);
             return;
         }
@@ -663,13 +656,18 @@ Item {
                 }
                 QuietButton {
                     visible: !!root.board?.profileReady
+                    text: qsTr("Import from Home Assistant")
+                    onClicked: root.board.openLovelace("remote")
+                }
+                QuietButton {
+                    visible: !!root.board?.profileReady
                     text: qsTr("Import Lovelace YAML")
                     onClicked: root.board.openLovelace("import")
                 }
             }
             Text {
                 width: parent.width
-                text: qsTr("For Rename or Duplicate, enter a new name above. Exports include any pasted Lovelace YAML. Check it for private text, URLs and service data before sharing. WHAT’s full configuration export includes every Desktop profile.")
+                text: qsTr("For Rename or Duplicate, enter a new name above. Exports include imported dashboards and cards. Check for private text, URLs and service data before sharing. WHAT’s full configuration export includes every Desktop profile.")
                 font.family: Theme.fontFamily
                 font.pixelSize: Theme.fontSmall
                 color: Theme.muted
@@ -698,7 +696,7 @@ Item {
                             item.objectName = "loadProfileButton";
                             item.text = qsTr("Load");
                             item.enabled = Qt.binding(() => !!backendManager && nameInput.text.trim().length > 0
-                                && backendManager.sanitizeProfileName(nameInput.text) !== root.activeProfile);
+                                && root.canLoad(backendManager.sanitizeProfileName(nameInput.text)));
                             item.clicked.connect(function () {
                                 loadProfile(nameInput.text);
                             });

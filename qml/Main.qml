@@ -561,7 +561,7 @@ ApplicationWindow {
         controller: window.controller
     }
 
-    property string configurationMessage: ""
+    property string configurationMessage: controller.startupConfigurationMessage ?? ""
 
     Connections {
         target: controller
@@ -570,8 +570,12 @@ ApplicationWindow {
             window.configurationMessage = message;
         }
 
-        function onConfigurationPreview(text) {
-            configurationImport.preview(text);
+        function onDiagnosticSaveResult(saved, message) {
+            window.notify(message);
+        }
+
+        function onConfigurationPreview(text, preferences) {
+            configurationImport.preview(text, preferences);
         }
     }
 

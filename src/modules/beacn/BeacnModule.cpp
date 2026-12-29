@@ -1,5 +1,6 @@
 #include "BeacnModule.h"
 #include "BeacnBackend.h"
+#include "BeacnAudio.h"
 #include "InstalledFiles.h"
 #include <QTimer>
 #include <QDateTime>
@@ -21,6 +22,7 @@ struct BeacnDelivery {
 class BeacnWorker : public QObject {
 public:
     BeacnBackend *backend = nullptr;
+    QVariantList audioControls;
     QString choiceIdentity;
     qint64 lastChoiceAttempt = 0;
     std::shared_ptr<std::atomic_uint64_t> revision;
@@ -116,14 +118,17 @@ void BeacnWorker::configure(quint64 generation, bool enabled, const QString &exe
         return;
     delete backend;
     backend = nullptr;
+    audioControls.clear();
     choiceIdentity.clear();
     lastChoiceAttempt = 0;
     if (!enabled)
         return;
     backend = new BeacnBackend(this);
-    auto files = discoverInstalledFiles(exe, dll, true);
+    const bool search = exe.isEmpty() || dll.isEmpty();
+    auto files = discoverInstalledFiles(exe, dll, search);
     // Explicit choices must be verified, never silently replaced with another install.
-    if (!exe.isEmpty() || !dll.isEmpty())
+    if (search && ((!exe.isEmpty() && files.value("appPath").toString() != exe) ||
+                   (!dll.isEmpty() && files.value("driverPath").toString() != dll)))
         files = discoverInstalledFiles(exe.isEmpty() ? files.value("appPath").toString() : exe,
                                        dll.isEmpty() ? files.value("driverPath").toString() : dll, false);
     if (revision->load() != generation)
@@ -144,6 +149,16 @@ QVariantMap BeacnModule::readState(const BeacnBackend *backend) {
     if (!backend)
         return {};
     const auto installation = backend->installation();
+    if (installation.value("audioMode").toBool()) {
+        QVariantMap state{{"installation", installation}, {"connected", backend->connected()},
+                          {"reconnect_pending", backend->reconnectPending()}, {"exe_path", backend->exePath()},
+                          {"dll_path", backend->dllPath()}, {"log_path", backend->logPath()},
+                          {"api_version", backend->apiVersion()}, {"mixer_version", backend->mixerVersion()},
+                          {"sample_rate", backend->sampleRate()}};
+        BeacnAudio::addToSnapshot(state, BeacnAudio::endpoints(), BeacnAudio::currentProfile(),
+                                  BeacnAudio::windowsDefaults());
+        return state;
+    }
     const auto g = backend->globalState();
     const bool discovering = backend->nativeDiscoveryPending() && !g.value("valid").toBool();
     const bool filesValid = installation.value("appValid").toBool() && installation.value("driverValid").toBool();
@@ -291,7 +306,7 @@ QVariantMap BeacnModule::readState(const BeacnBackend *backend) {
 void BeacnWorker::sendSnapshot(quint64 generation) {
     if (revision->load() != generation)
         return;
-    if (backend) {
+    if (backend && !backend->installation().value("audioMode").toBool()) {
         const auto g = backend->globalState();
         const auto identity = g.value("valid").toBool() ? QString::number(backend->nativeProcessId()) + ":" +
                                                               g.value("profile").toString()
@@ -307,6 +322,8 @@ void BeacnWorker::sendSnapshot(quint64 generation) {
         }
     }
     const auto state = BeacnModule::readState(backend);
+    if (state.value("audio_mode").toBool())
+        audioControls = state.value("controls").toList();
     deliver([generation, state](BeacnModule &owner) {
         if (owner.revision->load() == generation) {
             owner.lastSnapshot.restart();
@@ -372,6 +389,7 @@ void BeacnWorker::command(const QJsonObject &args, std::shared_ptr<std::atomic_b
                           std::shared_ptr<std::atomic_uint64_t> epoch, quint64 generation, quint64 config,
                           QDeadlineTimer startBy, std::function<void(bool, QString)> done) {
     bool ok = false;
+    const bool audio = backend && backend->installation().value("audioMode").toBool();
     QString error;
     auto cancelled = [&] {
         return revision->load() != config || epoch->load() != generation || (lease && !lease->load()) ||
@@ -379,7 +397,17 @@ void BeacnWorker::command(const QJsonObject &args, std::shared_ptr<std::atomic_b
     };
     if (cancelled() || !backend)
         error = "BEACN command cancelled before dispatch";
-    else {
+    else if (audio) {
+        // Validate against the controls we actually offered. setEndpoint then
+        // re-enumerates and checks the exact device and capability before use.
+        error = BeacnModule::validate(args, audioControls);
+        if (error.isEmpty()) {
+            ok = BeacnAudio::setEndpoint(args.value("control").toString(), args.value("value").toVariant(),
+                                        [&] { return !cancelled(); });
+            if (!ok) error = cancelled() ? "BEACN command expired or permission changed. Check the Windows audio level."
+                                         : "Windows did not confirm the BEACN audio change. Check the device before retrying.";
+        }
+    } else {
         backend->refreshNativeStates(false);
         error = BeacnModule::validate(args, BeacnModule::readState(backend).value("controls").toList());
         if (error.isEmpty() && cancelled())
@@ -437,8 +465,9 @@ void BeacnWorker::command(const QJsonObject &args, std::shared_ptr<std::atomic_b
         }
     }
     sendSnapshot(config);
-    deliver([ok, error, done](BeacnModule &owner) {
+    deliver([ok, audio, error, done](BeacnModule &owner) {
         owner.pending = false;
-        done(ok, ok ? "Sent once through BEACN; live state confirms the result" : error);
+        done(ok, ok ? (audio ? "Windows confirmed the BEACN audio setting."
+                             : "Sent once through BEACN. Live state confirms the result.") : error);
     });
 }

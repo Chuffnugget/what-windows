@@ -111,6 +111,7 @@ DragScrollView {
             id: settingsSearch
 
             objectName: "settingsSearch"
+            Accessible.name: qsTr("Search settings")
             Layout.fillWidth: true
             placeholderText: "Search settings - pairing, MQTT, startup, theme, animations…"
             rightPadding: 42
@@ -295,7 +296,8 @@ DragScrollView {
             query: settingsSearch.text
             title: "Home Assistant Installations"
             keywords: "default home desktop widgets api mqtt broker host port username password tls ssl certificate remote cloud nabu casa fallback heartbeat local sharing start stop restart "
-                + deliverySection.title + " " + deliverySection.keywords
+                + [localDeliverySection, deliverySection].map(section =>
+                    [section.title, section.detail, section.keywords].join(" ")).join(" ")
             detail: "Named API and MQTT connections, pairing and sensor delivery"
             expanded: true
 
@@ -328,20 +330,29 @@ DragScrollView {
                     wrapMode: Text.WordWrap
                     text: "Direct connections use this port, with a separate token for each installation. Copy the matching installation's pairing details above."
                 }
-                RowLayout {
-                    HintLabel { text: "Listening Port" }
+                GridLayout {
+                    // Fixed-width children cap the grid at its current row width.
+                    // Use the section's available space to decide when to unwrap.
+                    readonly property real singleRowWidth: portCaption.implicitWidth + port.implicitWidth
+                        + heartbeatCaption.implicitWidth + publishing.implicitWidth + 3 * columnSpacing
+                    columns: parent && parent.width >= singleRowWidth ? 4 : 2
+                    columnSpacing: Theme.spaceS
+                    rowSpacing: Theme.spaceS
+                    HintLabel { id: portCaption; text: "Listening Port" }
                     InputField {
                         id: port
                         objectName: "portInput"
+                        Accessible.name: qsTr("Listening port")
                         implicitWidth: 130
                         maximumLength: 5
                         validator: IntValidator { bottom: 1024; top: 65535; locale: "C" }
                         ToolTip.text: qsTr("Test a port without changing sharing. Choose Apply port to switch the listener.")
                     }
-                    HintLabel { text: "Heartbeat" }
+                    HintLabel { id: heartbeatCaption; text: "Heartbeat" }
                     NumberInput {
                         id: publishing
                         objectName: "heartbeatInput"
+                        Accessible.name: qsTr("Heartbeat in seconds")
                         from: 1
                         to: 300
                         unit: "s"
@@ -405,11 +416,12 @@ DragScrollView {
 
         SettingsSection {
             id: backupSection
+            objectName: "configurationBackupSection"
 
             query: settingsSearch.text
             title: "Configuration Backup"
-            keywords: "yaml export import restore settings preferences"
-            detail: "Export or restore your preferences"
+            keywords: "yaml export import restore settings preferences pending cancel"
+            detail: controller.configurationImportPending ? "Pending import on next start" : "Export or restore your preferences"
 
             ColumnLayout {
                 id: configurationContents
@@ -418,15 +430,16 @@ DragScrollView {
                 spacing: Theme.spaceM
 
                 HintLabel {
-                    text: "Export settings to YAML, or review and import a saved configuration. Passwords, pairing keys, certificate files and executable paths are excluded. Windows sign-in registration stays on this PC."
+                    text: "Keep your YAML backup private. It includes addresses, usernames, sensor names and Desktop layouts with any pasted dashboard URLs, text and action parameters. Saved connection passwords, pairing keys and linked documents stay on this PC."
                     wrapMode: Text.WordWrap
                     Layout.fillWidth: true
                 }
 
                 RowLayout {
                     ActionButton {
-                        ToolTip.text: "Save a configuration backup to a file. It includes sensor names and connection addresses; keep the file private."
+                        ToolTip.text: "Save an unencrypted configuration backup. Review dashboard content before sharing."
                         objectName: "exportConfiguration"
+                        enabled: !controller.configurationBusy
                         text: "Export Configuration…"
                         onClicked: controller.exportConfiguration()
                     }
@@ -434,6 +447,7 @@ DragScrollView {
                     ActionButton {
                         ToolTip.text: "Choose a backup and review its contents before scheduling an import for the next start."
                         objectName: "importConfiguration"
+                        enabled: !controller.configurationBusy
                         text: "Import Configuration…"
                         onClicked: controller.previewConfiguration()
                     }
@@ -442,8 +456,16 @@ DragScrollView {
                 HintLabel {
                     text: settingsScroll.configurationMessage
                     visible: text.length > 0
-                    wrapMode: Text.WordWrap
+                    wrapMode: Text.Wrap
                     Layout.fillWidth: true
+                }
+                ActionButton {
+                    objectName: "cancelConfigurationImport"
+                    visible: controller.configurationImportPending === true
+                    enabled: !controller.configurationBusy
+                    text: "Cancel Pending Import"
+                    ToolTip.text: "Remove the queued copy. Your current settings and the backup you chose stay unchanged."
+                    onClicked: controller.cancelConfigurationImport()
                 }
             }
         }

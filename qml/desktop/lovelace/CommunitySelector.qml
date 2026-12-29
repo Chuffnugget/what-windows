@@ -28,14 +28,15 @@ Flickable {
         const start = source.options?.defaultTabIndex;
         return Number.isInteger(start) && start >= 0 && start < items.length ? start : 0;
     }
+    signal tabChanging()
     function select(index) {
+        if (!expander && selected !== index) tabChanging();
         selected = expander && selected === index ? -1 : index;
         if (choiceKey && choices) choices.set(choiceKey, {mode, index: selected});
     }
     signal revealSelectionRequested()
-    onRevealSelectionRequested: revealSelection()
-    function revealSelection() {
-        const option = buttons.itemAt(selected);
+    onRevealSelectionRequested: revealOption(buttons.itemAt(selected))
+    function revealOption(option) {
         if (!option || !width) return;
         if (option.x < contentX) contentX = option.x;
         else if (option.x + option.width > contentX + width)
@@ -59,12 +60,44 @@ Flickable {
                 required property var modelData
                 objectName: strip.expander ? "communityExpander" : "communityTab-" + index
                 width: strip.expander ? strip.width : Math.min(strip.width, implicitWidth)
+                ToolTip.text: implicitWidth > width ? text : ""
                 checked: strip.selected === index
-                text: strip.expander ? (checked ? "▾  " : "▸  ") + (modelData.title || qsTr("Details"))
+                background: Rectangle {
+                    radius: Theme.cornerRadius
+                    color: option.down ? Theme.pressed : option.hovered ? Theme.hover
+                        : strip.expander && (strip.source["button-background"] === "transparent"
+                            || (strip.source.clear === true && !strip.source["button-background"])) ? "transparent"
+                        : option.checked ? Theme.selected : "transparent"
+                    border.color: option.visualFocus ? Theme.focusRing : "transparent"
+                }
+                text: strip.expander ? modelData.title || qsTr("Details")
                     : String(modelData?.attributes?.label || modelData?.name || modelData?.title || qsTr("Card %1").arg(index + 1))
+                readonly property string tabIcon: {
+                    const value = modelData?.attributes?.icon;
+                    return strip.mode === "tabs" && typeof value === "string" && /^mdi:[a-z0-9-]{1,96}$/.test(value)
+                        ? value : "";
+                }
+                leftPadding: (marker.item as Glyph)?.svgPath ? Theme.spaceM + 20 : horizontalPadding
+                // Keep labels present for accessibility and unsupported icon packs.
+                Loader {
+                    id: marker
+                    active: strip.expander || !!option.tabIcon
+                    anchors.left: parent.left
+                    anchors.leftMargin: Theme.spaceM
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 16
+                    height: 16
+                    sourceComponent: Glyph {
+                        name: strip.expander ? "chevronDown" : option.tabIcon
+                        rotation: strip.expander && !option.checked ? -90 : 0
+                        ink: option.checked || option.hovered ? Theme.accent : Theme.secondary
+                    }
+                }
                 onClicked: strip.select(index)
-                onActiveFocusChanged: if (activeFocus)
-                    strip.contentX = Math.max(0, Math.min(x, strip.contentWidth - strip.width))
+                // A pointer press can focus a tab before release. Don't move
+                // the strip under the pointer. Only reveal clipped options.
+                onActiveFocusChanged: if (activeFocus && focusReason !== Qt.MouseFocusReason)
+                    strip.revealOption(option)
             }
         }
     }

@@ -1,3 +1,399 @@
+    void wizardDiscoveryIgnoresCompanionProducts() {
+        using SoftwareVersions::matchesInstalledProduct;
+        QVERIFY(matchesInstalledProduct("BEACN 1.4.5.1", "BEACN"));
+        QVERIFY(matchesInstalledProduct("Core Temp 1.18.1", "Core Temp"));
+        QVERIFY(matchesInstalledProduct("HWiNFO64 Version 8.00", "HWiNFO"));
+        QVERIFY(matchesInstalledProduct("HWiNFO ARM64", "HWiNFO"));
+        QVERIFY(matchesInstalledProduct("Corsair iCUE5 Software", "CORSAIR iCUE"));
+        QVERIFY(!matchesInstalledProduct("BEACN USB Audio Driver 6.16", "BEACN"));
+        QVERIFY(!matchesInstalledProduct("Core Temp Gadget", "Core Temp"));
+        QVERIFY(!matchesInstalledProduct("HWiNFO64 Plug-in", "HWiNFO"));
+        QVERIFY(!matchesInstalledProduct("CORSAIR iCUE Plugin for Stream Deck", "CORSAIR iCUE"));
+        QVERIFY(matchesInstalledProduct("NVIDIA Graphics Driver 580.00", "NVIDIA Graphics Driver"));
+    }
+
+    void wizardModuleDetectionFollowsConfiguration() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true, nullptr, Controller::ProfileMode::Isolated);
+        QQmlEngine engine;
+        QQmlComponent component(&engine, QUrl("qrc:/qml/pages/WizardModules.qml"));
+        QStringList features{"hwinfo"};
+        if (!Architecture::arm64) features += QStringList{"coretemp", "beacn", "icue"};
+        std::unique_ptr<QQuickItem> page(qobject_cast<QQuickItem *>(component.createWithInitialProperties({
+            {"controller", QVariant::fromValue(&local)}, {"features", features}, {"selectedHome", QString()}})));
+        QVERIFY2(page, qPrintable(component.errorString()));
+        QTRY_VERIFY(!local.wizardScanning);
+        auto *heading = visualItem(page.get(), "wizardDetection");
+        auto *hint = visualItem(page.get(), "wizardModuleGuidance");
+        QVERIFY(heading && hint);
+        const auto title = [heading] { return heading->property("text").toString(); };
+        const auto guidance = [hint] { return hint->property("text").toString(); };
+        const auto refresh = [&] {
+            local.uiInfoValid = false;
+            emit local.uiChanged();
+        };
+        local.wizardDiscovery = {
+            {"hwinfo", QVariantMap{{"sharing", true}}}, {"coretemp", QVariantMap{{"sharing", true}}},
+            {"beacn", QVariantMap{{"running", true}, {"version", "1.4.5.1"}, {"audioMode", true}}},
+            {"icue", QVariantMap{{"running", true}}}};
+        local.settings.setValue("sources/hwinfo", false);
+        refresh();
+        emit local.wizardDiscoveryChanged();
+        QCOMPARE(title(), QString("Shared memory detected"));
+        QVERIFY(guidance().contains("no current readings"));
+        if (Architecture::arm64) return;
+
+        page->setProperty("index", 1);
+        QCOMPARE(title(), QString("Shared memory detected"));
+        QVERIFY(guidance().contains("no current readings"));
+        page->setProperty("index", 2);
+        QVERIFY(title().contains("1.4.5.1"));
+        QVERIFY(guidance().contains("App-only controls"));
+        local.settings.setValue("modules/beacn/exe", "fixture/BEACN.exe");
+        refresh();
+        QVERIFY(!title().contains("1.4.5.1"));
+        QVERIFY(!guidance().contains("App-only controls"));
+        local.settings.setValue("modules/beacn/enabled", true);
+        local.beacnData = {{"ready", true}, {"installation", QVariantMap{{"appVersion", "1.4.2.25"}}}};
+        refresh();
+        QVERIFY(title().contains("1.4.2.25"));
+        QVERIFY(guidance().contains("receiving data"));
+
+        local.settings.setValue("modules/icue/enabled", true);
+        local.settings.setValue("modules/icue/direct", true);
+        local.settings.setValue("modules/icue/automation", true);
+        local.icueClock.start();
+        local.icueData = {{"connected", true}};
+        refresh();
+        page->setProperty("index", 3);
+        QCOMPARE(title(), QString("Partly connected"));
+        QVERIFY(guidance().contains("Check the status of Profiles"));
+        local.automationClock.start();
+        local.automationData = {{"connected", true}};
+        refresh();
+        QCOMPARE(title(), QString("Connected"));
+        local.icueClock.invalidate();
+        refresh();
+        QCOMPARE(title(), QString("Partly connected"));
+        QVERIFY(guidance().contains("SDK settings"));
+        local.settings.setValue("modules/icue/direct", false);
+        refresh();
+        QCOMPARE(title(), QString("Connected"));
+        local.settings.setValue("modules/icue/automation", false);
+        refresh();
+        QCOMPARE(title(), QString("Not configured"));
+        local.settings.setValue("modules/icue/enabled", false);
+        refresh();
+        QCOMPARE(title(), QString("Running"));
+    }
+
+    void wizardDiscoveryAndShortlist() {
+        QTemporaryDir dir;
+        QFile config(dir.filePath("user.ini"));
+        QVERIFY(config.open(QIODevice::WriteOnly));
+        config.write("[OBSWebSocket]\nServerPort=4499\nServerEnabled=false\nAuthRequired=true\nServerPassword=fixture-secret\n");
+        config.close();
+        const auto probe = SoftwareVersions::obsWebSocketSettings(dir.path());
+        QCOMPARE(probe.size(), 3);
+        QCOMPARE(probe["port"].toInt(), 4499);
+        QVERIFY(!probe["server"].toBool() && probe["auth"].toBool());
+        Controller local(dir.path(), true, nullptr, Controller::ProfileMode::Isolated);
+        // Keep independent first-sample and auto-drive defaults out of this
+        // fixture. Those deliberately select Windows readings in the background.
+        ++local.collectionGeneration;
+        local.settings.setValue("sensor_selection_restored", true);
+        local.settings.setValue("sources/auto_drives", false);
+        local.settings.setValue("sources/hwinfo", true);
+        local.settings.setValue("modules/obs/enabled", true);
+        local.selected = {"manual"};
+        const auto add = [&](QString id, QString label, QString unit = "%", QString source = "hwinfo") {
+            local.catalog.insert(id, {{"id", id}, {"source", source}, {"kind", "number"},
+                {"name", label}, {"unit", unit}, {"value", 42}, {"available", true}, {"group", "PC"}});
+        };
+        for (int i = 0; i < 3000; ++i) add(QString("channel_%1").arg(i), QString("Core %1 load").arg(i));
+        add("temp", "CPU Package", "°C");
+        add("temp2", "Core Max", "°C");
+        add("limit", "CPU Package Power Limit", "W");
+        add("bytes", "CPU Package", "B");
+        QCOMPARE(Controller::hardwareSuggestion("CPU Package", "B"), -1);
+        QCOMPARE(Controller::hardwareSuggestion("CPU Package", "F"), 0);
+        QCOMPARE(Controller::hardwareSuggestion("CPU Package Temperature", "°F"), 0);
+        QCOMPARE(Controller::hardwareSuggestion("CPU Package", "W"), 60);
+        QCOMPARE(Controller::hardwareSuggestion("Core Max", "MHz"), -1);
+        QCOMPARE(Controller::hardwareSuggestion("GPU Temperature", "V"), -1);
+        QCOMPARE(Controller::hardwareSuggestion("GPU Hot Spot", "°C"), 21);
+        QCOMPARE(Controller::hardwareSuggestion("Total CPU Usage", "rpm"), -1);
+        QCOMPARE(Controller::hardwareSuggestion("GPU Core Load", " % "), 30);
+        add("cpu", "Total CPU Usage");
+        add("gpu", "GPU Core Load");
+        add("gpu_t", "GPU Temperature", "°C");
+        add("ram", "Physical Memory Load");
+        add("obs_fps", "Frame rate", "fps", "obs");
+        add("obs_scene", "Scene", "", "obs");
+        local.refreshWizardSuggestions();
+        QTRY_VERIFY(!local.wizardReading);
+        const auto shortlist = local.wizardSuggestions["hwinfo"].toList();
+        QStringList ids;
+        for (const auto &v : shortlist) ids.append(v.toMap()["id"].toString());
+        QCOMPARE(ids, QStringList({"temp", "cpu", "gpu_t", "gpu", "ram"}));
+        QCOMPARE(local.wizardSuggestions["obs"].toList().size(), 1);
+        QCOMPARE(local.selected, QSet<QString>({"manual"}));
+        local.shareWizardSuggestions(ids + QStringList{"obs_scene", "not_real"}, true);
+        QCOMPARE(local.selected.size(), 6);
+        local.shareWizardSuggestions({"ram"}, false);
+        QVERIFY(local.selected.contains("manual") && !local.selected.contains("ram"));
+        // The review still says LAN. A newer saved choice must be shown
+        // before a second click can authorise cloud sharing.
+        local.publishingPolicies["ram"] = QJsonObject{{"scope", 3}};
+        local.shareWizardSuggestions({"ram"}, true);
+        QVERIFY(!local.selected.contains("ram"));
+        QCOMPARE(local.wizardSuggestions["hwinfo"].toList().last().toMap()["scope"].toInt(), 3);
+        local.shareWizardSuggestions({"ram"}, true);
+        QVERIFY(local.selected.contains("ram"));
+        local.shareWizardSuggestions({"ram"}, false);
+        // Reusing a slot for a different measurement must invalidate the review
+        // even if the module, ID and publishing policy all remain the same.
+        local.catalog["ram"]["group"] = "Replacement PC";
+        local.shareWizardSuggestions({"ram"}, true);
+        QVERIFY(!local.selected.contains("ram"));
+        QTRY_VERIFY(!local.wizardReading);
+        QCOMPARE(local.wizardSuggestions["hwinfo"].toList().last().toMap()["group"].toString(), "Replacement PC");
+        local.settings.setValue("sources/hwinfo", false);
+        local.shareWizardSuggestions({"ram"}, true);
+        QVERIFY(!local.selected.contains("ram"));
+        local.refreshWizardSuggestions();
+        QTRY_VERIFY(!local.wizardReading);
+        QVERIFY(!local.wizardSuggestions.contains("hwinfo"));
+        // Recommendations saved by an old release may include power limits
+        // and no longer connected hardware. A manual selection is unchanged
+        // until the user explicitly asks for the recommended list.
+        local.settings.setValue("sources/hwinfo", true);
+        local.catalog["limit"]["recommended"] = true;
+        local.catalog["temp"]["recommended"] = true;
+        local.reportedReadingIds["hwinfo"] = {"temp2","limit"};
+        local.refreshWizardSuggestions();
+        QTRY_VERIFY(!local.wizardReading);
+        QVERIFY(local.selected.contains("manual"));
+        const auto current = local.wizardSuggestions["hwinfo"].toList();
+        QCOMPARE(current.size(), 1);
+        QCOMPARE(current.first().toMap()["id"].toString(), "temp2");
+        local.selectSensors("recommended");
+        QVERIFY(local.selected.contains("temp2"));
+        QVERIFY(!local.selected.contains("temp") && !local.selected.contains("limit"));
+    }
+
+    void wizardIgnoresRetiredHardwareDuringScan() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true, nullptr, Controller::ProfileMode::Isolated);
+        ++local.collectionGeneration;
+        local.settings.setValue("sensor_selection_restored", true);
+        local.settings.setValue("sources/auto_drives", false);
+        local.settings.setValue("sources/hwinfo", true);
+        local.selected = {"manual"};
+        const auto temperature = [](const QString &id) {
+            return QJsonObject{{"id", id}, {"name", "CPU Package"}, {"unit", "°C"},
+                               {"value", 42}, {"group", "CPU"}};
+        };
+        local.mergeReadings("hwinfo", QJsonArray{temperature("removed")});
+        const auto ids = [&] {
+            QStringList result;
+            for (const auto &entry : local.wizardSuggestions.value("hwinfo").toList())
+                result.append(entry.toMap().value("id").toString());
+            return result;
+        };
+        local.refreshWizardSuggestions();
+        QTRY_VERIFY(!local.wizardReading);
+        QCOMPARE(ids(), QStringList{"removed"});
+        // The old hardware remains in the catalogue to preserve saved layouts.
+        // It can disappear after the page renders but before the user clicks.
+        local.refreshWizardSuggestions();
+        local.mergeReadings("hwinfo", QJsonArray{temperature("new_cpu")});
+        QVERIFY(local.catalog.contains("removed"));
+        local.shareWizardSuggestions({"removed"}, true);
+        QTRY_VERIFY(!local.wizardReading);
+        QCOMPARE(local.selected, QSet<QString>{"manual"});
+        QCOMPARE(ids(), QStringList{"new_cpu"});
+        // Several requests while a scan is pending must include the latest reading.
+        local.refreshWizardSuggestions();
+        local.mergeReadings("hwinfo", QJsonArray{temperature("last_cpu")});
+        for (int i = 0; i < 5; ++i)
+            local.refreshWizardSuggestions();
+        QTRY_VERIFY(!local.wizardReading);
+        QCOMPARE(ids(), QStringList{"last_cpu"});
+        local.shareWizardSuggestions(ids(), true);
+        QVERIFY(local.selected.contains("last_cpu"));
+        QVERIFY(local.selected.contains("manual"));
+        local.mergeReadings("hwinfo", QJsonArray{temperature("replacement")});
+        local.shareWizardSuggestions(ids(), false);
+        QCOMPARE(local.selected, QSet<QString>{"manual"});
+    }
+
+    void wizardFiltersRetiredModuleSuggestions() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true, nullptr, Controller::ProfileMode::Isolated);
+        ++local.collectionGeneration;
+        local.settings.setValue("sensor_selection_restored", true);
+        local.settings.setValue("sources/auto_drives", false);
+        local.settings.setValue("modules/obs/enabled", true);
+        const QSet<QString> original{"manual", "obs_render_skipped"};
+        local.selected = original;
+        const auto reading = [](const QString &id, const QString &name, const QString &unit) {
+            return QJsonObject{{"id",id},{"name",name},{"unit",unit},{"kind","number"},
+                               {"group","Fixture"},{"value",42},{"available",true}};
+        };
+        const auto ids = [&](const QString &source) {
+            QStringList result;
+            for (const auto &entry : local.wizardSuggestions.value(source).toList())
+                result.append(entry.toMap()["id"].toString());
+            return result;
+        };
+        const auto fps = reading("obs_fps", "Frame rate", "fps");
+        const auto skipped = reading("obs_render_skipped", "Skipped", "");
+        local.mergeReadings("obs", QJsonArray{fps, skipped});
+        local.refreshWizardSuggestions();
+        QTRY_VERIFY(!local.wizardReading);
+        QCOMPARE(ids("obs"), QStringList({"obs_fps", "obs_render_skipped"}));
+
+        // A nonempty replacement arrives during the scan and before the click.
+        // Both retired readings remain in the catalogue for manual selection.
+        local.refreshWizardSuggestions();
+        local.mergeReadings("obs", QJsonArray{reading("obs_other", "Other", "")});
+        local.shareWizardSuggestions({"obs_fps"}, true);
+        QTRY_VERIFY(!local.wizardReading);
+        QVERIFY(ids("obs").isEmpty());
+        QVERIFY(local.catalog.contains("obs_fps") && local.catalog.contains("obs_render_skipped"));
+        QCOMPARE(local.selected, original);
+
+        // Two devices with the same ranking and no live values must not let
+        // the alphabetically earlier, retired sensor displace its replacement.
+        const QString source = Architecture::arm64 ? "hwinfo" : "nvidia";
+        const QString setting = Architecture::arm64 ? "sources/hwinfo" : "modules/nvidia/enabled";
+        const QString name = Architecture::arm64 ? "CPU Package" : "GPU temperature";
+        const QString oldId = source + "_a_temperature", currentId = source + "_z_temperature";
+        const auto current = reading(currentId, name, "F");
+        local.settings.setValue(setting, true);
+        local.mergeReadings(source, QJsonArray{reading(oldId, name, "F")});
+        local.mergeReadings(source, QJsonArray{current});
+        local.refreshWizardSuggestions();
+        QTRY_VERIFY(!local.wizardReading);
+        QCOMPARE(ids(source), QStringList{currentId});
+        // An empty hardware poll means disconnected. Only the latest device
+        // remains available for offline setup, even across repeated polls.
+        local.mergeReadings(source, {});
+        local.mergeReadings(source, {});
+        local.refreshWizardSuggestions();
+        QTRY_VERIFY(!local.wizardReading);
+        QCOMPARE(ids(source), QStringList{currentId});
+        QVERIFY(!local.wizardSuggestions.value(source).toList().first().toMap()["available"].toBool());
+        local.settings.setValue(setting, false);
+        local.mergeReadings(source, {});
+        local.settings.setValue(setting, true);
+        local.refreshWizardSuggestions();
+        QTRY_VERIFY(!local.wizardReading);
+        QVERIFY(ids(source).isEmpty());
+        local.mergeReadings(source, QJsonArray{current});
+        local.refreshWizardSuggestions();
+        QTRY_VERIFY(!local.wizardReading);
+        QCOMPARE(ids(source), QStringList{currentId});
+        QCOMPARE(local.selected, original);
+    }
+
+    void recommendedSensorsExcludeReplacedHardware() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true, nullptr, Controller::ProfileMode::Isolated);
+        ++local.collectionGeneration;
+        local.settings.setValue("sensor_selection_restored", true);
+        local.settings.setValue("sources/auto_drives", false);
+        local.settings.setValue("sources/hwinfo", true);
+        if (!Architecture::arm64)
+            local.settings.setValue("modules/nvidia/enabled", true);
+        const auto temperature = [](const QString &id, const QString &name) {
+            return QJsonObject{{"id", id}, {"name", name}, {"unit", "°C"}, {"kind", "number"},
+                               {"group", "Fixture"}, {"value", 42}, {"available", true}, {"recommended", true}};
+        };
+        QStringList sources{"hwinfo"};
+        if (!Architecture::arm64)
+            sources.prepend("nvidia");
+        for (const QString &source : sources) {
+            const QString name = source == "nvidia" ? "GPU temperature" : "CPU Package";
+            const QString oldId = source + "_a_temperature", newId = source + "_z_temperature";
+            local.mergeReadings(source, {temperature(oldId, name)});
+            local.mergeReadings(source, {temperature(newId, name)});
+            QVERIFY(local.catalog.contains(oldId));
+            for (const bool disconnected : {false, true}) {
+                if (disconnected) {
+                    local.mergeReadings(source, {});
+                    local.mergeReadings(source, {});
+                }
+                // A historical reading can still be explicitly selected. Replacing
+                // the selection with recommendations should keep only its successor.
+                local.setSensorEnabled(oldId, true);
+                QVERIFY(local.selected.contains(oldId));
+                local.selectSensors("recommended");
+                QVERIFY(!local.selected.contains(oldId));
+                QVERIFY(local.selected.contains(newId));
+                const auto saved = local.settings.value("selected").toStringList();
+                QVERIFY(!saved.contains(oldId));
+                QVERIFY(saved.contains(newId));
+            }
+        }
+    }
+
+    void wizardRefreshDoesNotShareReplacement() {
+        QQmlApplicationEngine engine;
+        engine.loadData(R"QML(
+            import QtQuick
+            import QtQuick.Window
+            import "qrc:/qml/pages"
+            Window {
+                width: 860; height: 440; visible: true
+                id: fixture
+                property string reading: "gpu1"
+                property string device: "GPU"
+                property string shared: ""
+                QtObject {
+                    id: fake
+                    property var info: ({hwinfoEnabled:true})
+                    property bool wizardReading: false
+                    property var wizardSuggestions: ({hwinfo:[{id:fixture.reading, label:"GPU temperature",
+                        selected:false, scope:1, unit:"°C", available:true, group:fixture.device}]})
+                    signal sensorsChanged()
+                    function refreshWizardSuggestions() {}
+                    function shareWizardSuggestions(ids, enabled) { fixture.shared = enabled ? ids.join() : "off" }
+                }
+                WizardSensors {
+                    width: parent.width
+                    controller: fake
+                    features: ["hwinfo"]
+                }
+            }
+        )QML", QUrl("qrc:/qml/suggestion-test.qml"));
+        QVERIFY(!engine.rootObjects().isEmpty());
+        auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().first());
+        QVERIFY(window && QTest::qWaitForWindowExposed(window));
+        const auto check = [&](const char *name) {
+            window->setProperty("reading", "gpu1");
+            window->setProperty("shared", "");
+            auto *item = visualItem(window->contentItem(),name);
+            QVERIFY(item && item->isVisible());
+            const auto center = item->mapToScene(item->boundingRect().center()).toPoint();
+            QTest::mousePress(window, Qt::LeftButton, {}, center);
+            QVERIFY(item->property("pressed").toBool());
+            window->setProperty("reading", "gpu2");
+            QTest::mouseRelease(window, Qt::LeftButton, {}, center);
+            QVERIFY(window->property("shared").toString().isEmpty());
+            QTest::mousePress(window, Qt::LeftButton, {}, center);
+            window->setProperty("device",window->property("device") == "GPU" ? "iGPU" : "GPU");
+            QTest::mouseRelease(window, Qt::LeftButton, {}, center);
+            QVERIFY(window->property("shared").toString().isEmpty());
+            QTest::mouseClick(window, Qt::LeftButton, {}, center);
+            QCOMPARE(window->property("shared").toString(), "gpu2");
+        };
+        check("wizardShareSensor_gpu1");
+        check("wizardShare_hwinfo");
+        window->hide();
+    }
+
     void wizardReviewFollowsTransport() {
         QTemporaryDir dir;
         Controller local(dir.path(), true, nullptr, Controller::ProfileMode::Isolated);
@@ -41,7 +437,8 @@
         state["switching"] = false;
         state["switchError"] = "Kept API";
         emit local.server.installationState(id, state);
-        emit local.server.installationTransportFailed(id, "mqtt", "api", "Kept API");
+        emit local.server.installationTransportFailed(id, "mqtt", "api", "Kept API",
+                                                      local.server.transportAttempt(id));
         QTRY_COMPARE(fields()["Connection change"].toString(), QString("Kept API"));
         QCOMPARE(fields()["Protocol"].toString(), QString("WHAT API"));
         QVERIFY(!fields().contains("Checking connection"));
@@ -221,7 +618,7 @@
         // disambiguated home labels must be current on the very first frame.
         const bool restart = !local.uiInfo()["sources"].toMap()["update_restart"].toBool();
         local.saveSources({{"update_restart", restart}});
-        page->setProperty("step", 4);
+        page->setProperty("step", 5);
         auto *review = field("wizardReview");
         QVERIFY(review);
         const auto sections = engine.newQObject(review).property("sections").toVariant().toList();
@@ -370,6 +767,67 @@
         QCOMPARE(written.count(), 0);
     }
 
+    void wizardRejectsStaleBrokerPassword() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        Controller local(dir.path(), true, nullptr, Controller::ProfileMode::Isolated);
+        local.finishWizard();
+        auto home = local.installations().first().toMap();
+        home["enabled"] = false;
+        home["type"] = "mqtt";
+        home["mqtt"] = QVariantMap{{"host","broker.example.invalid"},{"port",8883},
+            {"tls",true},{"scope","local"},{"username","fixture"},{"ca",""},{"certificate",""},{"key",""}};
+        QVERIFY2(local.saveInstallation(home,"original"),qPrintable(local.installationError()));
+        home = local.installations().first().toMap();
+        QVERIFY(home["hasPassword"].toBool());
+        QQmlEngine engine;
+        QQuickItem backdrop;
+        QQmlComponent component(&engine, QUrl("qrc:/qml/pages/WizardPage.qml"));
+        std::unique_ptr<QQuickItem> page(qobject_cast<QQuickItem *>(component.createWithInitialProperties({
+            {"controller", QVariant::fromValue(&local)}, {"backdropSource", QVariant::fromValue(&backdrop)}})));
+        QVERIFY2(page, qPrintable(component.errorString()));
+        auto *password = visualItem(page.get(), "wizardPassword");
+        auto *reload = visualItem(page.get(), "wizardReloadHome");
+        QVERIFY(password && reload);
+        password->setProperty("text", "draft");
+        page->setProperty("step", 1);
+        // Re-saving the row alone must not discard a draft. A second editor
+        // replacing the password, even with identical public fields, must.
+        QVERIFY(local.saveInstallation(home));
+        page->setProperty("step", 0);
+        QVERIFY(!reload->isVisible());
+        QCOMPARE(password->property("text").toString(),QString("draft"));
+        page->setProperty("step", 1);
+        QVERIFY(local.saveInstallation(home,"replacement"));
+        QSignalSpy written(&local, &Controller::installationSaved);
+        page->setProperty("step", 0);
+        QVERIFY(reload->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(page.get(), "next"));
+        QCOMPARE(page->property("step").toInt(), 0);
+        QCOMPARE(written.count(),0);
+        QVERIFY(QMetaObject::invokeMethod(reload,"clicked"));
+        QVERIFY(!reload->isVisible());
+        QVERIFY(password->property("text").toString().isEmpty());
+        // A clean editor follows the new password automatically. An older
+        // successful connection test must not survive that change.
+        auto *test = visualItem(page.get(), "wizardMqttTest");
+        QVERIFY(test && test->property("keepsPassword").toBool());
+        test->setProperty("pending","old-request");
+        test->setProperty("result","previous success");
+        QVERIFY(local.saveInstallation(home,"changed-again"));
+        QCOMPARE(written.count(),1);
+        written.clear();
+        emit local.connectionTestFinished("old-request",true,"late success");
+        QVERIFY(test->property("pending").toString().isEmpty());
+        QVERIFY(test->property("result").toString().isEmpty());
+        QVERIFY(!reload->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(page.get(), "next"));
+        QCOMPARE(page->property("step").toInt(),1);
+        QCOMPARE(written.count(),0);
+        const auto saved = local.settings.value("connections/installations").toList().first().toMap();
+        QVERIFY(!saved.contains("brokerRevision"));
+    }
+
     void wizardKeepsDraftAcrossHomeLabelChanges() {
         QTemporaryDir dir;
         Controller local(dir.path(), true, nullptr, Controller::ProfileMode::Isolated);
@@ -460,6 +918,19 @@
         auto *password = field("obsPassword");
         auto *warning = field("wizardUnsaved");
         QVERIFY(obs && port && password && warning);
+        // The controller coalesces UI info updates only for a presented window.
+        local.setMainUiPresented(true);
+        QTRY_VERIFY(!local.wizardScanning);
+        local.setModuleEnabled("obs", false);
+        local.wizardDiscovery["obs"] = QVariantMap{{"port",4499}};
+        emit local.wizardDiscoveryChanged();
+        auto *detected = field("wizardObsDetectedPort");
+        QVERIFY(detected && detected->isVisible() && !detected->isEnabled());
+        local.setModuleEnabled("obs", true);
+        QTRY_VERIFY(detected->isEnabled() && detected->isVisible());
+        QVERIFY(click("wizardObsDetectedPort"));
+        QCOMPARE(port->property("value").toInt(), 4499);
+        QVERIFY(click("wizardDiscard"));
         port->setProperty("value", 4466);
         QVERIFY(click("wizardNext"));
         QCOMPARE(left.count(), 0);
@@ -481,6 +952,8 @@
         QVERIFY(!local.info()["obsHasPassword"].toBool());
 
         // Each discard acts only on the named module, even if several have edits.
+        for (int step : {1, 2, 3})
+            QVERIFY(QMetaObject::invokeMethod(field("wizardModuleChoice"), "activated", Q_ARG(int, step)));
         QVERIFY(field("hawebAddress") && field("fluxPort") && field("desktopHotkey"));
         field("hawebAddress")->setProperty("text", "https://example.invalid");
         field("fluxPort")->setProperty("text", "12345");
@@ -496,19 +969,24 @@
         QVERIFY(click("wizardNoConnection"));
         QVERIFY(click("wizardNext"));
         QCOMPARE(page->property("step").toInt(), 3);
-        QVERIFY(field("obsPort"));
+        auto keys = local.wizardFeatures;
+        keys.removeAll("desktop");
+        const int obsIndex = keys.indexOf("obs");
+        QVERIFY(QMetaObject::invokeMethod(field("wizardModuleChoice"), "activated", Q_ARG(int, obsIndex)));
+        QVERIFY(field("obsPort") && field("obsPort")->isVisible());
         field("obsPort")->setProperty("value", 4466);
-        QVERIFY(click("wizardBack"));
+        QVERIFY(click("wizardStep2"));
         QCOMPARE(page->property("step").toInt(), 2);
         QVERIFY(click("wizardNext"));
         QCOMPARE(field("obsPort")->property("value").toInt(), 4466);
-        QVERIFY(click("wizardNext"));
+        QVERIFY(click("wizardStep4"));
         QCOMPARE(page->property("step").toInt(), 4);
+        QVERIFY(click("wizardStep5"));
         QVERIFY(click("wizardNext"));
         QCOMPARE(page->property("step").toInt(), 3);
         QVERIFY(click("obsSave"));
         QCOMPARE(local.info()["obsPort"].toInt(), 4466);
-        QVERIFY(click("wizardNext"));
+        QVERIFY(click("wizardStep5"));
         QVERIFY(click("wizardSensors"));
         QCOMPARE(left.count(), 1);
         QCOMPARE(left.first().first().toInt(), 1);

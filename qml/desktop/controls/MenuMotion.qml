@@ -6,8 +6,12 @@ QtObject {
     required property real reveal
     property real intensity: 1
     property real phasePower: 1
+    // On the software renderer moving vector glyphs can paint beyond a
+    // drawer's clip. Composite that drawer as a single image during travel.
+    property bool slidingDrawer: false
+    readonly property bool software: !!targetItem && targetItem.GraphicsInfo.api === GraphicsInfo.Software
     readonly property bool active: targetItem && targetItem.visible && Theme.menuAnimations
-                                   && reveal > 0 && reveal < 1 && targetItem.GraphicsInfo.api !== GraphicsInfo.Software
+                                   && reveal < 1 && (software ? slidingDrawer : reveal > 0)
     property Binding enabledBinding: Binding {
         target: root.targetItem
         property: "layer.enabled"
@@ -21,7 +25,7 @@ QtObject {
     property Binding effectBinding: Binding {
         target: root.targetItem
         property: "layer.effect"
-        value: root.distortion
+        value: root.software ? null : root.distortion
     }
     property Component distortion: Component {
         ShaderEffect {

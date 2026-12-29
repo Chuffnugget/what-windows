@@ -1,5 +1,6 @@
 #pragma once
 #include <QObject>
+#include <QFuture>
 #include <QCache>
 #include <QJsonObject>
 #include <QJsonArray>
@@ -78,6 +79,8 @@ public:
     QString lastError() const;
     bool configurationReadable() const;
     Q_INVOKABLE bool flushPendingWrites();
+    Q_INVOKABLE void requestCloseFlush();
+    QFuture<bool> flushForExport();
     Q_INVOKABLE bool queueProfileSave(const QString &name, const QVariantMap &document);
 
     // Profiles API (stored as *.yaml in app data)
@@ -86,6 +89,8 @@ public:
     Q_INVOKABLE QStringList listProfiles() const;
     Q_INVOKABLE bool saveProfile(const QString& profileName, const QVariantMap& profileData);
     Q_INVOKABLE QVariantMap loadProfile(const QString& profileName) const;
+    Q_INVOKABLE bool selectProfile(const QString &name);
+    Q_INVOKABLE void rejectProfileChange();
     Q_INVOKABLE bool deleteProfile(const QString& profileName);
 
     bool transferBusy() const { return transferBusy_; }
@@ -107,6 +112,7 @@ signals:
     void profileSnapshotRequested();
     void profileAboutToChange(const QString &oldName, const QString &newName);
     void persistenceError(const QString &message);
+    void closeFlushFinished(bool saved);
 
     void accentColorChanged();
 
@@ -122,6 +128,7 @@ private:
     QJsonObject pendingImport_;
     QVariantList importSources_;
     bool transferBusy_ = false;
+    bool closePending_ = false;
     bool acceptImportedProfile(QJsonObject profile, QString &error);
     QString applyProfileCopy(QJsonObject profile, const QString &source, const QString &name, bool rename);
     DesktopIconLibrary iconLibrary_;

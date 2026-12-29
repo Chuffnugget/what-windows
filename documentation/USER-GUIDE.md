@@ -3,7 +3,13 @@
 ## Install, start and pair
 
 1. Use the Setup EXE from the Windows repository's Releases page. This is the recommended edition for Windows notification access and in-app update installation. Portable and Qt Creator copies can check releases but cannot install an MSIX update themselves.
-2. Install the current companion WHAT Home Assistant integration. With the HA API service running, look for WHAT under Home Assistant's discovered integrations, or add it manually using the address and port under **Overview > Pair this PC**. Pair using the token and certificate fingerprint shown there.
+2. In Home Assistant, open **HACS** and search for **WHAT**. Download the
+   integration and restart Home Assistant. If WHAT is missing or you don't
+   use HACS, follow the [alternative installation steps](https://github.com/Chuffnugget/what-integration#install-and-pair).
+   With the WHAT API service running, look for WHAT under Home Assistant's
+   discovered integrations, or add it manually using the address and port
+   under **Overview > Pair this PC**. Pair using the token and certificate
+   fingerprint shown there.
 3. Enable the modules you need under **Modules**, then select readings in the sensor browser. Collection, Local/Cloud sharing and remote-control permissions are separate choices.
 4. WHAT opens its window on first launch. You can change startup, connection and update preferences in **Settings**. If WHAT starts minimised, click the tray icon to open it. Closing the window keeps WHAT running. **Quit WHAT** stops it. Enter confirms the quit prompt and Escape cancels.
 5. Keep the existing Windows profile and Home Assistant entry when updating. Choose releases through the installed WHAT app; the release picker supports explicit upgrades and downgrades. Back up your profile before downgrading.
@@ -29,14 +35,24 @@ isolated copy cannot replace your regular startup entry.
    switching a paired installation from LAN only to cloud only.
 2. In Home Assistant, configure the discovered PC or add the WHAT integration.
    Use the pairing details shown in the Wizard. Keep tokens and passwords private.
-3. Try the Desktop preview, choose whether to enable it and decide how to open
-   it at startup.
-4. Enable the modules you want. Choose **Review setup** to check your saved
-   choices. Under **This PC**, use **Sharing** to open the service controls.
+3. Try the Desktop preview. WHAT Desktop is a desktop workspace where you
+   arrange widgets, shortcuts, documents and Home Assistant dashboards.
+   Choose whether to enable it and decide how to open it at startup.
+4. Step through the modules individually or choose a module from the list.
+   WHAT checks for installed and running software, available sensor interfaces
+   and local settings such as the OBS WebSocket port. Use **Check again**
+   after starting an app. Enable what you need and leave the rest disabled.
+   An installation alone does not grant control or share any readings.
+5. Choose **Go to sensors** to skip ahead or **Choose sensors** after the
+   last module. The Sensors step suggests a few readings per enabled module.
+   Select them individually or use **Share suggested** for that module.
+   Changes save immediately. Other selections are preserved. Open **Sensors**
+   later to pick more readings or change their LAN and cloud sharing.
+6. Choose **Review setup** to check saved settings and sensor counts.
+   Under **This PC**, use **Sharing** to open the service controls.
    **Stop** disconnects all active API and MQTT connections. **Restart**
    briefly interrupts both. Local sensor collection continues.
-5. Choose **Finish and choose sensors** to review local and cloud sharing.
-   Enabling a module and choosing which readings to share are separate decisions.
+   Choose **Finish** or **Finish and open Sensors**.
 
 If you edit a connection, save it or choose **Discard edits** before switching
 homes or skipping setup. Visiting another page in WHAT keeps the draft while
@@ -353,8 +369,10 @@ Settings and Modules keep their search controls above the scrolling content.
 Mouse-wheel scrolling uses the same behaviour across pages. Nested output panes
 scroll first, then pass the wheel to the page when they reach an edge.
 
-On Taskbar, click an icon row to open its settings. Opening another row closes
-the previous editor. The two default WHAT icons remain at the top.
+On Taskbar, switch between **App icons** for icons on the taskbar and
+**System tray** for icons beside the clock. Each list has its own count,
+default icon and add button. Click an icon row to open its settings.
+Opening another row closes the previous editor.
 
 Overview shows the time since Home Assistant last answered WHAT, with an ECG pulse for each
 confirmed reply. Replies are checked every five seconds over the paired API or
@@ -464,6 +482,12 @@ To keep selected readings live without recording their history, see
 Sensor categories and subcategories start collapsed each time WHAT launches.
 Your expansion choices last for the current session only. Click and drag a row
 to scroll, or use the mouse wheel or scrollbar.
+
+**Share… → Share Recommended** replaces your current sensor selection. It
+skips readings from replaced hardware and keeps the last connected device
+eligible during a temporary disconnect. You can still select an older reading
+manually. To add just a few suggestions and keep your other selections, use
+**Share suggested** for a module in the Wizard.
 
 The sensor browser uses compact rows. Click a reading to expand its details and controls inside the list; click it again to close them. Opening another row closes the previous one. Local, Cloud and Fast Updates can be changed without opening the row. The star marks favourites without changing sharing. Search, module filters and the sharing filter narrow the list; **Share…** opens bulk actions. Colour changes in an expanded lighting row are sent when you click **Apply Colour**. Row expansion follows the expanding-panel duration in UI timing.
 

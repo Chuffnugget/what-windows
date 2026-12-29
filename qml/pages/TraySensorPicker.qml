@@ -40,6 +40,8 @@ GlassDialog {
     property var collapsed: ({})
     readonly property int selectedCount: Object.keys(selected).length
     readonly property bool searching: debounce.running || picker.manager.pickerBusy
+    readonly property bool filtering: search.text.trim().length > 0
+    readonly property string loadError: picker.manager.pickerError || ""
 
     // The manager searches off the GUI thread and publishes the picker model.
     function refresh() {
@@ -72,6 +74,7 @@ GlassDialog {
             id: search
 
             objectName: "traySensorSearch"
+            Accessible.name: qsTr("Search sensors, devices or modules")
             maximumLength: 512
             Layout.fillWidth: true
             placeholderText: "Search sensors, devices or modules…"
@@ -80,6 +83,11 @@ GlassDialog {
 
             onTextChanged: if (picker.opened)
                 debounce.restart()
+            Keys.onDownPressed: {
+                if (!tree.enabled || !tree.count) return;
+                if (tree.currentIndex < 0) tree.currentIndex = 0;
+                tree.forceActiveFocus(Qt.TabFocusReason);
+            }
         }
 
         Timer {
@@ -103,6 +111,12 @@ GlassDialog {
             id: tree
 
             objectName: "traySensorResults"
+            Accessible.name: qsTr("Available sensor readings")
+            activeFocusOnTab: count > 0
+            keyNavigationEnabled: true
+            Keys.onReturnPressed: (tree.currentItem as ItemDelegate)?.click()
+            Keys.onEnterPressed: (tree.currentItem as ItemDelegate)?.click()
+            Keys.onSpacePressed: (tree.currentItem as ItemDelegate)?.click()
             Layout.fillWidth: true
             Layout.fillHeight: true
             clip: true
@@ -118,7 +132,7 @@ GlassDialog {
                 parent: tree
                 flick: tree
             }
-            enabled: !picker.searching
+            enabled: !picker.searching && !picker.loadError
 
             ScrollBar.vertical: WideScrollBar {}
 
@@ -126,34 +140,52 @@ GlassDialog {
                 id: sensorRow
 
                 required property var modelData
+                required property int index
+                objectName: modelData.header ? "trayPickerGroup_" + modelData.key : "trayPickerRow_" + modelData.id
+                focusPolicy: Qt.ClickFocus
                 width: tree.width - Theme.scrollGutter
                 height: 42
                 visible: !picker.manager.pickerBusy
-                property bool added: picker.mode === "tray"
+                readonly property bool added: picker.mode === "tray"
                     && !modelData.header
                     && picker.manager.entries.some(e => e.id === modelData.id)
+                readonly property bool chosen: !modelData.header && (added || !!picker.selected[modelData.id])
+                readonly property bool folded: modelData.header && !picker.filtering && !!picker.collapsed[modelData.key]
+                readonly property bool focusedRow: tree.activeFocus && ListView.isCurrentItem
+                Accessible.role: modelData.header ? Accessible.Button : Accessible.CheckBox
+                Accessible.name: modelData.label || modelData.name
+                Accessible.checkable: !modelData.header
+                Accessible.checked: chosen
+                Accessible.description: modelData.header
+                    ? (picker.filtering ? qsTr("Expanded for search") : folded ? qsTr("Collapsed") : qsTr("Expanded"))
+                    : added ? qsTr("Already added") : ""
 
                 onClicked: {
+                    tree.currentIndex = index;
                     if (modelData.header) {
+                        // Filtered matches always show their groups expanded.
+                        if (picker.filtering) return;
                         let c = Object.assign({}, picker.collapsed);
                         c[modelData.key] = !c[modelData.key];
                         picker.collapsed = c;
                         picker.refresh();
                     } else if (!added) {
-                        let chosen = Object.assign({}, picker.selected);
-                        if (chosen[modelData.id])
-                            delete chosen[modelData.id];
+                        let selection = Object.assign({}, picker.selected);
+                        if (selection[modelData.id])
+                            delete selection[modelData.id];
                         else if (picker.mode === "edit") {
-                            chosen = ({});
-                            chosen[modelData.id] = true;
+                            selection = ({});
+                            selection[modelData.id] = true;
                         } else if (picker.selectedCount < picker.spaces)
-                            chosen[modelData.id] = true;
-                        picker.selected = chosen;
+                            selection[modelData.id] = true;
+                        picker.selected = selection;
                     }
                 }
 
                 background: Rectangle {
                     color: sensorRow.hovered ? Theme.hover : sensorRow.modelData.header ? Theme.surface : "transparent"
+                    border.color: sensorRow.focusedRow ? Theme.accent : "transparent"
+                    border.width: 2
                 }
 
                 contentItem: RowLayout {
@@ -169,11 +201,11 @@ GlassDialog {
 
                         Image {
                             anchors.centerIn: parent
-                            visible: sensorRow.modelData.header
+                            visible: sensorRow.modelData.header && !picker.filtering
                             source: "qrc:/assets/chevron.svg"
                             sourceSize.width: 16
                             sourceSize.height: 16
-                            rotation: !search.text && picker.collapsed[sensorRow.modelData.key] ? -90 : 0
+                            rotation: sensorRow.folded ? -90 : 0
                         }
 
                         Rectangle {
@@ -193,7 +225,7 @@ GlassDialog {
                                 // Rows that are already icons are greyed out, so they don't read
                                 // as part of the "selected" count in the footer.
                                 color: sensorRow.added ? Theme.muted : Theme.accent
-                                visible: sensorRow.added || !!picker.selected[sensorRow.modelData.id]
+                                visible: sensorRow.chosen
                             }
                         }
                     }
@@ -220,21 +252,31 @@ GlassDialog {
                     }
                 }
 
-                ToolTip.visible: hovered && !modelData.header
+                ToolTip.visible: (hovered || focusedRow) && !modelData.header
+                ToolTip.delay: Theme.toolTipDelay
                 ToolTip.text: modelData.label || modelData.name
             }
 
             Label {
+                objectName: "trayPickerMessage"
+                parent: tree
                 textFormat: Text.PlainText
                 anchors.centerIn: parent
-                visible: tree.count === 0 || picker.manager.pickerBusy
-                text: picker.manager.pickerBusy ? "Loading sensors…" : "No matching sensors"
-                color: Theme.muted
+                width: Math.max(0, parent.width - Theme.scrollGutter)
+                wrapMode: Text.Wrap
+                horizontalAlignment: Text.AlignHCenter
+                visible: tree.count === 0 || picker.manager.pickerBusy || !!picker.loadError
+                text: picker.manager.pickerBusy ? "Loading sensors…" : picker.loadError || "No matching sensors"
+                color: picker.loadError ? Theme.warning : Theme.muted
             }
         }
 
-        RowLayout {
+        GridLayout {
+            id: pickerActions
+            Layout.fillWidth: true
+            columns: width < 570 ? 3 : 4
             Label {
+                Layout.columnSpan: pickerActions.columns === 3 ? 3 : 1
                 textFormat: Text.PlainText
                 text: picker.selectionError || (picker.selectedCount + " selected · " + picker.spaces + " spaces available")
                 color: picker.selectionError ? Theme.warning : Theme.muted
@@ -264,7 +306,7 @@ GlassDialog {
                 objectName: "confirmTraySensors"
                 primary: true
                 text: picker.mode === "edit" ? "Use Selected Sensor" : "Add Selected"
-                enabled: picker.selectedCount > 0 && picker.selectedCount <= picker.spaces && !picker.searching
+                enabled: picker.selectedCount > 0 && picker.selectedCount <= picker.spaces && !picker.searching && !picker.loadError
 
                 onClicked: {
                     const ids = Object.keys(picker.selected);

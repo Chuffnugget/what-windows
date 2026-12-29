@@ -47,15 +47,21 @@ Column {
         if (row.domain === "light" && row.available === true && (declaredModes || row.state === "on"))
             previousLayout = {key: layoutKey, features: layoutFeatures};
     }
-    readonly property bool colour: layoutFeatures.colour || !!offLayout?.colour
-    readonly property bool supportsBrightness: layoutFeatures.brightness || !!offLayout?.brightness
-    readonly property bool supportsTemperature: layoutFeatures.temperature || !!offLayout?.temperature
+    readonly property var presentation: tile?.widgetSettings?.presentation || ({})
+    readonly property bool expanded: !presentation.collapsible_controls || on
+    readonly property bool colour: expanded && presentation.show_color_control !== false
+        && (layoutFeatures.colour || !!offLayout?.colour)
+    readonly property bool supportsBrightness: expanded && presentation.show_brightness_control !== false
+        && (layoutFeatures.brightness || !!offLayout?.brightness)
+    readonly property bool supportsTemperature: expanded && presentation.show_color_temp_control !== false
+        && (layoutFeatures.temperature || !!offLayout?.temperature)
     readonly property string effectChoices: JSON.stringify(typeof attrs.supported_features === "number" && !(attrs.supported_features & 4)
         ? [] : effect?.options || attrs.effect_list || [])
     readonly property var effects: JSON.parse(effectChoices)
     readonly property bool hasOptions: supportsTemperature || effects.length > 0
     readonly property var rgb: intent?.rgb_color ?? attrs.rgb_color
-    readonly property color lampColour: rgb && rgb.length === 3 ? Qt.rgba(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, 1) : Theme.lamp
+    readonly property color lampColour: presentation.use_light_color !== false && rgb && rgb.length === 3
+        ? Qt.rgba(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255, 1) : Theme.lamp
     readonly property real lampLuma: 0.2126 * lampColour.r + 0.7152 * lampColour.g + 0.0722 * lampColour.b
     readonly property real percent: on ? intent?.brightness_pct ?? (typeof attrs.brightness === "number" ? Math.round(attrs.brightness * 100 / 255) : 0) : 0
     readonly property bool levelKnown: on && (intent?.brightness_pct !== undefined || (row.state === "on" && typeof attrs.brightness === "number"))

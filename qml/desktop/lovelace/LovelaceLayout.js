@@ -28,7 +28,7 @@ function container(card, section) {
     case "picture-glance":
         if (array(card.entities).length) return "picture";
         break;
-    case "history-graph": case "statistics-graph": case "calendar":
+    case "calendar":
         if (card.entity === undefined && array(card.entities).length) return "graphs";
     }
     return "";
@@ -143,9 +143,23 @@ function entries(mode, source, path, selected) {
                 {entities: undefined, title: undefined, visibility: undefined}), path: []});
         return entries;
     }
+    const clear = mode === "expandable" && source["clear-children"] === true;
     const cards = array(source.cards);
     return (mode === "panel" ? cards.slice(0, 1) : cards).map((card, index) =>
-        ({card: object(card), path: source._whatDerived ? [] : path.concat("cards", index)}));
+        ({card: clear ? Object.assign({}, object(card), {_whatClear:true}) : object(card),
+          path: source._whatDerived ? [] : path.concat("cards", index)}));
+}
+
+function pixels(value, fallback, maximum) {
+    const m = /^(\d+(?:\.\d+)?)(?:px)?$/.exec(String(value ?? "").trim());
+    return m ? Math.min(maximum, Math.round(Number(m[1]))) : fallback;
+}
+
+// Safe CSS shorthand for layout cards. Never evaluate CSS expressions.
+function padding(value) {
+    const parts = String(value ?? "").trim().split(/\s+/).slice(0, 4).map(v => pixels(v, 0, 80));
+    const [top, right = top, bottom = top, left = right] = parts;
+    return {top, right, bottom, left};
 }
 
 function bounded(value, fallback, maximum) {
@@ -155,6 +169,18 @@ function bounded(value, fallback, maximum) {
 // Widths must not depend on measured heights. A wrapping text card may request
 // another layout after a resize, but it must never change its own column width.
 function tracks(mode, source, items, width, gap) {
+    if (mode === "horizontal-stack" && source._whatChips === true) {
+        // Keep chip widths independent of the live text. A state update
+        // must not move the neighbouring buttons under the pointer.
+        const small = source.chip_size === "small";
+        const cells = items.map(entry => {
+            const card = entry.card?.type === "conditional" ? entry.card.card : entry.card;
+            const compact = card?.show_name === false && card?.show_state === false;
+            const preferred = compact ? (small ? 42 : 54) : (small ? 126 : 158);
+            return {width: Math.max(0, Math.min(width, preferred))};
+        });
+        return {chips:true, alignment:source.alignment, width, cells};
+    }
     const fit = minimum => Math.max(1, Math.floor((width + gap) / (minimum + gap)));
     let count = 1;
     switch (mode) {
@@ -163,8 +189,8 @@ function tracks(mode, source, items, width, gap) {
         const template = String(options["grid-template-columns"] || "").trim();
         const repeat = /^repeat\(\s*(\d+)\s*,/.exec(template);
         const explicit = repeat ? Number(repeat[1]) : template ? template.split(/\s+/).length : 0;
-        const columns = bounded(options.max_cols, 4, 12);
-        const minimum = Math.max(120, bounded(options.width, 300, 2400));
+        const columns = bounded(options.max_cols ?? source.max_cols, 4, 12);
+        const minimum = Math.max(120, pixels(options.width ?? source.width, 300, 2400));
         count = mode === "grid-layout" && explicit
             ? Math.min(fit(110), bounded(explicit, columns, 24))
             : Math.min(fit(minimum), columns, Math.max(1, items.length));
@@ -181,6 +207,23 @@ function tracks(mode, source, items, width, gap) {
     case "sidebar": count = width >= 660 ? 3 : 1; break;
     }
     const unit = (width + gap) / count;
+    // Button-card's named fields have fixed positions, even if a conditional
+    // child is hidden. On narrow boards keep the standard wrapping layout.
+    const weights = source._whatButtonColumns;
+    if (mode === "horizontal-stack" && count === items.length && count <= 8
+            && Array.isArray(weights) && weights.length === count
+            && weights.every(n => Number.isFinite(n) && n > 0 && n < 1000)) {
+        const available = Math.floor(width) - (count - 1) * gap;
+        const total = weights.reduce((a,b) => a + b,0);
+        let sum = 0, edge = 0;
+        const weighted = weights.map((weight, index) => {
+            const start = edge;
+            sum += weight;
+            edge = Math.round(available * (sum / total));
+            return {x:start + index * gap, width:edge - start, span:1, minimum:0};
+        });
+        if (weighted.every(cell => cell.width >= 44)) return {unit, count, cells:weighted};
+    }
     const cells = items.map((entry, index) => {
         const card = entry.card;
         let span = 1;
@@ -205,7 +248,37 @@ function tracks(mode, source, items, width, gap) {
     return {unit, count, cells, rtl: source.layout?.rtl === true};
 }
 
+function placeChips(tracks, heights, gap) {
+    let y = 0, used = 0, tallest = 0;
+    const row = [], boxes = [];
+    function finish() {
+        if (!row.length) return;
+        const free = Math.max(0, tracks.width - used);
+        const step = tracks.alignment === "justify" && row.length > 1 ? free / (row.length - 1) : 0;
+        let x = tracks.alignment === "end" ? free : tracks.alignment === "center" ? free / 2 : 0;
+        for (const i of row) {
+            boxes[i] = {x:Math.round(x), y, height:Math.ceil(heights[i])};
+            x += tracks.cells[i].width + gap + step;
+        }
+        y += tallest + gap;
+        row.length = 0;
+        used = tallest = 0;
+    }
+    for (let i = 0; i < heights.length; ++i) {
+        boxes.push({x:0, y, height:0});
+        if (!heights[i] || !tracks.cells[i]) continue;
+        const w = tracks.cells[i].width;
+        if (row.length && used + gap + w > tracks.width) finish();
+        used += (row.length ? gap : 0) + w;
+        tallest = Math.max(tallest, Math.ceil(heights[i]));
+        row.push(i);
+    }
+    finish();
+    return {boxes, height:Math.max(0, y - gap)};
+}
+
 function place(mode, tracks, heights, gap, dense) {
+    if (tracks.chips) return placeChips(tracks, heights, gap);
     const bottoms = Array(tracks.count).fill(0);
     let cursor = 0;
     const boxes = heights.map((height, index) => {
@@ -242,7 +315,7 @@ function place(mode, tracks, heights, gap, dense) {
         }
         height = Math.ceil(Math.max(height, cell.minimum));
         bottoms.fill(y + height + gap, column, column + cell.span);
-        return {x: Math.round(column * tracks.unit), y, height};
+        return {x: cell.x ?? Math.round(column * tracks.unit), y, height};
     });
     return {boxes, height: Math.max(0, Math.max(...bottoms) - gap)};
 }

@@ -8,6 +8,11 @@ bool Controller::icueDirectEnabled() const {
     return moduleEnabled("icue") && settings.value("modules/icue/direct", true).toBool();
 }
 
+bool Controller::icueDirectHealthy() const {
+    return icueDirectEnabled() && icueData["connected"].toBool() && icueClock.isValid() &&
+           icueClock.elapsed() < 15000;
+}
+
 bool Controller::icueAutomationEnabled() const {
     return moduleEnabled("icue") && settings.value("modules/icue/automation", false).toBool();
 }
@@ -47,16 +52,14 @@ void Controller::setIcueOption(const QString &option, bool enabled) {
 }
 
 QJsonObject Controller::icueAutomationState() const {
-    auto data = automationData;
-    data.remove("readings");
     const bool enabled = icueAutomationEnabled();
+    auto data = readerState(automationData, enabled, automationClock.isValid() && automationClock.elapsed() < 15000);
+    data.remove("readings");
     data["enabled"] = enabled;
     data["control_enabled"] = enabled && settings.value("modules/icue/automationControl", false).toBool();
-    data["connected"] = enabled && data["connected"].toBool() && automationClock.isValid() &&
-                        automationClock.elapsed() < 15000;
+    data["connected"] = data.value("connected").toBool();
     if (!enabled) {
         data["controls"] = QJsonArray{};
-        data["status"] = "Disabled";
     }
     if (!data["controls"].isArray())
         data["controls"] = QJsonArray{};
@@ -305,9 +308,7 @@ void Controller::submitIcueCommand(const QString &action, const QJsonObject &arg
 }
 
 QVariantList Controller::icueBrowserRows(QVariantList rows) const {
-    return makeIcueBrowserRows(rows, icueData, icueDirectEnabled(),
-                               icueData["connected"].toBool() && icueClock.isValid() &&
-                                   icueClock.elapsed() < 15000,
+    return makeIcueBrowserRows(rows, icueData, icueDirectEnabled(), icueDirectHealthy(),
                                icueAutomationState(), favourites);
 }
 
@@ -599,8 +600,7 @@ void Controller::localIcueCommand(const QString &action, const QVariantMap &argu
         !((action == "icue_automation" || action == "icue_lighting") ? icueAutomationEnabled()
                                                                      : icueDirectEnabled()))
         error = "Enable the corresponding iCUE submodule first";
-    if (action != "icue_automation" && action != "icue_lighting" && error.isEmpty() &&
-        (!icueData["connected"].toBool() || !icueClock.isValid() || icueClock.elapsed() > 15000))
+    if (action != "icue_automation" && action != "icue_lighting" && error.isEmpty() && !icueDirectHealthy())
         error = "iCUE is not connected";
     if (!error.isEmpty()) {
         emit localIcueFinished(false, error);

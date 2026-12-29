@@ -45,7 +45,7 @@ Item {
                 return;
             }
             stop();
-            row = {};
+            clearRow();
             limitReached = false;
             start();
         } finally {
@@ -71,8 +71,13 @@ Item {
         updates = attempt.updates;
         refresh();
     }
+    function clearRow() {
+        if (row.entity_id || row.available !== undefined || Object.keys(row).length) row = {};
+    }
     function refresh() {
-        row = handle && owner ? owner.state(activeInstallation, activeReference) || ({}) : ({});
+        const next = handle && owner ? owner.state(activeInstallation, activeReference) : null;
+        if (next && (next.entity_id || next.available !== undefined || Object.keys(next).length)) row = next;
+        else clearRow();
     }
     onConfiguredChanged: restart()
     onIdentityChanged: restart()

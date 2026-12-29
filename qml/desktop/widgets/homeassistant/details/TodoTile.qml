@@ -22,7 +22,7 @@ DetailView {
 
     onListStateChanged: if (ready) Qt.callLater(reloadRequested)
     Connections {
-        target: todo.tile?.bridge || null
+        target: todo.updateRequest ? todo.tile?.bridge || null : null
         function onResult(requestId, ok, payload) {
             if (!todo.updateRequest || requestId !== todo.updateRequest) return;
             todo.updateRequest = "";

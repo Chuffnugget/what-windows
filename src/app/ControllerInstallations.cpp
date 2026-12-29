@@ -132,7 +132,11 @@ void Controller::initialiseInstallations() {
     });
     connect(
         &server, &NetworkService::installationTransportFailed, this,
-        [this](const QString &id, const QString &requested, const QString &retained, const QString &message) {
+        [this](const QString &id, const QString &requested, const QString &retained, const QString &message,
+               quint64 attempt) {
+            // A newer attempt can request the same type while this timeout is queued.
+            if (!attempt || server.transportAttempt(id) != attempt)
+                return;
             for (const auto &value : settings.value("connections/installations").toList()) {
                 auto row = value.toMap();
                 if (row["id"] == id && row["type"] == requested) {
@@ -236,6 +240,7 @@ QVariantList Controller::installationConfiguration() const {
         auto row = value.toMap();
         for (const auto *key : {"state", "connected", "status"})
             row.remove(key);
+        row["brokerRevision"] = brokerRevisions.value(row.value("id").toString());
         row["colour"] =
             settings.value("ui/installationColours").toMap().value(row.value("id").toString(), "#59c6f5");
         value = row;
@@ -387,6 +392,7 @@ bool Controller::saveInstallation(const QVariantMap &input, const QString &passw
         return false;
     }
     auto credentials = settings.value(credentialKey(id)).toMap();
+    const bool hadPassword = credentials.contains("password");
     try {
         if (!credentials.contains("token"))
             credentials["token"] = protectSecret(newPairingToken().toLatin1());
@@ -425,6 +431,10 @@ bool Controller::saveInstallation(const QVariantMap &input, const QString &passw
         values[index] = definition.toVariantMap();
     settings.setValue(credentialKey(id), credentials);
     settings.setValue("connections/installations", values);
+    // Another editor can replace an existing password without changing any
+    // public connection field. Invalidate drafts only after a successful save.
+    if (!password.isEmpty() || (hadPassword && !credentials.contains("password")))
+        ++brokerRevisions[id];
     scheduleSettingsFlush();
     applyInstallations();
     log("Home Assistant installation saved: " + definition["name"].toString());
@@ -454,6 +464,7 @@ bool Controller::deleteInstallation(const QString &id) {
     if (settings.value("connections/default_installation").toString() == id)
         settings.remove("connections/default_installation");
     installationStates.remove(id);
+    brokerRevisions.remove(id);
     installationFailure.clear();
     scheduleSettingsFlush();
     applyInstallations();

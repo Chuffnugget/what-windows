@@ -2,6 +2,7 @@
 #include "DesktopArchive.h"
 #include "DesktopLayoutYaml.h"
 #include "app/ConfigurationFile.h"
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -18,7 +19,9 @@ bool readDocument(const QString &path, QVariantMap &result, QString &error)
 {
     QFile file(path);
     QByteArray bytes;
-    const auto failure = ConfigurationFile::readComplete(file, bytes, QByteArray::maxSize());
+    // The global profile selector is loaded during startup on the UI thread.
+    // Check its size before allocation, as for every imported Desktop file.
+    const auto failure = ConfigurationFile::readComplete(file, bytes, DesktopArchive::maximumBytes);
     if (!failure.isEmpty()) {
         error = QStringLiteral("Cannot read %1: %2").arg(path, failure);
         return false;
@@ -59,15 +62,31 @@ bool validProfile(const QVariantMap &document)
         && DesktopArchive::supportedProfileVersion(json);
 }
 
-QString writeLayout(const QString &path, const QVariantMap &document)
+}
+
+QString DesktopSettingsStore::writeProfileLayout(const QString &path, const QVariantMap &document)
 {
     if (!QDir().mkpath(QFileInfo(path).absolutePath()))
         return QStringLiteral("Cannot create directory for %1").arg(path);
     const auto layout = DesktopLayoutYaml::profileDocument(QJsonObject::fromVariantMap(document));
     QString error;
     DesktopLayoutYaml::decodeProfile(layout, error);
-    return error.isEmpty() ? DesktopLayoutYaml::write(path, layout) : error;
-}
+    if (!error.isEmpty()) return error;
+    QByteArray digest;
+    {
+        QMutexLocker lock(&writeQueueMutex_);
+        digest = profileDigests_.value(path);
+    }
+    error = DesktopLayoutYaml::write(path, layout, &digest);
+    if (error.isEmpty()) {
+        recordProfileStamp(path, profileStamp(path), digest);
+    } else {
+        // Recheck on the next switch even if the external editor preserved
+        // the timestamp and size. Never invalidate a queued local draft.
+        QMutexLocker lock(&writeQueueMutex_);
+        if (cleanProfiles_.contains(path)) cleanProfiles_[path] = {-1, 0};
+    }
+    return error;
 }
 
 DesktopSettingsStore::DesktopSettingsStore(QObject *parent, const QString &dataDirectory)
@@ -171,6 +190,9 @@ bool DesktopSettingsStore::save(const QString &key, const QVariant &value)
         reportError(QStringLiteral("Configuration is unreadable. Repair it before saving changes."));
         return false;
     }
+    // An explicit operation must not be overwritten by an earlier navigation,
+    // even if the explicitly requested setting is already selected in memory.
+    if (isGlobalKey(key) && selectorPending_ && !flushPendingWrites()) return false;
     if (key == QStringLiteral("profile.current"))
         return switchCurrentProfile(value.toString());
     if (load(key) == value)
@@ -193,13 +215,30 @@ bool DesktopSettingsStore::save(const QString &key, const QVariant &value)
     return true;
 }
 
+DesktopSettingsStore::ProfileStamp DesktopSettingsStore::profileStamp(const QString &path)
+{
+    const QFileInfo file(path);
+    if (!file.isFile()) return {-1, 0};
+    return {file.size(), file.lastModified().toMSecsSinceEpoch()};
+}
+
+void DesktopSettingsStore::recordProfileStamp(const QString &path, ProfileStamp stamp, const QByteArray &digest)
+{
+    QMutexLocker lock(&writeQueueMutex_);
+    profileDigests_.insert(path, digest);
+    // A newer snapshot may have arrived while this write was committing.
+    if (!queuedDocuments_.contains(path)) cleanProfiles_.insert(path, stamp);
+}
+
 QVariantMap DesktopSettingsStore::loadProfile(const QString &name)
 {
     const auto safe = canonicalProfileName(name);
     if (documents_.contains(safe)) return documents_.value(safe);
     QString error;
     const auto path = profileFilePathForName(safe);
-    auto document = DesktopLayoutYaml::readLocalProfile(path, error).toVariantMap();
+    const auto stamp = profileStamp(path);
+    QByteArray digest;
+    auto document = DesktopLayoutYaml::readLocalProfile(path, error, &digest).toVariantMap();
     if (!error.isEmpty()) {
         reportError(QStringLiteral("Cannot read %1: %2").arg(path, error));
         return {};
@@ -227,6 +266,7 @@ QVariantMap DesktopSettingsStore::loadProfile(const QString &name)
     for (auto it = saved.cbegin(); it != saved.cend(); ++it) settings.insert(it.key(), it.value());
     document.insert(QStringLiteral("settings"), settings);
     documents_.insert(safe, document);
+    recordProfileStamp(path, stamp, digest);
     return document;
 }
 
@@ -245,7 +285,8 @@ bool DesktopSettingsStore::ensureProfile(const QString &name)
         {QStringLiteral("settings"), profileDefaults()},
         {QStringLiteral("widgets"), QVariantList{}}
     };
-    const auto error = writeLayout(profileFilePathForName(safe), document);
+    const auto path = profileFilePathForName(safe);
+    const auto error = writeProfileLayout(path, document);
     if (!error.isEmpty()) { reportError(error); return false; }
     documents_.insert(safe, document);
     return true;
@@ -271,19 +312,18 @@ bool DesktopSettingsStore::storeDocument(const QString &name, const QVariantMap 
     metadata.insert(QStringLiteral("name"), name);
     metadata.insert(QStringLiteral("version"), 1);
     next.insert(QStringLiteral("profile"), metadata);
-    // A rejected import or Save As has no editable board to repair. Commit it
-    // before putting anything in the cache or the autosave retry queue.
-    const bool creating = commitNow && !documents_.contains(name);
-    if (creating) {
+    // A failed explicit save (including refresh of an existing dashboard)
+    // must not publish the rejected document or retry it on the next flush.
+    // Drain older edits first. Only autosaves should outlive a failed write.
+    if (commitNow) {
         if (!flushPendingWrites()) return false;
-        const auto error = writeLayout(path, next);
+        const auto error = writeProfileLayout(path, next);
         if (!error.isEmpty()) { reportError(error); return false; }
     }
     documents_.insert(name, next);
     if (name == currentProfile_) profileMap_ = next.value(QStringLiteral("settings")).toMap();
-    if (creating) return true;
+    if (commitNow) return true;
     pending_.insert(name);
-    if (commitNow) return flushPendingWrites();
     saveTimer_.start();
     return true;
 }
@@ -298,47 +338,102 @@ void DesktopSettingsStore::dispatchPendingWrites()
     saveTimer_.stop();
     const auto names = pending_;
     pending_.clear();
-    for (const auto &name : names) {
-        const auto path = profileFilePathForName(name);
+    for (const auto &name : names)
+        enqueueWrite(profileFilePathForName(name), documents_.value(name));
+}
+
+void DesktopSettingsStore::enqueueWrite(const QString &path, const QVariantMap &document, bool selector)
+{
+    if (selector) selectorPending_ = true;
+    const auto revision = ++writeRevision_;
+    latestWrites_.insert(path, revision);
+    {
+        QMutexLocker lock(&writeQueueMutex_);
+        if (!selector) cleanProfiles_.remove(path);
+        const bool scheduled = queuedDocuments_.contains(path);
+        queuedDocuments_.insert(path, QueuedWrite{document, revision, selector});
+        if (scheduled) return;
+    }
+    const auto errors = writeErrors_;
+    QMetaObject::invokeMethod(writer_, [this, path, errors] {
+        QueuedWrite write;
         {
             QMutexLocker lock(&writeQueueMutex_);
-            const bool scheduled = queuedDocuments_.contains(path);
-            queuedDocuments_.insert(path, documents_.value(name));
-            if (scheduled) continue;
+            write = queuedDocuments_.take(path);
         }
-        const auto errors = writeErrors_;
-        QMetaObject::invokeMethod(writer_, [this, path, errors] {
-            QVariantMap document;
-            {
-                QMutexLocker lock(&writeQueueMutex_);
-                document = queuedDocuments_.take(path);
-            }
-            const auto error = writeLayout(path, document);
-            if (error.isEmpty()) errors->remove(path);
-            else {
-                errors->insert(path, error);
-                QMetaObject::invokeMethod(this, [this, error] { reportError(error); }, Qt::QueuedConnection);
-            }
+        const auto error = write.selector
+            ? writeDocument(path, {{QStringLiteral("settings"), write.document}})
+            : writeProfileLayout(path, write.document);
+        if (error.isEmpty()) {
+            errors->remove(path);
+            return;
+        }
+        errors->insert(path, error);
+        QMetaObject::invokeMethod(this, [this, path, error, failedRevision = write.revision] {
+            if (!flushing_ && latestWrites_.value(path) == failedRevision) reportError(error);
         }, Qt::QueuedConnection);
-    }
+    }, Qt::QueuedConnection);
+}
+
+void DesktopSettingsStore::retryFailedWrites(const QStringList &failedPaths)
+{
+    for (auto it = documents_.cbegin(); it != documents_.cend(); ++it)
+        if (failedPaths.contains(profileFilePathForName(it.key()))) pending_.insert(it.key());
+    dispatchPendingWrites();
+    if (failedPaths.contains(settingsFilePath())) enqueueWrite(settingsFilePath(), globalMap_, true);
+}
+
+bool DesktopSettingsStore::finishFlush(const QHash<QString, QString> &errors)
+{
+    selectorPending_ = errors.contains(settingsFilePath());
+    latestWrites_.clear(); // The barrier already reports every unresolved error.
+    for (const auto &error : errors) reportError(error);
+    return errors.isEmpty();
 }
 
 bool DesktopSettingsStore::flushPendingWrites()
 {
     dispatchPendingWrites();
-    // Retry failed snapshots on an explicit flush even when no setting changed.
-    // The barrier also waits for any earlier asynchronous save before retrying it.
-    QStringList failedPaths;
-    QMetaObject::invokeMethod(writer_, [this, &failedPaths] {
-        failedPaths = writeErrors_->keys();
-    }, Qt::BlockingQueuedConnection);
-    for (auto it = documents_.cbegin(); it != documents_.cend(); ++it)
-        if (failedPaths.contains(profileFilePathForName(it.key()))) pending_.insert(it.key());
+    // Explicit saves and teardown require a synchronous result.
+    QHash<QString, QString> errors;
+    const auto collect = [this, &errors] { errors = *writeErrors_; };
+    QMetaObject::invokeMethod(writer_, collect, Qt::BlockingQueuedConnection);
+    if (!errors.isEmpty()) {
+        retryFailedWrites(errors.keys());
+        QMetaObject::invokeMethod(writer_, collect, Qt::BlockingQueuedConnection);
+    }
+    return finishFlush(errors);
+}
+
+void DesktopSettingsStore::requestFlush()
+{
+    if (flushing_) return;
+    flushing_ = true;
+    awaitQueuedWrites(true);
+}
+
+void DesktopSettingsStore::awaitQueuedWrites(bool retry)
+{
     dispatchPendingWrites();
-    QStringList errors;
-    QMetaObject::invokeMethod(writer_, [this, &errors] { errors = writeErrors_->values(); }, Qt::BlockingQueuedConnection);
-    for (const auto &error : errors) reportError(error);
-    return errors.isEmpty();
+    // Queue behind the serial writer. Destruction still drains that queue before
+    // joining its thread, and Qt drops callbacks addressed to a deleted store.
+    QMetaObject::invokeMethod(writer_, [this, revision = writeRevision_, retry] {
+        QMetaObject::invokeMethod(this, [this, revision, retry, errors = *writeErrors_] {
+            // A late autosave must reach disk before closing or exporting.
+            if (revision != writeRevision_ || !pending_.isEmpty()) {
+                awaitQueuedWrites(true);
+                return;
+            }
+            if (retry && !errors.isEmpty()) {
+                retryFailedWrites(errors.keys());
+                awaitQueuedWrites(false);
+                return;
+            }
+            const bool saved = finishFlush(errors);
+            flushing_ = false;
+            emit flushFinished(saved);
+        }, Qt::QueuedConnection);
+    }, Qt::QueuedConnection);
 }
 
 bool DesktopSettingsStore::saveProfile(const QString &name, const QVariantMap &document)
@@ -354,18 +449,64 @@ bool DesktopSettingsStore::saveGlobal(const QVariantMap &settings)
     return true;
 }
 
-bool DesktopSettingsStore::switchCurrentProfile(const QString &name)
+bool DesktopSettingsStore::selectProfile(const QString &name)
 {
+    if (readOnly_ || !DesktopArchive::validProfileName(name)) {
+        reportError(QStringLiteral("Cannot select this Desktop profile. Check the profile name and configuration."));
+        return false;
+    }
+    return switchCurrentProfile(name, true);
+}
+
+bool DesktopSettingsStore::prepareProfileSwitch(const QString &name, bool navigation)
+{
+    const auto path = profileFilePathForName(name);
+    if (documents_.contains(name)) {
+        if (pending_.contains(name)) return true;
+        ProfileStamp previous;
+        {
+            QMutexLocker lock(&writeQueueMutex_);
+            const auto it = cleanProfiles_.constFind(path);
+            if (it == cleanProfiles_.cend()) return true; // Preserve uncommitted edits.
+            previous = it.value();
+        }
+        // Only inspect a clean cached file on entry. Never do I/O under the queue lock.
+        if (previous.first >= 0 && previous == profileStamp(path)) return true;
+        documents_.remove(name);
+        QMutexLocker lock(&writeQueueMutex_);
+        cleanProfiles_.remove(path);
+        profileDigests_.remove(path);
+    } else if (!navigation) {
+        return ensureProfile(name);
+    }
+    if (!QFileInfo(path).isFile()) {
+        reportError(QStringLiteral("Desktop profile %1 no longer exists.").arg(name));
+        return false;
+    }
+    return !loadProfile(name).isEmpty();
+}
+
+bool DesktopSettingsStore::switchCurrentProfile(const QString &name, bool navigation)
+{
+    if (preparingSwitch_) return false;
     const auto safe = canonicalProfileName(name);
-    if (safe == currentProfile_) return true;
-    if (!ensureProfile(safe)) return false;
+    if (safe == currentProfile_ && currentProfileLoaded_) return true;
+    if (!prepareProfileSwitch(safe, navigation)) return false;
+    switchRejected_ = false;
+    preparingSwitch_ = true;
     emit profileAboutToChange(currentProfile_, safe);
+    preparingSwitch_ = false;
+    if (switchRejected_) return false;
     dispatchPendingWrites();
     auto nextGlobal = globalMap_;
     nextGlobal.insert(QStringLiteral("profile.current"), safe);
-    if (!saveGlobal(nextGlobal)) return false;
+    if (navigation) {
+        globalMap_ = nextGlobal;
+        enqueueWrite(settingsFilePath(), nextGlobal, true);
+    } else if (!saveGlobal(nextGlobal)) return false;
     const auto previous = profileMap_;
     currentProfile_ = safe;
+    currentProfileLoaded_ = true;
     profileMap_ = documents_.value(safe).value(QStringLiteral("settings")).toMap();
     QSet<QString> keys;
     for (auto it = previous.cbegin(); it != previous.cend(); ++it) keys.insert(it.key());
@@ -398,7 +539,7 @@ bool DesktopSettingsStore::deleteProfile(const QString &name)
     QString fallback = globalMap_.value(QStringLiteral("profile.default"), QStringLiteral("default")).toString();
     if (fallback == safe) fallback = QStringLiteral("default");
     if (!ensureProfile(fallback)) return false;
-    if (currentProfile_ == safe && !switchCurrentProfile(fallback)) return false;
+    if (currentProfile_ == safe && !save(QStringLiteral("profile.current"), fallback)) return false;
     if (globalMap_.value(QStringLiteral("profile.default")).toString() == safe
         && !save(QStringLiteral("profile.default"), fallback)) return false;
     // Drain writes before removal so an outgoing autosave cannot recreate this file.
@@ -407,6 +548,9 @@ bool DesktopSettingsStore::deleteProfile(const QString &name)
     if (!file.remove()) { reportError(QStringLiteral("Cannot delete %1: %2").arg(safe, file.errorString())); return false; }
     documents_.remove(safe);
     pending_.remove(safe);
+    QMutexLocker lock(&writeQueueMutex_);
+    cleanProfiles_.remove(file.fileName());
+    profileDigests_.remove(file.fileName());
     return true;
 }
 
@@ -427,6 +571,7 @@ void DesktopSettingsStore::loadSettingsFromDisk()
     currentProfile_ = canonicalProfileName(saved.value(QStringLiteral("profile.current"), defaultName).toString());
     globalMap_ = {{QStringLiteral("profile.default"), defaultName}, {QStringLiteral("profile.current"), currentProfile_}};
     if (!ensureProfile(currentProfile_)) return;
+    currentProfileLoaded_ = true;
     profileMap_ = documents_.value(currentProfile_).value(QStringLiteral("settings")).toMap();
     if (!QFile::exists(settingsFilePath())) saveGlobal(globalMap_);
 }

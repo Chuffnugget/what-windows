@@ -43,12 +43,14 @@ include the other files in the profile directory, such as its TLS identity.
 
 Open **Settings > Configuration backup** to export a `.yaml` file or import one. Imports are previewed before you confirm them. Large previews are limited to 64 KiB and explicitly ask you to review the full file in a text editor. Nothing is uploaded.
 
-1. Choose **Export configuration** and save the file somewhere private.
-2. To restore, choose **Import configuration** and review the listed values.
-3. Tick **Also restore module, collection, sharing and control permissions** only if you want those settings and shared sensor selections restored too. Otherwise your existing permissions and sharing selections stay unchanged.
+1. Choose **Export configuration** and save the file somewhere private. WHAT protects its active settings, pending import, rollback files, identity and Desktop layouts from export. Choose a separate folder for your backups.
+2. To restore, choose **Import configuration**. The preview shows what WHAT will queue with the current checkbox selection. It omits comments, retired settings, legacy certificate paths and local document links. It adds any default sensor sharing policies needed by older backups.
+3. Tick **Also Restore Modules, Permissions, Shared Sensors and Connections** to include those settings. Review the updated preview before continuing. Leave it unticked to preserve your modules, permissions, shared sensors, LAN port, broker and remote connection settings. A matching default home can still be selected. If the file contains only settings that need consent, the import button stays disabled until you tick the box.
 4. Choose **Import on next start**, then quit WHAT from its tray menu and reopen it. Closing the window only hides it and does not apply the import. Settings listed in the import replace their saved values; other settings remain unchanged.
 
-Only one import can be queued; confirming another replaces it. The file is validated before it is queued and again before applying. Invalid imports leave the current settings unchanged and report the reason in the activity log.
+Only one import can be queued. Confirming another replaces it. Use **Settings > Configuration backup > Cancel Pending Import** to remove a queued copy without changing the original file or your current settings. A busy backup operation must finish before you can cancel.
+
+WHAT validates the file before queuing and again before applying it. The result appears under Configuration backup on the next start. Invalid or locked requests leave the current settings unchanged. Close any program holding the file and restart WHAT to retry, or cancel the pending import. A successful import leaves the queue before the settings change, so the same request cannot silently replace the rollback copy on a later start.
 
 ## What is included
 
@@ -78,7 +80,9 @@ Imported Home Assistant installations start disabled. For each imported MQTT ins
 
 When editing an installation locally, changing the broker hostname, port, TLS setting or username clears the previous account’s saved MQTT password. You can enter the replacement password in the same edit.
 
-The YAML is not encrypted. It contains addresses, usernames and sensor names, so review it before sharing. Before applying an import, WHAT saves `settings.yaml.before-import` beside the current settings. That rollback copy contains the original local profile settings, including Windows-protected credential blobs, and must remain private. For rollback, quit WHAT, remove any pending `settings.yaml.import.yaml`, and restore the backup as `settings.yaml` on the same Windows account. Keep a separate copy before replacing either file.
+The YAML is **unencrypted**. Keep it private. It can contain addresses, usernames, sensor names and the complete content of your Desktop dashboards, including URLs, notes and action parameters you pasted. Review these before sharing a file.
+
+Before applying an import, WHAT saves `settings.yaml.before-import` beside the current settings. That rollback copy contains the original local profile settings, including Windows-protected credential blobs, and must remain private. For rollback, quit WHAT, remove any pending `settings.yaml.import.yaml`, and restore the backup as `settings.yaml` on the same Windows account. Keep a separate copy before replacing either file.
 
 ## File format
 

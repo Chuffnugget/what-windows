@@ -6,9 +6,10 @@ bool Controller::coretempHealthy() const {
 }
 
 void Controller::pollCoreTemp() {
-    if (testMode || !moduleEnabled("coretemp") || coretempJob.isRunning())
+    if (testMode || windowsSuspended || !moduleEnabled("coretemp") || coretempJob.isRunning())
         return;
     const auto generation = coretempGeneration;
+    coretempJobGeneration = generation;
     coretempJob.submit([] { return CoreTemp::read(); },
                        [this, generation, started = sampleStart()](QJsonObject data) {
                            if (generation == coretempGeneration && moduleEnabled("coretemp"))

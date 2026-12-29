@@ -62,12 +62,15 @@ Item {
         }
     }
     readonly property string bodyPath: {
+        if (definition.body === "details/HistoryTile.qml" && widgetSettings.graph)
+            return "details/GraphView.qml";
         if (automaticLight) return "controls/LightTile.qml";
         if (definition.kind === "HaLight") return "controls/DeviceTile.qml";
         if (controlledFieldChanged) return "controls/ButtonTile.qml";
         if (!automaticEntity) return definition.body || "";
         if (!displayRow.entity_id) return "";
-        if (entityCapabilities.length) return "controls/EntityControls.qml";
+        if (entityCapabilities.length || (inCard && displayRow.domain === "cover"
+                && widgetSettings.presentation?._whatBlind === true)) return "controls/EntityControls.qml";
         return detailBody ? "" : "readings/EntityStateTile.qml";
     }
     readonly property var lightActions: automaticLight && actionRow.domain === "light"
@@ -335,7 +338,7 @@ Item {
         actionFailed = false; actionFeedback = tracking ? "" : qsTr("Sending…");
     }
     Connections {
-        target: tile.bridge
+        target: tile.pending ? tile.bridge : null
         function onResult(requestId, ok, payload) {
             if (!tile.pending || requestId !== tile.pending) return;
             const tracked = confirmations.finish(requestId, ok);
@@ -423,6 +426,7 @@ Item {
         }
         Loader {
             objectName: "desktopEntityDetail"
+            asynchronous: tile.inCard && !!tile.board?.isDashboard && tile.automaticEntity
             Layout.fillWidth: true
             Layout.fillHeight: true
             active: !!tile.detailBody && !tile.reviewing && tile.renderedContext === tile.controlContext
@@ -433,6 +437,9 @@ Item {
         Loader {
             id: bodyLoader
             objectName: "desktopEntityBody"
+            // A HA snapshot can resolve a whole column of automatic controls
+            // together. Incubate them without blocking a moving dashboard.
+            asynchronous: tile.inCard && !!tile.board?.isDashboard && tile.automaticEntity
             Layout.fillWidth: true
             Layout.fillHeight: !tile.compactBody || tile.glanceBody
             Layout.minimumHeight: 0

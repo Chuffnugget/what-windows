@@ -110,12 +110,15 @@ Rectangle {
     MenuMotion {
         objectName: "panelMotion"
         targetItem: panelContent
+        slidingDrawer: true
         reveal: panel.reveal
         intensity: 2.8
         phasePower: 3
     }
     ColumnLayout {
         id: panelContent
+        layer.sourceRect: layer.enabled && GraphicsInfo.api === GraphicsInfo.Software
+            ? Theme.softwareSourceRect(panelContent, Window.window?.devicePixelRatio) : Qt.rect(0, 0, 0, 0)
         anchors.fill: parent
         anchors.margins: 16
         spacing: 16

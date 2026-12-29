@@ -26,6 +26,7 @@ class SensorTrayManager : public QObject {
     Q_PROPERTY(QObject *appIcons READ appIcons CONSTANT)
     Q_PROPERTY(QAbstractItemModel *pickerModel READ pickerModel CONSTANT)
     Q_PROPERTY(bool pickerBusy READ pickerBusy NOTIFY pickerChanged)
+    Q_PROPERTY(QString pickerError MEMBER pickerError NOTIFY pickerChanged)
     Q_PROPERTY(QVariantMap pickerPreviews MEMBER pickerPreviews NOTIFY pickerPreviewsChanged)
     Q_PROPERTY(bool trayAvailable READ trayAvailable CONSTANT)
 public:
@@ -123,7 +124,7 @@ signals:
     void configurationChanged();
     void valuesChanged();
     void pickerChanged();
-    void openRequested();
+    void openRequested(bool appIcon);
 
 private:
     bool desktopEnabled_ = false;
@@ -133,6 +134,7 @@ private:
     BrowserModel pickerModelData;
     BackgroundWorker pickerJob{"Icon sensor picker"};
     QString pickerQuery;
+    QString pickerError;
     QVariantMap pickerCollapsed;
     quint64 pickerGeneration = 0;
     bool pickerActive = false, pickerPending = false, readingsComplete = false;
@@ -151,7 +153,9 @@ private:
     QHash<QString, QVariantMap> readings;
     QHash<QString, QVariantMap> choices;
     const QHash<QString, QVariantMap> &availableChoices() const {
-        return pickerActive && readingsComplete ? choices : readings;
+        // A partial icon sample may still contain disabled or retired rows.
+        // During a picker refresh, choices stays empty until the full index arrives.
+        return pickerActive ? choices : readings;
     }
     QVariantMap displayValues;
     QHash<QString, NativeSensorIcon *> icons;

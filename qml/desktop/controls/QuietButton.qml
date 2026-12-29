@@ -36,6 +36,8 @@ Button {
             anchors.fill: parent
             visible: !parent.hasGlyph
             text: quiet.text
+            elide: Text.ElideRight
+            maximumLineCount: 1
             color: !quiet.enabled ? Theme.muted : quiet.checked || quiet.hovered ? Theme.accent : Theme.secondary
             font.pixelSize: quiet.compact ? Theme.fontCaption : Theme.fontBody
             font.weight: Font.DemiBold

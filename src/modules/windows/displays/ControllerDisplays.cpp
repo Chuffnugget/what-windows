@@ -196,7 +196,7 @@ void Controller::setDisplayControl(bool enabled) {
 }
 
 void Controller::pollDisplays() {
-    if (!displaysEnabled() || displayJob.isRunning() || displayCommandQueued ||
+    if (windowsSuspended || !displaysEnabled() || displayJob.isRunning() || displayCommandQueued ||
         (displaySchedule.isValid() && displaySchedule.elapsed() < 10000))
         return;
     displaySchedule.restart();

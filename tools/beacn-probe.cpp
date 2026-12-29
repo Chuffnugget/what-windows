@@ -4,30 +4,64 @@
 // --inspect checks a file without opening the driver.
 #include "modules/beacn/BeacnModule.h"
 #include "modules/beacn/InstalledFiles.h"
+#include "modules/beacn/BeacnAudio.h"
 #include <QCoreApplication>
 #include <QTimer>
 #include <QJsonDocument>
 #include <QFile>
+#include <QFileInfo>
+#include <QSaveFile>
 #include <QJsonArray>
+#include <cstdio>
 
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     app.setOrganizationName("WHAT");
     app.setApplicationName("WHAT BEACN probe");
-    const auto save = [&](const QVariantMap &state) {
-        if (app.arguments().size() > 1) {
-            QFile file(app.arguments()[1]);
-            if (file.open(QIODevice::WriteOnly))
-                file.write(QJsonDocument::fromVariant(state).toJson());
+    const auto arguments = app.arguments();
+    const auto output = arguments.value(1).startsWith("--") ? QString{} : arguments.value(1);
+    const auto save = [&](const QVariantMap &state, int result) {
+        const auto bytes = QJsonDocument::fromVariant(state).toJson();
+        if (output.isEmpty()) {
+            QFile stream;
+            if (stream.open(stdout, QIODevice::WriteOnly) && stream.write(bytes) == bytes.size() && stream.flush())
+                return result;
+        } else {
+            QSaveFile file(output);
+            if (file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit())
+                return result;
         }
+        qWarning("Could not write the BEACN probe report.");
+        return 5;
     };
-    const int inspect = app.arguments().indexOf("--inspect");
+    const int inspect = arguments.indexOf("--inspect");
     if (inspect >= 0) {
-        if (inspect + 1 >= app.arguments().size())
+        const auto exe = arguments.value(inspect + 1);
+        const auto driver = arguments.value(inspect + 2);
+        if (exe.isEmpty() || exe.startsWith("--") || driver.startsWith("--") ||
+            (!output.isEmpty() && (QFileInfo(output) == QFileInfo(exe) ||
+                                   (!driver.isEmpty() && QFileInfo(output) == QFileInfo(driver)))))
             return 1;
-        const auto state = discoverInstalledFiles(app.arguments()[inspect + 1], {}, false);
-        save(state);
-        return state.value("appValid").toBool() ? 0 : 2;
+        const auto state = discoverInstalledFiles(exe, driver, false);
+        const bool supported = (state.value("appValid").toBool() || state.value("audioMode").toBool())
+            && (driver.isEmpty() || state.value("driverValid").toBool());
+        return save(state, supported ? 0 : 2);
+    }
+    if (arguments.contains("--audio-check")) {
+        QVariantMap state;
+        const auto profile = BeacnAudio::currentProfile();
+        const auto endpoints = BeacnAudio::endpoints();
+        const auto defaults = BeacnAudio::windowsDefaults();
+        BeacnAudio::addToSnapshot(state, endpoints, profile, defaults);
+        QStringList names;
+        for (const auto &entry : endpoints)
+            names << entry.toMap().value("name").toString();
+        return save({{"status", state.value("status")}, {"endpoints", names},
+                     {"controls", state.value("controls").toList().size()},
+                     {"profileChannels", profile.value("channels").toList().size()},
+                     {"observedDefaults", defaults.size() - defaults.count(QString())},
+                     {"listeningDevice", profile.contains("listeningA")}},
+                    state.value("ready").toBool() ? 0 : 2);
     }
     BeacnModule module;
     int ticks = 0;
@@ -41,13 +75,13 @@ int main(int argc, char **argv) {
         maxMainThreadGap = qMax(maxMainThreadGap, heartbeatClock.restart());
     });
     heartbeat.start();
-    const bool volumeCheck = app.arguments().contains("--volume-check");
-    const bool volumeRoundtrip = app.arguments().contains("--volume-roundtrip");
+    const bool volumeCheck = arguments.contains("--volume-check");
+    const bool volumeRoundtrip = arguments.contains("--volume-roundtrip");
     const bool volumeOnly = volumeCheck || volumeRoundtrip;
-    const bool roundtrip = volumeOnly || app.arguments().contains("--roundtrip");
-    const int samplesAt = app.arguments().indexOf("--samples");
-    const int samples = samplesAt >= 0 && samplesAt + 1 < app.arguments().size()
-                            ? qBound(1, app.arguments()[samplesAt + 1].toInt(), 20) : 1;
+    const bool roundtrip = volumeOnly || arguments.contains("--roundtrip");
+    const int samplesAt = arguments.indexOf("--samples");
+    const int samples = samplesAt >= 0 && samplesAt + 1 < arguments.size()
+                            ? qBound(1, arguments[samplesAt + 1].toInt(), 20) : 1;
     int discoverySnapshots = 0;
     QVariantMap latest;
     QList<QJsonObject> commands;
@@ -55,15 +89,20 @@ int main(int argc, char **argv) {
     auto epoch = std::make_shared<std::atomic_uint64_t>(0);
     bool started = false;
     bool success = true;
+    QTimer timeout;
+    timeout.setSingleShot(true);
+    timeout.setInterval(60000);
     std::function<void()> next;
     next = [&] {
         if (commands.isEmpty()) {
             latest["roundtrip"] = results.toVariantList();
             latest["roundtrip_passed"] = success;
-            save(latest);
-            app.exit(success ? 0 : 4);
+            app.exit(save(latest, success ? 0 : 4));
             return;
         }
+        // Each command has its own deadline. A long series of samples must
+        // never use up the time needed to restore the original value.
+        timeout.start();
         const auto command = commands.takeFirst();
         QElapsedTimer latency;
         latency.start();
@@ -103,9 +142,8 @@ int main(int argc, char **argv) {
         if (started || !state.value("ready").toBool())
             return; // Initial native discovery runs independently of the command worker.
         started = true;
-        if (!roundtrip || !state.value("ready").toBool()) {
-            save(state);
-            app.exit(state.value("ready").toBool() ? 0 : 2);
+        if (!roundtrip) {
+            app.exit(save(state, 0));
             return;
         }
         for (const auto &item : state["controls"].toList()) {
@@ -126,12 +164,14 @@ int main(int argc, char **argv) {
             }
         }
         success = commands.size() == (volumeOnly ? samples * (volumeCheck ? 1 : 2) : 6);
+        if (!success)
+            commands.clear(); // Do not change a subset when the full check is unavailable.
         QTimer::singleShot(0, &app, next);
     });
-    QTimer::singleShot(60000, &app, [&] {
-        save(latest);
-        app.exit(3);
+    QObject::connect(&timeout, &QTimer::timeout, &app, [&] {
+        app.exit(save(latest, 3));
     });
+    timeout.start();
     module.configure(true, {}, {});
     return app.exec();
 }

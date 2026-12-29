@@ -5,6 +5,7 @@
 #include "WirePeer.h"
 #include "MqttBridge.h"
 #include "NetworkServiceCamera.h"
+#include "NetworkServiceDashboard.h"
 #include <QThread>
 #include <QWebSocketServer>
 #include <QWebSocket>
@@ -48,7 +49,9 @@ public:
     explicit NetworkWorker(QObject *parent = nullptr) : QObject(parent) {}
     void sendDesktopRequest(QString installation, QString route, QJsonObject request);
     void setInstallations(QJsonArray definitions,
-                         QHash<QString, std::shared_ptr<std::atomic_bool>> guards);
+                          QHash<QString, std::shared_ptr<std::atomic_bool>> guards,
+                          const QHash<QString, std::shared_ptr<std::atomic_bool>> &desktopGuards = {},
+                          const QHash<QString, quint64> &attempts = {});
     std::shared_ptr<NetworkControl> control = std::make_shared<NetworkControl>();
     quint64 appliedGeneration = 0;
     quint64 appliedIdentity = 0;
@@ -74,7 +77,7 @@ signals:
     void installationState(QString id, QVariantMap state);
     void desktopRoute(QString installation, QString route);
     void desktopMessage(QString installation, QString route, QVariantMap message);
-    void installationTransportFailed(QString id, QString requested, QString retained, QString message);
+    void installationTransportFailed(QString id, QString requested, QString retained, QString message, quint64 attempt);
     void listenFinished(quint64 request, bool ok, quint16 port, QString error);
     void clientCount(int count, quint64 total);
     void reconnectionsChanged(quint64 total);
@@ -100,6 +103,7 @@ private:
     QString activeInstallationTransport;
     QString directHost;
     QString transportRevision;
+    quint64 transportAttempt = 0;
     QTimer *transportDeadline = nullptr;
     QSet<WirePeer *> transportPeers;
     QSet<WirePeer *> desktopPeers;
@@ -110,6 +114,8 @@ private:
     QHash<QString, QDeadlineTimer> desktopPending;
     bool desktopCameraStreaming = false;
     QHash<QString, DesktopCameraFlow> desktopCameras;
+    bool desktopDashboardImport = false;
+    DesktopDashboardRead desktopDashboard;
     void changeDesktopPeer(WirePeer *peer);
     bool receiveDesktopMessage(WirePeer *peer, const QJsonObject &message);
     void applyInstallationOptions(QJsonObject options);
@@ -119,6 +125,7 @@ private:
     bool isActiveInstallationPeer(WirePeer *peer) const;
     QJsonObject installationConnectionConfig(WirePeer *peer) const;
     std::shared_ptr<std::atomic_bool> installationAlive;
+    std::shared_ptr<std::atomic_bool> desktopAlive;
     QHash<QString, NetworkWorker *> installations;
     QHash<QString, QVariantMap> installationStates;
     QVariantMap aggregateState;
@@ -155,6 +162,8 @@ private:
     QStringList lookupKeys;
     MqttBridge *mqtt = nullptr;
     QJsonObject mqttOptions;
+    QWebSocket *prepareRemoteSocket();
+    void retireRemoteSocket();
     QWebSocket *outbound = nullptr;
     QTimer *remoteRetry = nullptr;
     QString remoteUrl;
@@ -217,6 +226,7 @@ public:
     void sendDesktopRequest(QString installation, QString route, QJsonObject request);
     QString installationForSession(const QString &session) const;
     QString verifiedTransport(const QString &id) const;
+    quint64 transportAttempt(const QString &id) const { return transportAttempts.value(id); }
     std::shared_ptr<std::atomic_bool> installationLease(const QString &session) const;
 
     bool isListening() const {
@@ -249,7 +259,7 @@ signals:
     void installationState(QString id, QVariantMap state);
     void desktopRoute(QString installation, QString route);
     void desktopMessage(QString installation, QString route, QVariantMap message);
-    void installationTransportFailed(QString id, QString requested, QString retained, QString message);
+    void installationTransportFailed(QString id, QString requested, QString retained, QString message, quint64 attempt);
     void listenFinished(quint64 request, bool ok, quint16 port, QString error);
     void clientCount(int count, quint64 total);
     void reconnectionsChanged(quint64 total);
@@ -278,5 +288,9 @@ private:
     bool statsPending = false;
     QHash<QString, QJsonObject> installationDefinitions;
     QHash<QString, std::shared_ptr<std::atomic_bool>> installationGuards;
+    QHash<QString, std::shared_ptr<std::atomic_bool>> desktopGuards;
+    QHash<QString, QByteArray> transportSettings;
+    QHash<QString, quint64> transportAttempts;
+    quint64 lastTransportAttempt = 0;
     QString error;
 };

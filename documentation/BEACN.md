@@ -4,6 +4,52 @@ Enable Modules > BEACN in WHAT. Keep the official BEACN app running. Enable
 Home Assistant control separately when you want remote commands. Cloud state
 and control are disabled unless explicitly enabled. The module defaults off.
 
+## Windows app 1.4.5.1
+
+WHAT recognises the signed Windows **1.4.5.1** build and the unified
+**6.16.0.0** x64 driver. This version uses the Windows audio interface and
+the [Live Profile format](https://support.beacn.com/en-US/beacn-app---windows---current-release-6541169).
+After updating BEACN, choose **Reconnect** in WHAT.
+
+- **Windows audio controls** in Sensors change the Windows endpoint's
+  master volume or mute. The module checks the audio adapter, endpoint
+  identity and permission before sending a command, then checks readback.
+  Changing the default device cannot redirect a command. Internal relay
+  and clock endpoints are excluded.
+- **Windows playback** and **Windows recording** show levels for supported
+  active endpoints, including Game, Chat, Browser, Music, System, Aux,
+  Audience Mix, Voice Chat Mic and up to three VOD tracks. The actual list
+  depends on the connected hardware and installed driver.
+- **Observed Windows defaults** keeps the same four read-only sensors for
+  recording, playback and the corresponding communications devices. Select
+  each one individually to share its device name.
+- **Saved Live Profile** shows the last saved mixer, Listening Device A/B
+  and channel readings including linked faders and VOD mute states.
+  WHAT follows BEACN's last-loaded profile, ignores the separate backup
+  snapshot and never writes to a profile. A save may lag a knob adjustment.
+  A missing, incomplete or ambiguous profile makes these readings
+  unavailable until the next successful read.
+  Profile readings can remain available after the app closes. Select
+  individual sensors to share them.
+
+Windows master levels and in-app Personal/Audience faders are different
+controls. This version uses distinct IDs so old automations cannot change
+the wrong level. The app-specific faders, knob pages, profile switching,
+routing and lighting controls require the compatible native interface
+described below. Select a Windows audio control explicitly to use it.
+
+The driver supplies the sample rate independently. If the driver is missing
+or cannot report that rate, the module shows the issue alongside the Windows
+audio status. Active endpoints can still be controlled.
+
+The read-only check `beacn_probe report.json --audio-check` lists supported
+endpoint names, control counts, the number of Windows defaults found and
+the saved channel count without changing Windows audio, loading the BEACN
+app or opening its driver API. Omit `report.json` to print the report to
+standard output. Exit code 5 indicates that the report could not be written.
+
+## Native mixer on Windows app 1.4.2.25
+
 Native app controls target BEACN 1.4.2.25 with the 6.16.0.0 x64 driver (API 5.16).
 The module shows the detected app and driver versions, including unsupported
 installations. This replaces the older 1.4.2.19 native bridge; its object and
@@ -30,7 +76,8 @@ remain independent of automatic reset; observed Windows defaults are separate.
 
 Connection checks, readings and commands run on a worker thread. WHAT checks
 the connection and permissions again before applying a command. A busy module
-rejects additional commands. Failed reads reconnect after three seconds. Commands
+rejects additional commands. Failed driver reads trigger a retry after three
+seconds. Repeated failures increase the delay up to one minute. Commands
 are not automatically repeated; check BEACN after an uncertain result before
 using Reconnect.
 
@@ -61,7 +108,7 @@ Snapshots older than 15 seconds become unavailable; a fresh readback restores th
 Modules > BEACN contains connection status, editable application and driver paths,
 Browse, Auto-detect and Reconnect, permissions and logging information. Discovery
 fills the path fields automatically. Manual edits are verified before connecting.
-The cyan Connected badge means live BEACN app controls are ready; amber means
+The Connected badge means controls for the detected mode are ready. Amber means
 discovering or unavailable, and grey means disabled. All module headers use text
 and colour together for connection status.
 

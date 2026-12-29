@@ -58,12 +58,13 @@ not enable disabled modules or refresh their cached inventory.
 
 Sensor values, command input and output, notification content and arbitrary
 settings are excluded. Only approved numeric and boolean settings are included.
-Known pairing secrets, PC identity, account names and profile paths are redacted.
-Common URLs, IP addresses, email addresses, UUIDs and serial-like codes are masked.
+The report masks known pairing secrets, PC identity, configured broker accounts
+and hosts, profile paths and common credential fields. It also masks common URLs,
+IP addresses, email addresses, UUIDs and serial-like codes.
 
 Custom labels can contain personal text that the redaction rules do not recognise.
-Review the report before sharing it. The live diagnostics view and terminal output
-contain more detail; use the prepared report for bug reports.
+Review the report before sharing it. The live views, their copy and save buttons,
+and terminal output can expose private details. Use the prepared report for bug reports.
 
 ## HWiNFO connection problems
 
@@ -112,9 +113,13 @@ contains these files:
 | `crash-*.txt` | Native exception code, faulting module, stack addresses, build version, process and thread. Startup cleanup retains recent reports. |
 | `crash-*.dmp` | Optional memory dumps. Disabled by default and controlled separately from logging. |
 
-Logging settings apply to running helpers through internal policy files. Change
-the settings through WHAT's controls. Turning logging off stops new records and
-keeps existing files. Nothing is uploaded automatically.
+Logging settings apply to running helpers through policy files that WHAT keeps
+open for the session. WHAT checks for leftover files at startup. If a change
+fails, check the warning under **Logging and Crash Reports** and the folder
+permissions. Turning logging off stops new records, clears permission to save
+memory dumps and keeps existing logs. After turning logging back on, enable
+dumps separately on the PC if needed. Home Assistant cannot enable dumps.
+Nothing is uploaded automatically.
 
 Activity writes and session disk flushes run on background workers. Session writes
 are ordered and limited to 256 KiB, including queued data. Shutdown gives accepted

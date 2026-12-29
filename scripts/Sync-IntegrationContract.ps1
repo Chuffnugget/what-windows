@@ -8,6 +8,7 @@ $files = @(
     'custom_components/what/api.py',
     'custom_components/what/const.py',
     'custom_components/what/coordinator.py',
+    'custom_components/what/reading_platform.py',
     'custom_components/what/connection_health.py',
     'custom_components/what/connection_info.py',
     'custom_components/what/device_groups.py',
@@ -26,6 +27,7 @@ $files = @(
     'tests/test_protocol.py',
     'tests/test_remote.py',
     'tests/test_mqtt_transport.py',
+    'tests/test_transport_resilience.py',
     'tests/test_multiple_installations.py',
     'tests/test_live_app.py'
 )

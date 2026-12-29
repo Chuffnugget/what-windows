@@ -1,6 +1,7 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Layouts
+import WHAT.Desktop
 import "../controls"
 import "LovelaceLayout.js" as Engine
 import "Editor.js" as Editor
@@ -22,7 +23,7 @@ Item {
     signal editCard(var path)
     signal pageRequested(int index, bool animate)
 
-    readonly property var homes: board?.homes || []
+    readonly property var homes: board?.homes || (typeof backendManager !== "undefined" ? backendManager?.homeAssistant?.installations : null) || []
     readonly property int homeIndex: installationId ? homes.findIndex(site => site.id === installationId) : -1
     readonly property var views: expandedViews ? Engine.array(expandedViews)
         : (document?.decluttering_templates || document?.streamline_templates)
@@ -146,6 +147,7 @@ Item {
     }
     function select(index, returning = false, source = viewIndex) {
         if (!permitted(index)) return false;
+        if (index !== viewIndex && board?.pageChangeStarted) board.pageChangeStarted();
         const animate = !linkedView && tabVisible(index);
         if (tabVisible(index)) history = [];
         else if (!returning && permitted(source) && index !== source)
@@ -300,8 +302,8 @@ Item {
                     readonly property real topInset: layout.y + surface.y + (dashboard.parent?.y ?? 0)
                     readonly property real gap: Math.max(320, Math.round(width * 0.22))
                     readonly property real stride: width + gap
-                    readonly property real viewLeft: -world.x / world.scale
-                    readonly property real viewRight: viewLeft + width / world.scale
+                    readonly property real viewLeft: world.viewportRect.x
+                    readonly property real viewRight: viewLeft + world.viewportRect.width
                     readonly property int nearest: Math.max(0, Math.min(dashboard.pageIndexes.length - 1,
                         Math.floor((viewLeft + (width / world.scale + gap) / 2) / stride)))
                     readonly property bool currentInFull: dashboard.currentPage >= 0
@@ -323,11 +325,20 @@ Item {
 
                     function showPage(index, animate) {
                         if (!camera) return;
-                        const x = Math.max(0, dashboard.pageIndexes.indexOf(index)) * stride;
+                        const page = dashboard.pageIndexes.indexOf(index);
+                        const x = Math.max(0, page) * stride;
                         // Do not instantiate every intermediate dashboard on long jumps.
                         if (!animate || camera.zoom !== baseZoom || Math.abs(x - viewLeft) > stride * 1.5) {
                             camera.applyDefaultView(x);
                             return;
+                        }
+                        // A click can arrive before the neighbour timer has run.
+                        // Start its asynchronous load while it is still across the gap.
+                        if (world.canPrepare && page >= 0) {
+                            if (page === world.visibleRange.x - 1)
+                                world.warmRange = Qt.point(page, world.warmRange.y);
+                            else if (page === world.visibleRange.y + 1)
+                                world.warmRange = Qt.point(world.warmRange.x, page);
                         }
                         camera.centerOnWorldPoint(x + camera.width / (2 * baseZoom),
                             camera.height / (2 * baseZoom), {panDurationMs: 360});
@@ -364,17 +375,39 @@ Item {
                         width: frame.width
                         height: childrenRect.height
                         transformOrigin: Item.TopLeft
-                        scale: frame.camera?.zoom ?? 1
                         // Use the shader's origin so Ctrl+wheel anchors the pointer
                         // everywhere, including on pages to the right of the first.
-                        x: frame.leftInset * (scale / frame.baseZoom - 1) - (frame.camera?.offsetX ?? 0)
-                        y: frame.topInset * (scale / frame.baseZoom - 1) - (frame.camera?.offsetY ?? 0)
+                        readonly property rect cameraRect: {
+                            const z = frame.camera?.zoom ?? 1;
+                            const inset = z / frame.baseZoom - 1;
+                            return Qt.rect(((frame.camera?.offsetX ?? 0) - frame.leftInset * inset) / z,
+                                           ((frame.camera?.offsetY ?? 0) - frame.topInset * inset) / z,
+                                           frame.width / z, frame.height / z);
+                        }
+                        property rect viewportRect
+                        readonly property bool animating: !!frame.camera?.viewAnimating
+                        // Apply scale and both offsets once, after the animation step.
+                        // Each intermediate transform otherwise traverses every card
+                        // and can briefly start and stop the same entity subscriptions.
+                        function applyCamera() {
+                            const view = cameraRect;
+                            scale = frame.camera?.zoom ?? 1;
+                            x = -view.x * scale;
+                            y = -view.y * scale;
+                            viewportRect = view;
+                        }
+                        onCameraRectChanged: if (!animating) applyCamera()
+                        onAnimatingChanged: if (!animating) applyCamera()
+                        Connections {
+                            target: world.animating ? frame.camera?.window ?? null : null
+                            function onAfterAnimating() { world.applyCamera(); }
+                        }
                         // Publish both bounds together. On a long jump to the left,
                         // a new start paired with the old end would load every page
                         // between them, even though the camera never went there.
                         readonly property point visibleRange: {
-                            const start = frame.viewLeft;
-                            const end = start + frame.width / scale;
+                            const start = viewportRect.x;
+                            const end = start + viewportRect.width;
                             return Qt.point(Math.floor((start + frame.gap) / frame.stride),
                                             Math.ceil(end / frame.stride) - 1);
                         }
@@ -383,18 +416,39 @@ Item {
                         property point warmRange: Qt.point(0, -1)
                         readonly property bool canPrepare: visible && !!frame.camera?.window?.visible
                             && frame.camera.window.visibility !== Window.Minimized && !frame.camera.exiting
-                        onVisibleRangeChanged: if (canPrepare) warmPages.restart()
+                        readonly property bool settled: canPrepare && !frame.camera.viewAnimating
+                        function scheduleNeighbours() {
+                            if (settled && (warmRange.x !== visibleRange.x - 1 || warmRange.y !== visibleRange.y + 1))
+                                warmPages.restart();
+                            else warmPages.stop();
+                        }
+                        function rememberVisiblePages() {
+                            if (!canPrepare) return;
+                            // A user can leave a page before the idle timer fires.
+                            // Keep pages already seen within one stride, even on
+                            // consecutive gestures. Never bridge a long jump.
+                            const first = visibleRange.x;
+                            const last = visibleRange.y;
+                            const left = warmRange.x < first && warmRange.y >= first - 1;
+                            const right = warmRange.y > last && warmRange.x <= last + 1;
+                            warmRange = Qt.point(first - (left ? 1 : 0), last + (right ? 1 : 0));
+                            scheduleNeighbours();
+                        }
+                        onVisibleRangeChanged: rememberVisiblePages()
+                        onSettledChanged: scheduleNeighbours()
                         onCanPrepareChanged: {
-                            if (canPrepare) warmPages.restart();
+                            if (canPrepare) rememberVisiblePages();
                             else {
                                 // A hidden window can stop driving Qt's incubation
                                 // controller. Cancel incomplete neighbours before
                                 // the QML engine is torn down.
-                                warmPages.stop();
                                 warmRange = Qt.point(0, -1);
                             }
                         }
-                        Component.onCompleted: if (canPrepare) warmPages.restart()
+                        Component.onCompleted: {
+                            applyCamera();
+                            rememberVisiblePages();
+                        }
                         Timer {
                             id: warmPages
                             interval: 140
@@ -414,28 +468,42 @@ Item {
                                 width: frame.width
                                 active: viewNumber >= 0 && (onScreen || retaining || nearby)
                                 asynchronous: !onScreen
-                                visible: onScreen || retaining
+                                // Keep prepared neighbours clipped by the viewport. Rebuilding
+                                // their scene graph on the crossing frame stalls the pan.
+                                visible: onScreen || retaining || nearby
+                                enabled: onScreen || retaining
                                 sourceComponent: ViewContent {
                                     objectName: "lovelacePage-" + pageIndex
                                     pageIndex: tile.viewNumber
                                     position: dashboard.linkedView ? -1 : tile.index
                                     pageLive: dashboard.live && tile.onScreen
                                     onRetainingChanged: tile.retaining = retaining
-                                    viewport: QtObject {
+                                    viewport: DesktopPageViewport {
                                         // Visibility is page-local. HA screen rules use window dimensions.
-                                        readonly property real contentX: tile.onScreen ? frame.viewLeft - tile.x : -2 * frame.stride
-                                        readonly property real contentY: tile.onScreen ? -world.y / world.scale : 0
-                                        readonly property real width: frame.width / world.scale
-                                        readonly property real height: frame.height / world.scale
+                                        bounds: Qt.rect(
+                                            tile.onScreen ? world.viewportRect.x - tile.x : -2 * frame.stride,
+                                            tile.onScreen ? world.viewportRect.y : 0,
+                                            world.viewportRect.width, world.viewportRect.height)
+                                        readonly property real contentX: bounds.x
+                                        readonly property real contentY: bounds.y
+                                        readonly property real width: bounds.width
+                                        readonly property real height: bounds.height
                                         readonly property real screenWidth: frame.width
                                         readonly property real screenHeight: frame.height
-                                        readonly property bool prepareCharts: tile.nearby && world.canPrepare
+                                        readonly property bool prepareControls: (tile.nearby || tile.onScreen) && world.canPrepare
                                             && dashboard.live && !dashboard.reviewRequired
                                         readonly property var selectorChoices: dashboard.selectorChoices
+                                        readonly property var tabCache: tabPool
+                                        readonly property bool pageVisible: tile.onScreen && world.canPrepare
                                     }
                                 }
                             }
                         }
+                    }
+                    // Dormant items stay outside the camera's transform tree.
+                    LovelaceTabCache {
+                        id: tabPool
+                        idle: world.settled && !frame.camera.editing
                     }
                 }
             }

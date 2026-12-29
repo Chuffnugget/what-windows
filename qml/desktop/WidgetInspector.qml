@@ -52,6 +52,10 @@ Item {
     }
     WidgetScroll {
         id: scroll
+        // Bound scrolled vector icons to the viewport on the software renderer.
+        layer.enabled: visible && GraphicsInfo.api === GraphicsInfo.Software
+        layer.sourceRect: layer.enabled ? Theme.softwareSourceRect(scroll, Window.window?.devicePixelRatio) : Qt.rect(0, 0, 0, 0)
+        background: Rectangle { visible: scroll.layer.enabled; color: Theme.canvas }
         reserveResizeHandle: false
         anchors.top: modeBar.bottom
         anchors.topMargin: Theme.spaceM
@@ -131,11 +135,16 @@ Item {
                 visible: !panel.widget || !panel.board.isNavigationKind(panel.widget.kind)
                 Layout.fillWidth: true
                 ChoiceBox {
+                    objectName: "widgetWidthPreset"
                     Layout.fillWidth: true
                     model: [qsTr("Standard · 320"), qsTr("Wide · 480")]
-                    currentIndex: panel.widget && panel.widget.width >= 400 ? 1 : 0
-                    onActivated: if (panel.widget)
-                        panel.board.sizeSelected(currentIndex === 1 ? 480 : 320, panel.widget.height)
+                    currentIndex: panel.widget?.width === 320 ? 0 : panel.widget?.width === 480 ? 1 : -1
+                    displayText: currentIndex >= 0 ? currentText
+                        : panel.widget ? qsTr("Custom · %1").arg(Math.round(panel.widget.width)) : ""
+                    onActivated: index => {
+                        if (panel.widget && (index === 0 || index === 1))
+                            panel.board.sizeSelected(index === 1 ? 480 : 320, panel.widget.height);
+                    }
                     Accessible.name: qsTr("Card width")
                 }
                 InspectorField {
@@ -221,6 +230,7 @@ Item {
                     font.family: Theme.fontFamily
                     Layout.fillWidth: true
                     text: panel.settings.targetIdKey ? panel.board.titleForWidgetId(panel.settings.targetIdKey) || qsTr("Destination no longer exists") : qsTr("No destination selected.")
+                    textFormat: Text.PlainText
                     font.pixelSize: Theme.fontCaption
                     color: Theme.muted
                     wrapMode: Text.WordWrap

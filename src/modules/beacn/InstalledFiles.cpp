@@ -13,6 +13,9 @@
 #endif
 namespace {
 const QByteArray appHash("fc95adc04b0f443bd70d067a18e720f79dff8b15b579c294257f1a3dfd43d400");
+// The signed Windows 1.4.5.1 release uses a different private interface.
+// Recognize it for public Windows audio and saved profile access only.
+const QByteArray audioAppHash("9067604561f2747787accea207947cd52bd56c7fb0333481921fda9e84033a55");
 const QByteArray driverHash("8ec66d7b14e50822638971672675c7e754f32bd9ee5445553df64ff69307b98f");
 
 QString compatibleStatus(bool verified) {
@@ -114,15 +117,20 @@ bool compatibleBeacnAppFile(const QString &path, QString *reason, QByteArray *sh
     const auto hash = digest(path);
     if (sha256)
         *sha256 = hash;
+    if (hash == audioAppHash) {
+        if (reason) *reason = "BEACN 1.4.5.1 uses Windows audio controls and saved Live Profiles.";
+        return false;
+    }
     return hash == appHash || compatibleAppLayout(path, reason);
 }
 
 void recordCompatibleBeacnApp(QVariantMap &files, const QByteArray &sha256, const QString &version) {
-    if (!files.value("driverValid").toBool())
+    if (!files.value("driverValid").toBool() || sha256 == audioAppHash || files.value("audioMode").toBool())
         return;
     const bool verified = sha256 == appHash;
     files["appValid"] = true;
     files["appVerified"] = verified;
+    files["appRecognized"] = verified;
     files["appSha256"] = QString::fromLatin1(sha256);
     files["appVersion"] = version;
     files["errors"] = QStringList{};
@@ -250,8 +258,9 @@ QVariantMap discoverInstalledFiles(QString appPath, QString driverPath, bool sea
     auto app = pick(apps, appHash, true);
     const auto driver = pick(drivers, driverHash, false);
     const bool appVerified = app["valid"].toBool();
+    const bool audioMode = app["sha256"].toString().toLatin1() == audioAppHash;
     QString compatibilityError;
-    if (!appVerified && app["exists"].toBool())
+    if (!appVerified && !audioMode && app["exists"].toBool())
         app["valid"] = compatibleAppLayout(app["path"].toString(), &compatibilityError);
     QStringList problems;
     const auto describe = [&problems](const QVariantMap &file, const QString &label) {
@@ -267,9 +276,9 @@ QVariantMap discoverInstalledFiles(QString appPath, QString driverPath, bool sea
                             " is not supported by this WHAT bridge.");
         }
     };
-    describe(app, "BEACN app");
+    if (!audioMode) describe(app, "BEACN app");
     describe(driver, "BEACN driver API");
-    if (!app["valid"].toBool() && !app["sha256"].toString().isEmpty())
+    if (!audioMode && !app["valid"].toBool() && !app["sha256"].toString().isEmpty())
         problems.append("Compatibility check failed: " + compatibilityError +
                         " Supported interface: BEACN 1.4.2.25. Update WHAT for this build; "
                         "driver readings remain independent of app controls.");
@@ -277,6 +286,8 @@ QVariantMap discoverInstalledFiles(QString appPath, QString driverPath, bool sea
             {"driverPath", driver["path"]},
             {"appValid", app["valid"]},
             {"appVerified", appVerified},
+            {"audioMode", audioMode},
+            {"appRecognized", appVerified || audioMode},
             {"driverValid", driver["valid"]},
             {"appSha256", app["sha256"]},
             {"driverSha256", driver["sha256"]},
@@ -285,7 +296,9 @@ QVariantMap discoverInstalledFiles(QString appPath, QString driverPath, bool sea
             {"errors", problems},
             {"appCandidates", apps},
             {"driverCandidates", drivers},
-            {"status", !problems.isEmpty() ? problems.join('\n') : compatibleStatus(appVerified)}};
+            {"status", audioMode ? QStringLiteral("BEACN 1.4.5.1 recognised. Windows audio and saved Live Profiles.")
+                                    + (problems.isEmpty() ? QString() : "\n" + problems.join('\n'))
+                                  : !problems.isEmpty() ? problems.join('\n') : compatibleStatus(appVerified)}};
 }
 
 QString prepareBeacnHook(const QString &source, const QString &directory, QString *error) {

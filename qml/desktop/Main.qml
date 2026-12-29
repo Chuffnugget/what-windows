@@ -29,9 +29,13 @@ ApplicationWindow {
     function flushForClose() {
         return board.flushAutoSave() && backendManager.flushPendingWrites();
     }
+    function snapshotForExport() {
+        return board.flushAutoSave();
+    }
 
     // ---- Quit / sequencing ----
     property bool quitting: false
+    property bool savingForClose: false
     property bool introRunning: true
     property bool editAfterIntro: false
 
@@ -46,13 +50,11 @@ ApplicationWindow {
     function beginGracefulQuit() {
         if (quitting)
             return;
-        if (!board.flushAutoSave() || !backendManager.flushPendingWrites())
+        if (!board.flushAutoSave())
             return;
         quitting = true;
-
-        board.startExitSequence(function () {
-            startOutro();
-        });
+        savingForClose = true;
+        backendManager.requestCloseFlush();
     }
 
     function startOutro() {
@@ -95,7 +97,7 @@ ApplicationWindow {
             z: 40
             board: root.workspaceBoard
             onCloseDesktopRequested: root.beginGracefulQuit()
-            onStudioRequested: studio.begin()
+            onStudioRequested: origin => studio.begin(origin)
         }
         Item {
             id: canvasPane
@@ -143,6 +145,11 @@ ApplicationWindow {
                     glyph: board.profileReady ? "add" : "profiles"
                     primary: true
                     onClicked: board.profileReady ? sidebar.showAddMenu() : sidebar.togglePanel("profiles")
+                }
+                QuietButton {
+                    visible: board.profileReady
+                    text: qsTr("Import from Home Assistant")
+                    onClicked: board.openLovelace("remote")
                 }
                 QuietButton {
                     visible: board.profileReady
@@ -524,8 +531,51 @@ ApplicationWindow {
 
     property string saveError: backendManager.lastError
     property bool exitBlocked: false
+    Timer {
+        id: saveNoticeDelay
+        interval: 350
+        running: root.savingForClose
+    }
+    Rectangle {
+        anchors.top: parent.top
+        anchors.topMargin: 18
+        anchors.horizontalCenter: parent.horizontalCenter
+        z: 9999
+        radius: 10
+        width: savingLabel.implicitWidth + 36
+        height: savingLabel.implicitHeight + 22
+        color: Theme.surface
+        border.color: Theme.outlineStrong
+        visible: root.savingForClose && !saveNoticeDelay.running && !root.saveError.length
+        Text {
+            id: savingLabel
+            anchors.centerIn: parent
+            text: qsTr("Saving Desktop before closing…")
+            font.family: Theme.fontFamily
+            font.pixelSize: Theme.fontBody
+            color: Theme.ink
+        }
+    }
     Connections {
         target: backendManager
+        function onCloseFlushFinished(saved) {
+            if (!root.savingForClose)
+                return;
+            if (saved && board._autoSaveProfileName.length) {
+                if (board.flushAutoSave()) {
+                    backendManager.requestCloseFlush();
+                    return;
+                }
+                saved = false;
+            }
+            root.savingForClose = false;
+            if (!saved) {
+                root.quitting = false;
+                root.exitBlocked = true;
+                return;
+            }
+            board.startExitSequence(() => root.startOutro());
+        }
         function onPersistenceError(message) {
             root.saveError = message;
         }

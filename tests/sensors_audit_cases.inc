@@ -219,6 +219,106 @@
         QCOMPARE(restored["win_fixture"]["value"].toInt(), 7);
     }
 
+    void sensorBrowserDiscardsStaleSourceRows() {
+        QTemporaryDir dir;
+        Controller local(dir.path(), true, nullptr, Controller::ProfileMode::Isolated);
+        local.stopService();
+        local.setBrowserVisible(false);
+        local.sampleTimer.stop();
+        local.hwinfoTimer.stop();
+        ++local.collectionGeneration;
+        QTRY_VERIFY(!local.browserJob.isRunning() && !local.browserSearchJob.isRunning());
+        local.settings.setValue("sensor_selection_restored", true);
+        local.settings.setValue("modules/obs/enabled", true);
+        local.collapseCategories(false);
+        const QString id = "obs_fixture";
+        auto sensor = row(id, 42);
+        sensor["name"] = "Fixture old";
+        sensor["group"] = "Fixture";
+        local.mergeReadings("obs", {sensor});
+        local.selected.insert(id);
+        local.setBrowserFilters("no_match", "obs", false, false);
+        local.setBrowserVisible(true);
+        QTRY_VERIFY(!local.browserLoading() && local.browserInputCache &&
+                    local.browserInputCache->metadataRevision == local.catalogMetadataRevision);
+        QCOMPARE(local.browserModel.rowCount(), 0);
+        local.setBrowserVisible(false);
+        QTRY_VERIFY(!local.browserJob.isRunning() && !local.browserSearchJob.isRunning());
+
+        // Hold a search against the old index, then replace the label before
+        // the worker can publish its result. An obsolete first frame is a failure.
+        bool sawOld = false;
+        QObject watcher;
+        connect(&local.browserModel, &QAbstractItemModel::rowsInserted, &watcher, [&] {
+            for (const auto &item : local.browserModel.snapshot())
+                sawOld |= item.toMap().value("name").toString() == "Fixture old";
+        });
+        auto gate = std::make_shared<QSemaphore>();
+        const auto release = qScopeGuard([gate] { gate->release(); });
+        local.browserSearchJob.post([gate] { gate->acquire(); });
+        local.setBrowserFilters("fixture", "obs", false, false);
+        local.setBrowserVisible(true);
+        QVERIFY(local.browserSearchJob.isRunning());
+        sensor["name"] = "Fixture new";
+        local.mergeReadings("obs", {sensor});
+        emit local.sensorsChanged();
+        gate->release();
+        QTRY_VERIFY(!local.browserLoading() && local.browserModel.rowCount() == 2);
+        QVERIFY(!sawOld);
+        QCOMPARE(local.browserModel.snapshot().last().toMap().value("name").toString(), QString("Fixture new"));
+
+        local.requestHaEntity({{"id", id}});
+        QCOMPARE(local.haEntity().value("reading").toString(), id);
+        local.setBrowserInteracting(true);
+        local.setModuleEnabled("obs", false);
+        QCOMPARE(local.browserModel.rowCount(), 0);
+        QVERIFY(local.browserLoading());
+        QVERIFY(local.haEntity().value("reading").toString().isEmpty());
+        QVERIFY(local.selected.contains(id));
+        local.setBrowserInteracting(false);
+        QTRY_VERIFY(!local.browserLoading());
+        QCOMPARE(local.browserModel.rowCount(), 0);
+        local.setModuleEnabled("obs", true);
+        local.mergeReadings("obs", {sensor});
+        emit local.sensorsChanged();
+        QTRY_VERIFY(!local.browserLoading() && local.browserModel.rowCount() == 2);
+        QCOMPARE(local.browserFilters().value("source").toString(), QString("obs"));
+        QCOMPARE(local.browserFilters().value("query").toString(), QString("fixture"));
+        QVERIFY(local.browserModel.snapshot().last().toMap().value("enabled").toBool());
+    }
+
+    void sensorPickerRejectsInvalidatedChoices() {
+        QTemporaryDir dir;
+        SensorTrayManager manager(dir.filePath("picker.yaml"), true);
+        const auto old = row("previous", 1).toVariantMap();
+        const auto fresh = row("replacement", 2).toVariantMap();
+        manager.searchPicker("");
+        manager.setReadings({old});
+        QTRY_VERIFY(!manager.pickerBusy());
+        manager.setPickerViewport(0, 12);
+        manager.setReadings({old}, false);
+        QVERIFY(manager.hasIconReading("previous"));
+        QVERIFY(manager.property("pickerPreviews").toMap().contains("previous"));
+        manager.invalidatePickerCatalogue();
+        QVERIFY(manager.needsPickerCatalogue());
+        QVERIFY(manager.property("pickerPreviews").toMap().isEmpty());
+        QVERIFY(!manager.hasIconReading("previous"));
+        // An icon-only sample is still useful for existing icons. It must
+        // not become the list of choices while the full index is rebuilding.
+        manager.setReadings({old}, false);
+        const auto tray = manager.entries();
+        const auto taskbar = manager.taskbarIcons()->entries();
+        manager.addSelected({"previous"});
+        manager.taskbarIcons()->addSelected({"previous"});
+        QCOMPARE(manager.entries(), tray);
+        QCOMPARE(manager.taskbarIcons()->entries(), taskbar);
+        manager.setReadings({fresh});
+        QTRY_VERIFY(!manager.pickerBusy());
+        QVERIFY(!manager.hasIconReading("previous"));
+        QVERIFY(manager.hasIconReading("replacement"));
+        manager.closePicker();
+    }
+
     void sensorBrowserSearchMatchesLabelsAndIds() {
         const QVariantList rows{QVariantMap{{"source", "network"}, {"group", "Adapter"},
                                             {"name", "Connected"}, {"id", "net_unique_42"},

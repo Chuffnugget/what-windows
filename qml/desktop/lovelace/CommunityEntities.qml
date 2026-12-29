@@ -60,7 +60,7 @@ Column {
     Component.onCompleted: Qt.callLater(loadRequested)
     Component.onDestruction: cancel()
     Connections {
-        target: root.bridge
+        target: root.pending ? root.bridge : null
         function onResult(id, ok, payload) {
             if (!id || id !== root.pending) return;
             root.pending = "";

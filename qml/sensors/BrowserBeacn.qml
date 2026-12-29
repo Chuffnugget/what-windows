@@ -17,6 +17,20 @@ RowLayout {
     property bool awaitingReply: false
     property var queuedValue: undefined
     readonly property real actualValue: Number(control.value) || 0
+    readonly property string controlId: control?.id || ""
+    onControlIdChanged: {
+        // A device can be removed while an edit or a reply is in flight.
+        // A replacement row must not inherit any of the old control's input.
+        hasDraft = false;
+        awaitingReply = false;
+        queuedValue = undefined;
+        if (exact) {
+            exact.edited = false;
+            exact.focus = false;
+        }
+        if (level) level.cancelGesture();
+        if (choice?.popup?.visible) choice.popup.close();
+    }
 
     // Polling must not move the handle under the pointer. Keep the user's last
     // edit until its reply, and coalesce further edits while the worker is busy.
@@ -44,6 +58,8 @@ RowLayout {
         if (!enabled) {
             queuedValue = undefined;
             hasDraft = false;
+            if (level) level.cancelGesture();
+            if (exact) exact.edited = false;
         }
     }
 
@@ -62,10 +78,10 @@ RowLayout {
             // An uncertain failure must never automatically replay another edit.
             if (!ok)
                 root.queuedValue = undefined;
-            if (root.queuedValue === undefined)
-                root.hasDraft = false;
-            else
+            if (root.queuedValue !== undefined)
                 Qt.callLater(root.dispatchPending);
+            else if (level.gestureValue === undefined && !exact.edited)
+                root.hasDraft = false;
         }
     }
 
@@ -78,6 +94,23 @@ RowLayout {
 
     BrowserMeter {
         id: level
+        property string gesture: ""
+        property var gestureValue: undefined
+
+        function cancelGesture() {
+            gesture = "";
+            gestureValue = undefined;
+        }
+
+        function finishGesture() {
+            // A keyboard release can also change Slider.pressed. Consume
+            // the gesture once before either signal dispatches a write.
+            const valid = gesture && gesture === root.controlId;
+            const pending = gestureValue;
+            cancelGesture();
+            if (valid && root.enabled && pending !== undefined)
+                root.submit(pending);
+        }
 
         visible: root.control.kind === "number"
         Layout.fillWidth: true
@@ -89,9 +122,15 @@ RowLayout {
         ToolTip.text: root.awaitingReply || root.queuedValue !== undefined
                       ? "Applying the latest value to BEACN..."
                       : "Drag to choose a value. Release to apply it to BEACN."
-        onMoved: root.edit(value)
-        onPressedChanged: if (!pressed && root.enabled && root.hasDraft)
-            root.submit(value)
+        onMoved: if (!pressed || gesture === root.controlId) {
+            // A reply for an earlier edit may arrive before this release.
+            gestureValue = value;
+            root.edit(value);
+        }
+        onPressedChanged: {
+            if (pressed) gesture = root.controlId;
+            else finishGesture();
+        }
 
         Binding {
             target: level
@@ -100,9 +139,14 @@ RowLayout {
             when: !level.pressed
             restoreMode: Binding.RestoreNone
         }
+        Keys.onPressed: event => {
+            gesture = root.controlId;
+            event.accepted = false;
+        }
         Keys.onReleased: event => {
-            if ([Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End].indexOf(event.key) >= 0)
-                root.submit(value);
+            if ([Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End].includes(event.key))
+                finishGesture();
+            event.accepted = false;
         }
     }
 
@@ -151,6 +195,7 @@ RowLayout {
     }
 
     BrowserChoice {
+        id: choice
         enabled: !root.controller.beacn.busy
         visible: root.control.kind === "select"
         Layout.fillWidth: true
@@ -170,6 +215,8 @@ RowLayout {
     }
 
     BrowserButton {
+        property string gesture: ""
+        onPressed: gesture = root.controlId
         enabled: !root.controller.beacn.busy
         visible: root.control.kind === "switch"
         checkable: true
@@ -178,7 +225,7 @@ RowLayout {
         Accessible.name: root.control.name
 
         onClicked: {
-            root.send(checked);
+            if (gesture === root.controlId) root.send(checked);
             checked = Qt.binding(function () {
                 return root.control.value === true;
             });
@@ -186,10 +233,12 @@ RowLayout {
     }
 
     BrowserButton {
+        property string gesture: ""
+        onPressed: gesture = root.controlId
         enabled: !root.controller.beacn.busy
         visible: root.control.kind === "button"
         text: root.control.name || "Apply"
-        onClicked: root.controller.beacnCommand({
+        onClicked: if (gesture === root.controlId) root.controller.beacnCommand({
             control: root.control.id
         })
     }

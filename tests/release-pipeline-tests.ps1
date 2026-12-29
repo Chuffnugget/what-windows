@@ -8,6 +8,11 @@ Copy-Item -LiteralPath "$root/scripts/Invoke-ReleasePipeline.ps1" -Destination "
 @'
 $script:ProjectRoot = Split-Path $PSScriptRoot -Parent
 function Get-ProjectVersion { '0.1.0' }
+function Read-Configuration { @{} }
+function Get-ReleaseOpenSSLRoot($Config, $Architecture, [switch]$Prepare) {
+    if ($Architecture -ne 'x64' -or !$Prepare) { throw 'Certificate fixtures need the prepared host tool.' }
+    return Join-Path $script:ProjectRoot 'host toolkit'
+}
 '@ | Set-Content "$fixture/scripts/Release.Common.ps1"
 $preflightTests = @('release-policy-tests', 'release-staging-tests', 'release-upload-tests', 'setup-layout-tests')
 foreach ($name in $preflightTests) {
@@ -20,7 +25,18 @@ if ((Get-Content "$root/build/failure.txt") -eq $name) { exit 9 }
 '@ | Set-Content "$fixture/tests/$name.ps1"
 }
 @'
+param($OpenSSL)
+$root = Split-Path $PSScriptRoot -Parent
+if ([IO.Path]::GetFullPath($OpenSSL) -ne [IO.Path]::GetFullPath("$root/host toolkit/bin/openssl.exe")) {
+    throw 'Wrong host OpenSSL passed to the renewal fixture.'
+}
+Add-Content "$root/build/calls.txt" 'renewal'
+Write-Host 'warning C4996: intentional fixture output'
+if ((Get-Content "$root/build/failure.txt") -eq 'renewal') { exit 8 }
+'@ | Set-Content "$fixture/tests/signing-renewal-tests.ps1"
+@'
 param($Architecture, [switch]$Clean, $ResultPath)
+Add-Content "$PSScriptRoot/../build/calls.txt" 'build'
 @{ architecture=$Architecture; clean=[bool]$Clean } | ConvertTo-Json | Set-Content $ResultPath
 '@ | Set-Content "$fixture/scripts/Build-Release.ps1"
 @'
@@ -67,8 +83,15 @@ catch { $rejected = $_.Exception.Message -like 'Release tag*does not match*' }
 if (!$rejected -or (Get-Calls)) { throw 'Tag mismatch must fail before validation work.' }
 Write-Host 'PASS: preflight failures and tag mismatches stop immediately.'
 foreach ($architecture in @('x64', 'arm64')) {
+    Reset-Fixture 'renewal'
+    $rejected = $false
+    try { & "$fixture/scripts/Invoke-ReleasePipeline.ps1" -Stage Build -Architecture $architecture -ResultPath "$fixture/build/result.json" 6>$null }
+    catch { $rejected = $_.Exception.Message -like 'signing-renewal-tests failed with exit code 8*'; if (!$rejected) { throw } }
+    if (!$rejected -or (Get-Calls) -ne 'renewal') { throw 'Failed renewal validation did not stop the build.' }
     foreach ($clean in @($false, $true)) {
-        & "$fixture/scripts/Invoke-ReleasePipeline.ps1" -Stage Build -Architecture $architecture -Clean:$clean -ResultPath "$fixture/build/result.json"
+        Reset-Fixture
+        $output = & "$fixture/scripts/Invoke-ReleasePipeline.ps1" -Stage Build -Architecture $architecture -Clean:$clean -ResultPath "$fixture/build/result.json" 6>&1 | Out-String
+        if ((Get-Calls) -ne 'renewal,build' -or $output -match 'C4996') { throw 'Host renewal validation was skipped or leaked warnings.' }
         $result = Get-Content "$fixture/build/result.json" -Raw | ConvertFrom-Json
         if ($result.architecture -ne $architecture -or $result.clean -ne $clean) { throw 'Build arguments changed.' }
     }
@@ -118,3 +141,20 @@ foreach ($path in @("$root/scripts/Build-All.ps1", "$root/.github/workflows/wind
     }
 }
 Write-Host 'PASS: local and GitHub entry points use all shared stages.'
+
+# Only select reviewed files from the contract mirror. A developer checkout
+# can contain other HA tests that need an installed HA runtime or live devices.
+$manifest = Get-Content -LiteralPath "$root/tests/integration_contract/source.json" -Raw | ConvertFrom-Json
+$expected = @($manifest.files.PSObject.Properties.Name | Where-Object { $_ -cmatch '^tests/test_\w+\.py$' })
+$ast = [Management.Automation.Language.Parser]::ParseFile("$root/scripts/Test-IntegrationContract.ps1", [ref]$tokens, [ref]$errors)
+$selection = $ast.Find({ param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and $node.Left.Extent.Text -ceq '$cases'
+}, $true)
+if ($errors.Count -or !$selection -or !$expected.Count) { throw 'Integration contract selection is missing.' }
+$selected = @($selection.Right.FindAll({ param($node)
+    $node -is [Management.Automation.Language.StringConstantExpressionAst]
+}, $true) | ForEach-Object Value)
+if ($selected.Count -ne $expected.Count -or (Compare-Object $expected $selected -CaseSensitive)) {
+    throw 'The release runtime must select each mirrored integration test module exactly once.'
+}
+Write-Host 'PASS: all reviewed integration contract modules are selected.'

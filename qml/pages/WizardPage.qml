@@ -20,12 +20,15 @@ ColumnLayout {
     property string installationId: ""
     readonly property bool blocksWebView: pairing.item?.blocksWebView === true
     readonly property var status: controller.info
-    readonly property var titles: [qsTr("Connection"), qsTr("Pairing"), qsTr("Desktop"), qsTr("Modules"), qsTr("Review")]
+    readonly property var titles: [qsTr("Connection"), qsTr("Pairing"), qsTr("Desktop"), qsTr("Modules"), qsTr("Sensors"), qsTr("Review")]
     readonly property var prompts: ["How do you use Home Assistant?", "Pair this PC with your home",
-                                    "Would you like WHAT Desktop?", "Choose your modules", qsTr("Review your setup")]
-    readonly property bool finalStep: step === 4 || (updatesOnly && step === 3)
-    readonly property Item draft: connection.status === Loader.Ready && connection.item?.dirty ? connection.item
-        : modules.status === Loader.Ready ? (modules.item?.draft ?? null) : null
+                                    qsTr("Build your desktop with widgets"), qsTr("Choose your modules"),
+                                    qsTr("Recommended sensors"), qsTr("Review your setup")]
+    readonly property bool finalStep: step === 5 || (updatesOnly && step === 4)
+    readonly property bool moreModules: step === 3 && !!modules.item && !modules.item.last
+    readonly property Item moduleDraft: modules.status === Loader.Ready ? (modules.item?.draft ?? null) : null
+    readonly property Item draft: step === 3 && moduleDraft ? moduleDraft
+        : connection.status === Loader.Ready && connection.item?.dirty ? connection.item : moduleDraft
     property bool reviewDraft: false
     onDraftChanged: reviewDraft = false
     // Keep the choice outside the step loader. It can differ from the home
@@ -46,7 +49,9 @@ ColumnLayout {
     }
 
     function refreshReview() {
-        reviewLoader.item?.snapshot();
+        if (!reviewLoader.item) return;
+        reviewLoader.item.snapshot();
+        controller.refreshWizardSuggestions();
     }
 
     Connections {
@@ -72,6 +77,7 @@ ColumnLayout {
         step = draft === connection.item ? 0 : 3;
         reviewDraft = true;
         if (step === 3) {
+            modules.item.showDraft(draft);
             draft.collapsed = false;
             draft.reveal();
         }
@@ -102,12 +108,29 @@ ColumnLayout {
 
     function next() {
         wizard.forceActiveFocus();
+        if (step === 3) {
+            if (modules.item?.draft) {
+                canLeave();
+                return;
+            }
+            if (moreModules) {
+                modules.item.showStep(modules.item.index + 1);
+                return;
+            }
+        }
         if (step === 0) {
             if (!connection.item.save()) return;
             skippedPairing = false;
         }
         if (finalStep) finish(0);
         else ++step;
+    }
+
+    function back() {
+        if (step === 3 && modules.item?.index > 0)
+            modules.item.showStep(modules.item.index - 1);
+        else
+            goTo(step === 2 && skippedPairing ? 0 : step - 1);
     }
 
     onStepChanged: {
@@ -181,7 +204,7 @@ ColumnLayout {
             spacing: Theme.spaceM
 
             Label {
-                text: wizard.updatesOnly ? "New in WHAT" : wizard.prompts[wizard.step]
+                text: wizard.updatesOnly && wizard.step === 3 ? qsTr("New in WHAT") : wizard.prompts[wizard.step]
                 color: Theme.ink
                 font.pixelSize: Theme.fontHeading
                 font.weight: Font.DemiBold
@@ -194,8 +217,8 @@ ColumnLayout {
                 Layout.fillWidth: true
                 wrapMode: Text.WordWrap
                 text: wizard.updatesOnly
-                    ? qsTr("These features are new to this PC. Open a row to configure it. Use Apply or Save where shown, then Finish to dismiss these suggestions.")
-                    : qsTr("Open a module to review its settings. Use Apply or Save where shown. Choose which readings to share in Sensors.")
+                    ? qsTr("Review the new features on this PC. Turn on what you use and choose sensors next.")
+                    : qsTr("Choose the software you use. Switch a module on or off below, or leave it as it is and move on. You can jump to any module.")
             }
 
             GridLayout {
@@ -231,7 +254,14 @@ ColumnLayout {
                     Layout.alignment: Qt.AlignTop
                     spacing: Theme.spaceM
                     HintLabel {
-                        text: "Arrange controls, sensor history and documents on a zoomable grid. Drop a file or add a Home Assistant entity, then drag it where you want it."
+                        text: qsTr("WHAT Desktop is a desktop system for Windows. Run it behind your apps or in its own window.")
+                        font.pixelSize: Theme.fontSection
+                        color: Theme.ink
+                        Layout.fillWidth: true
+                        wrapMode: Text.WordWrap
+                    }
+                    HintLabel {
+                        text: qsTr("One widget system brings together PC sensors, Home Assistant dashboards, cameras, shortcuts and documents. Drag a file onto the grid or use + to add a widget. Move and resize anything, then switch between saved layouts.")
                         Layout.fillWidth: true
                         wrapMode: Text.WordWrap
                     }
@@ -294,7 +324,9 @@ ColumnLayout {
                 visible: wizard.step === 1
                 Layout.fillWidth: true
                 Rectangle {
-                    width: 9; height: 9; radius: 5
+                    Layout.preferredWidth: 9
+                    Layout.preferredHeight: 9
+                    radius: 5
                     color: wizard.homeState.connected ? Theme.accent : Theme.muted
                 }
                 HintLabel {
@@ -334,7 +366,7 @@ ColumnLayout {
                 id: reviewLoader
                 Layout.fillWidth: true
                 Layout.minimumWidth: 0
-                active: wizard.step === 4
+                active: wizard.step === 5
                 visible: active
                 sourceComponent: WizardReview {
                     controller: wizard.controller
@@ -357,8 +389,24 @@ ColumnLayout {
                 Layout.minimumWidth: 0
                 sourceComponent: WizardModules {
                     controller: wizard.controller
+                    selectedHome: wizard.installationId
                     features: wizard.features.filter(key => key !== "desktop" || wizard.updatesOnly)
                     onAction: name => wizard.action(name)
+                    onNavigated: scroll.contentItem.contentY = 0
+                }
+            }
+            Loader {
+                active: wizard.step === 4
+                visible: active
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                sourceComponent: WizardSensors {
+                    controller: wizard.controller
+                    features: wizard.features
+                    onConfigure: key => {
+                        wizard.goTo(3);
+                        modules.item?.showStep(modules.item.steps.indexOf(key));
+                    }
                 }
             }
         }
@@ -411,9 +459,9 @@ ColumnLayout {
         }
         QuietButton {
             objectName: "wizardBack"
-            visible: !wizard.updatesOnly && wizard.step > 0
+            visible: wizard.updatesOnly ? wizard.step === 4 || modules.item?.index > 0 : wizard.step > 0
             text: "Back"
-            onClicked: wizard.goTo(wizard.step === 2 && wizard.skippedPairing ? 0 : wizard.step - 1)
+            onClicked: wizard.back()
         }
         Item { Layout.fillWidth: true }
         QuietButton {
@@ -432,16 +480,23 @@ ColumnLayout {
                 wizard.step = 2;
             }
         }
+        QuietButton {
+            objectName: "wizardJumpSensors"
+            visible: wizard.moreModules
+            text: qsTr("Go to sensors")
+            onClicked: wizard.goTo(4)
+        }
         ActionButton {
             objectName: "wizardSensors"
             visible: wizard.finalStep
-            text: "Finish and choose sensors"
+            text: qsTr("Finish and open Sensors")
             onClicked: wizard.finish(1)
         }
         ActionButton {
             objectName: "wizardNext"
             text: wizard.step === 0 ? (connection.item?.startOnSave ? "Save and start sharing" : "Save connection")
-                : wizard.finalStep ? "Finish" : wizard.step === 3 ? qsTr("Review setup") : "Next"
+                : wizard.finalStep ? qsTr("Finish") : wizard.moreModules ? qsTr("Next module")
+                : wizard.step === 3 ? qsTr("Choose sensors") : wizard.step === 4 ? qsTr("Review setup") : qsTr("Next")
             primary: true
             onClicked: wizard.next()
         }

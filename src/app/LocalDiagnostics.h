@@ -5,7 +5,6 @@
 #include <QTimer>
 #include <utility>
 #include <windows.h>
-#include <atomic>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDir>
@@ -19,15 +18,12 @@
 class LocalDiagnostics {
 public:
     explicit LocalDiagnostics(QString directory) : folder(std::move(directory)) {
-        CrashDiagnostics::initialize(reinterpret_cast<LPCWSTR>(folder.utf16()), "WHAT",
-                                     QCoreApplication::applicationVersion().toUtf8().constData());
         timer.setInterval(200);
         QObject::connect(&timer, &QTimer::timeout, &timer, [this] { flushActivity(); });
-        timer.start();
     }
 
     void event(QString module, QString message) {
-        if (!active.load() || pending.size() >= 256)
+        if (!active || pending.size() >= 256)
             return;
         pending.append({module, message, GetCurrentThreadId()});
         if (message.contains("fail", Qt::CaseInsensitive) || message.contains("error", Qt::CaseInsensitive))
@@ -35,38 +31,39 @@ public:
     }
 
     bool setDumpsEnabled(bool enabled) {
-        const bool requested = enabled && active.load();
-        if (dumpMode == int(requested))
-            return true;
-        if (!flag("dumps.enabled", requested))
-            return false;
-        dumpMode = int(requested);
-        return true;
+        return dumps.set(folder + "/dumps.enabled", enabled && active);
     }
 
     ~LocalDiagnostics() {
         flushActivity();
-        if (active.load())
+        if (active) {
             append("session_closed_cleanly\n");
-        active.store(false);
+            CrashDiagnostics::restore();
+        }
         timer.stop();
-        CrashDiagnostics::restore();
         session.reset(); // Queued writes retain and close the handle off the GUI.
     }
 
     bool setEnabled(bool enabled) {
-        if (enabled == active.load())
-            return true;
         if (!enabled) {
-            append("logging_disabled\n");
-            active.store(false);
+            if (active) {
+                active = false;
+                timer.stop();
+                CrashDiagnostics::restore();
+                append("logging_disabled\n");
+            }
             pending.clear();
-            flag("dumps.enabled", false);
-            dumpMode = 0;
-            return flag("logging.enabled", false);
+            // A previous session may have left markers behind. Always try both, even on retry.
+            const bool loggedOff = logging.set(folder + "/logging.enabled", false);
+            const bool dumpsOff = setDumpsEnabled(false);
+            return loggedOff && dumpsOff;
         }
+        if (active)
+            return true;
+        if (folder.isEmpty() || folder.size() >= 2048 || !QDir().mkpath(folder) || !setDumpsEnabled(false) ||
+            !logging.set(folder + "/logging.enabled", true))
+            return false;
         if (!session) {
-            QDir().mkpath(folder);
             QDir dir(folder);
             const auto files = dir.entryList({"session-*.log"}, QDir::Files, QDir::Name);
             for (int i = 0; i < files.size() - 4; ++i)
@@ -76,8 +73,10 @@ public:
             const auto file =
                 CreateFileW(reinterpret_cast<LPCWSTR>(path.utf16()), FILE_APPEND_DATA, FILE_SHARE_READ,
                             nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (file == INVALID_HANDLE_VALUE)
+            if (file == INVALID_HANDLE_VALUE) {
+                logging.set(folder + "/logging.enabled", false);
                 return false;
+            }
             session = std::make_shared<Session>(file);
             const auto crashFiles = dir.entryList({"crash-*.txt"}, QDir::Files, QDir::Name);
             for (int i = 0; i < crashFiles.size() - 10; ++i) {
@@ -89,9 +88,10 @@ public:
                 QFile::rename(folder + "/activity.log", folder + "/activity.previous.log");
             }
         }
-        if (!flag("logging.enabled", true))
-            return false;
-        active.store(true);
+        CrashDiagnostics::initialize(reinterpret_cast<LPCWSTR>(folder.utf16()), "WHAT",
+                                     QCoreApplication::applicationVersion().toUtf8().constData());
+        active = true;
+        timer.start();
         QJsonObject versions{{"WHAT", QCoreApplication::applicationVersion()},
                              {"Qt", qVersion()},
                              {"Windows", QSysInfo::kernelVersion()},
@@ -102,7 +102,7 @@ public:
     }
 
     void snapshot(const QJsonObject &safeState) {
-        if (!active.load())
+        if (!active)
             return;
         append(QDateTime::currentDateTimeUtc().toString(Qt::ISODate).toUtf8() + " " +
                QJsonDocument(safeState).toJson(QJsonDocument::Compact) + "\n");
@@ -132,15 +132,42 @@ private:
         });
     }
 
-    bool flag(const QString &name, bool enabled) {
-        const auto path = folder + "/" + name;
-        if (!enabled)
-            return !QFile::exists(path) || QFile::remove(path);
-        if (QFile::exists(path))
-            return true;
-        QFile marker(path);
-        return marker.open(QIODevice::WriteOnly);
-    }
+    // Helpers check these files on every write. Keep the lifetime tied to this process so a
+    // forced shutdown cannot leave an opt-in behind. Never follow links or replace a directory.
+    struct PolicyFile {
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        PolicyFile() = default;
+        PolicyFile(const PolicyFile &) = delete;
+        PolicyFile &operator=(const PolicyFile &) = delete;
+        ~PolicyFile() { close(); }
+
+        void close() {
+            if (handle != INVALID_HANDLE_VALUE)
+                CloseHandle(std::exchange(handle, INVALID_HANDLE_VALUE));
+        }
+
+        bool set(const QString &path, bool enable) {
+            if (enable && handle != INVALID_HANDLE_VALUE)
+                return true;
+            close();
+            const auto file = reinterpret_cast<LPCWSTR>(path.utf16());
+            const auto attributes = GetFileAttributesW(file);
+            if (attributes != INVALID_FILE_ATTRIBUTES) {
+                if ((attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) ||
+                    !DeleteFileW(file))
+                    return false;
+            } else {
+                const auto error = GetLastError();
+                if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+                    return false;
+            }
+            if (!enable)
+                return true;
+            handle = CreateFileW(file, GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                                 FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+            return handle != INVALID_HANDLE_VALUE;
+        }
+    };
 
     void flushActivity() {
         if (activityWorker.isRunning() || pending.isEmpty())
@@ -164,6 +191,8 @@ private:
             [](bool) {});
     }
 
+    // Destroy the markers after workers have drained any accepted writes on a clean exit.
+    PolicyFile logging, dumps;
     QTimer timer;
     BackgroundWorker activityWorker{"Diagnostic activity writer"};
 
@@ -173,10 +202,9 @@ private:
     };
 
     QList<Entry> pending;
-    int dumpMode = -1;
+    bool active = false;
     QString folder;
     quint64 written = 0;
     std::shared_ptr<Session> session;
     BackgroundWorker sessionWorker{"Diagnostic session writer"};
-    inline static std::atomic_bool active{false};
 };

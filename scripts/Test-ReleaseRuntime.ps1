@@ -5,11 +5,7 @@ param([Parameter(Mandatory)][string]$ReleaseDirectory)
 $release = (Resolve-Path -LiteralPath $ReleaseDirectory).Path
 
 function Invoke-StagedRuntimeTests {
-    $sources = Get-SourceHashes
-    if ($sources.Count -ne @($state.sources.PSObject.Properties).Count) { throw 'Source files changed since compilation.' }
-    foreach ($entry in $state.sources.PSObject.Properties) {
-        if (!$sources.Contains($entry.Name) -or $sources[$entry.Name] -ne $entry.Value) { throw "Source changed since compilation: $($entry.Name)" }
-    }
+    Assert-ReleaseSourceHashes $state.sources (Get-SourceHashes)
     $runtime = Join-Path $release 'portable'
     $tests = Join-Path $release 'test-runtime'
     $logs = Join-Path $release 'validation'
@@ -31,6 +27,9 @@ function Invoke-StagedRuntimeTests {
     & "$PSScriptRoot/Invoke-TestDesktop.ps1" -Executable $shell -Arguments @(
         '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $worker,
         '-ReleaseDirectory', $release, '-Version', $state.version)
+    # The runtime suite can outlast an edit. Check again before marking either
+    # release record as passed, even if packaging is deferred.
+    Assert-ReleaseSourceHashes $state.sources (Get-SourceHashes)
 }
 
 $stageLock = Open-ReleaseStageLock $release

@@ -160,6 +160,42 @@ function stateLabel(row, original) {
     return original
 }
 
+// A card can narrow these choices. Grants are always checked independently
+// against the current entity and action before the control can run.
+function cardControls(row, card, choices) {
+    if (!card) return choices
+    if (row.domain === "climate") {
+        const collapse = card.collapsible_controls && row.state === "off"
+        return choices.filter(action => {
+            if (["climate.set_temperature", "climate.set_temperature_range"].includes(action.id))
+                return !collapse && card.show_temperature_control !== false
+            if (action.id === "climate.turn_off") return !card.disable_off
+            return !collapse || ["climate.turn_on", "climate.set_hvac_mode"].includes(action.id)
+        })
+    }
+    if (row.domain !== "media_player") return choices
+    const hide = card.hide || {}
+    const steps = card.volume_stateless === true && choices.some(a => a.id === "media_player.volume_up")
+    return choices.filter(action => {
+        switch (action.id) {
+        case "media_player.turn_on": case "media_player.turn_off": return !hide.power
+        case "media_player.volume_set": return !hide.volume && !steps
+        case "media_player.volume_up": case "media_player.volume_down": return !hide.volume
+        case "media_player.volume_mute": return !hide.mute
+        case "media_player.select_source": return !hide.source && card.source !== false
+        case "media_player.select_sound_mode": return !hide.sound_mode && card.sound_mode !== false
+        case "media_player.media_seek": return !hide.progress
+        case "media_player.media_previous_track": return !hide.controls && !hide.prev
+        case "media_player.media_next_track": return !hide.controls && !hide.next
+        case "media_player.media_play": case "media_player.media_pause": return !hide.controls && !hide.play_pause
+        case "media_player.media_stop": return !hide.controls && !hide.stop
+        case "media_player.shuffle_set": return !hide.shuffle
+        case "media_player.repeat_set": return !hide.repeat
+        default: return true
+        }
+    })
+}
+
 function controls(row, capabilities, actions) {
     const list = Array.from(capabilities || [])
     const domain = row.domain

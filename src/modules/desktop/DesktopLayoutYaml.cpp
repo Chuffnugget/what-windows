@@ -3,6 +3,7 @@
 #include "DesktopLovelace.h"
 #include "app/ConfigurationFile.h"
 #include "app/SettingsStore.h"
+#include <QCryptographicHash>
 #include "comms/NetworkServiceCamera.h"
 #include <QFile>
 #include <QHash>
@@ -14,6 +15,7 @@
 #include <QUuid>
 #include <yaml-cpp/yaml.h>
 #include <cmath>
+#include <limits>
 
 namespace {
 QString widgetType(const QString &kind) {
@@ -81,8 +83,12 @@ QJsonObject settingDefaults(const QString &kind) {
             QJsonObject options{{"icon", ""}, {"iconColor", ""}, {"visible", true},
                 {"templateHome", bindingFields({"installationId", "installationName"})}};
             if (!entry.value("navigation").toBool()) options["caption"] = "";
-            if (QStringList{"HaGauge","HaValue","HaEntity","HaSlider","HaNumber"}.contains(kind))
+            if (QStringList{"HaGauge","HaValue","HaEntity","HaSlider","HaNumber","HaGraph"}.contains(kind))
                 options["decimals"] = QJsonValue::Null;
+            if (kind == "HaGraph")
+                options["graph"] = QJsonObject{{"hours_to_show", 1}, {"points_per_hour", 120},
+                    {"graph", "line"}, {"smoothing", false}, {"line_width", 2},
+                    {"primary", QJsonObject{}}, {"entities", QJsonArray{}}};
             if (kind == "HaEntity" || kind == "HaCamera") options["cameraFps"] = 24;
             if (entry.value("navigation").toBool()) {
                 options["iconOnly"] = false;
@@ -181,6 +187,54 @@ QJsonObject DesktopLayoutYaml::decodeWidget(const QJsonObject &doc, QString &err
     if (!doc["settings"].isObject()) return fail("Widget settings must be a mapping.");
     const auto defaults = settingDefaults(kind);
     const auto settings = projectSettings(doc["settings"].toObject(), defaults, false);
+    if (kind == "HaGraph" && settings.contains("graph")) {
+        if (!settings["graph"].isObject()) return fail("Use a mapping for settings.graph.");
+        const auto graph = settings["graph"].toObject();
+        if (graph.contains("primary") && !graph["primary"].isObject())
+            return fail("Use a mapping for settings.graph.primary.");
+        if (graph.contains("entity") || graph.contains("series") || graph.contains("slots"))
+            return fail("Use display for the main reading and settings.graph.entities for other series.");
+        for (const auto &key : {"hours_to_show", "points_per_hour", "line_width", "history_interval", "update_interval"}) {
+            if (graph.contains(key) && (!graph[key].isDouble() || graph[key].toDouble() <= 0))
+                return fail(QString("Enter a positive number for settings.graph.%1.").arg(key));
+        }
+        if (graph.contains("entities") && !graph["entities"].isArray())
+            return fail("Use a list of additional entities for settings.graph.entities.");
+        const double hours = graph["hours_to_show"].toDouble(1.);
+        if (hours < 0.05 || hours > 8784 || graph["points_per_hour"].toDouble(120.) > 720)
+            return fail("Choose between 3 minutes and 366 days and up to 720 points per hour.");
+        if (graph["period"] == "5minute" && hours > 24 * 31)
+            return fail("Choose hourly or coarser statistics for more than 31 days.");
+        if (graph.contains("period") && !QStringList{"auto", "5minute", "hour", "day", "week", "month", "year"}.contains(graph["period"].toString()))
+            return fail("Choose a statistics period such as hour or day.");
+        for (const auto &suffix : {QString(), QStringLiteral("_secondary")}) {
+            const auto side = graph["y_axis"].toObject().value(suffix.isEmpty() ? "primary" : "secondary").toObject();
+            const auto bound = [&](const QString &name, double &value) {
+                const auto limit = side.contains(name) ? side.value(name) : graph[name + suffix];
+                if (limit.isUndefined() || limit.isNull()) return true;
+                const auto token = limit.toString().trimmed();
+                const bool soft = token.startsWith('~');
+                bool parsed = false;
+                const double number = limit.isDouble() ? limit.toDouble() : token.mid(soft ? 1 : 0).toDouble(&parsed);
+                if ((!limit.isDouble() && !parsed) || !std::isfinite(number)) return false;
+                if (!soft) value = number;
+                return true;
+            };
+            double lower = -std::numeric_limits<double>::infinity(), upper = -lower;
+            if (!bound("lower_bound", lower) || !bound("upper_bound", upper))
+                return fail("Use a number or a soft limit such as ~100 for each graph bound.");
+            if (lower >= upper)
+                return fail("Each lower graph bound must be below the corresponding upper bound.");
+        }
+        const auto rows = graph["entities"].toArray();
+        if (rows.size() > 15) return fail("Choose up to 15 additional graph series.");
+        static const QRegularExpression entity(QStringLiteral("\\A[a-z0-9_]+\\.[a-z0-9_]+\\z"));
+        for (const auto &row : rows) {
+            const auto id = row.isString() ? row.toString() : row.toObject()["entity"].toString();
+            if ((id.size() > 255 || !entity.match(id).hasMatch()) && !row.toObject()["static_value"].isDouble())
+                return fail("Each graph series needs an entity ID or a numeric static_value.");
+        }
+    }
     if (kind == "Monitor" && settings.contains("monitorId")) {
         static const QRegularExpression id(QStringLiteral("\\A[0-9a-f]{24}\\z"));
         const auto target = settings.value("monitorId");
@@ -330,10 +384,11 @@ QJsonObject DesktopLayoutYaml::read(const QString &path, QString &error) {
     return read(file, error);
 }
 
-QJsonObject DesktopLayoutYaml::read(QFile &file, QString &error) {
+QJsonObject DesktopLayoutYaml::read(QFile &file, QString &error, QByteArray *digest) {
     QByteArray bytes;
     error = ConfigurationFile::readComplete(file, bytes, DesktopArchive::maximumBytes);
     if (!error.isEmpty()) return {};
+    if (digest) *digest = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
     // Existing files were written by Qt's JSON encoder. Keep its exact string
     // and number handling for legacy documents, including escaped Unicode.
     if (bytes.trimmed().startsWith('{')) {
@@ -345,8 +400,9 @@ QJsonObject DesktopLayoutYaml::read(QFile &file, QString &error) {
     return parse(bytes, error);
 }
 
-QJsonObject DesktopLayoutYaml::readLocalProfile(const QString &path, QString &error) {
-    auto document = read(path, error);
+QJsonObject DesktopLayoutYaml::readLocalProfile(const QString &path, QString &error, QByteArray *digest) {
+    QFile file(path);
+    auto document = read(file, error, digest);
     if (!error.isEmpty()) return {};
     if (document.value("layout_version") == QJsonValue(1)) {
         // Earlier boards snapped an accepted position after clamping it. The largest
@@ -375,7 +431,7 @@ QJsonObject DesktopLayoutYaml::readLocalProfile(const QString &path, QString &er
     return decodeProfile(document, error);
 }
 
-QString DesktopLayoutYaml::write(const QString &path, const QJsonObject &document) {
+QString DesktopLayoutYaml::write(const QString &path, const QJsonObject &document, QByteArray *digest) {
     const auto bytes = encode(document);
     // The profile and archive wrappers also consume the reader's depth and value budgets.
     // Check the actual bytes before replacing a working file.
@@ -383,6 +439,18 @@ QString DesktopLayoutYaml::write(const QString &path, const QJsonObject &documen
     parse(bytes, error);
     if (!error.isEmpty()) return error;
     QSaveFile file(path);
-    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size() || !file.commit()) return file.errorString();
+    if (!file.open(QIODevice::WriteOnly) || file.write(bytes) != bytes.size()) return file.errorString();
+    if (digest && QFile::exists(path)) {
+        // Check after serialization, immediately before commit. An empty
+        // placeholder can still be recovered by an outstanding local save.
+        QFile current(path);
+        QByteArray previous;
+        const auto failure = ConfigurationFile::readComplete(current, previous, DesktopArchive::maximumBytes);
+        if (!failure.isEmpty()) return QStringLiteral("Cannot verify %1 before saving: %2").arg(path, failure);
+        if (!previous.isEmpty() && QCryptographicHash::hash(previous, QCryptographicHash::Sha256) != *digest)
+            return QStringLiteral("%1 changed outside WHAT. The file was preserved. Move it aside to save your local edits, or switch away and back to reload it if you have no pending edits.").arg(path);
+    }
+    if (!file.commit()) return file.errorString();
+    if (digest) *digest = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
     return {};
 }

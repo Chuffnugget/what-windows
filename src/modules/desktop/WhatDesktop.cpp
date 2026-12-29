@@ -7,6 +7,7 @@
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
+#include <QQuickGraphicsConfiguration>
 #include <QQuickWindow>
 #include <QScreen>
 #include <QSurfaceFormat>
@@ -347,6 +348,11 @@ bool WhatDesktop::showCanvas(bool asWindow, bool activate) {
         auto format = window_->format();
         format.setAlphaBufferSize(8);
         window_->setFormat(format);
+        // GPU timestamps must be requested before the Desktop scene graph starts.
+        // The main WHAT window keeps its own graphics configuration.
+        auto graphics = window_->graphicsConfiguration();
+        graphics.setTimestamps(true);
+        window_->setGraphicsConfiguration(graphics);
         window_->setObjectName("whatDesktopWindow");
         window_->setIcon(QGuiApplication::windowIcon());
         connect(window_, &QWindow::xChanged, this, &WhatDesktop::updateMainWindowGlow);
@@ -374,9 +380,10 @@ bool WhatDesktop::showCanvas(bool asWindow, bool activate) {
     // On a mode change the old frame belongs to the other mode. Leave the
     // geometry alone until the new window flags have taken effect.
     if (!window_->handle()) placeOnMonitor(true, bounds);
-    if (testing_) {
-        window_->setFlags(asWindow ? Qt::WindowFlags(Qt::Tool | Qt::WindowTitleHint)
-                                   : Qt::WindowFlags(Qt::Tool | Qt::FramelessWindowHint));
+    // Only pinning needs an isolated test path. Use the real decorated
+    // frame refresh on restore so Windows reports its current margins.
+    if (testing_ && !asWindow) {
+        window_->setFlags(Qt::Tool | Qt::FramelessWindowHint);
         placement_->showCanvas(activate);
     } else if (asWindow) {
         placement_->showNormal(activate);
@@ -427,6 +434,14 @@ bool WhatDesktop::flush() {
         return false;
     }
     return true;
+}
+QFuture<bool> WhatDesktop::flushForExport() {
+    if (!backend_) return QtFuture::makeReadyValueFuture(true);
+    QVariant result;
+    if (window_ && (!QMetaObject::invokeMethod(window_, "snapshotForExport", Q_RETURN_ARG(QVariant, result))
+                    || !result.toBool()))
+        return QtFuture::makeReadyValueFuture(false);
+    return backend_->flushForExport();
 }
 bool WhatDesktop::prepareForExit() {
     // aboutToQuit is too late to cancel a voluntary exit. Keep the live board

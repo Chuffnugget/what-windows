@@ -1,6 +1,7 @@
 #include "app/SettingsStore.h"
 #include "DesktopIconOptions.h"
 #include "SensorTrayManager.h"
+#include "SensorPresentation.h"
 #include "SensorSearch.h"
 #include "TrayUi.h"
 #include <QJsonDocument>
@@ -23,18 +24,18 @@
 #include "modules/desktop/DesktopIconLibrary.h"
 
 namespace {
-QString unit(const QVariantMap &reading) {
-    const auto symbol = reading["unit"].toString();
-    if (symbol == "C")
-        return QString::fromUtf8("°C");
-    if (symbol == "F")
-        return QString::fromUtf8("°F");
-    return symbol;
-}
-
-bool usable(const QVariantMap &reading) {
-    return reading.value("available", false).toBool() && reading.contains("value") &&
-           !reading["value"].isNull();
+bool usable(const QVariantMap &reading, double *numeric = nullptr) {
+    if (!reading.value("available", false).toBool() || reading["value"].isNull())
+        return false;
+    if (reading["kind"] != "number")
+        return true;
+    bool ok = false;
+    const double value = reading["value"].toDouble(&ok);
+    if (!ok || !std::isfinite(value))
+        return false;
+    if (numeric)
+        *numeric = value;
+    return true;
 }
 
 QVariantMap defaults(QString id, QString name) {
@@ -72,13 +73,16 @@ SensorTrayManager::SensorTrayManager(const QString &file, bool testing, QObject 
     pickerJob.onStatus = [this](QString error) {
         if (error.isEmpty() || !pickerActive)
             return;
-        lastError = "Could not prepare the sensor list: " + error;
+        // A superseded search can fail after a new one has been queued.
+        if (!pickerPending) {
+            pickerError = "Could not prepare the sensor list: " + error;
+            pickerModelData.replace({});
+        }
         preparePicker();
-        emit valuesChanged();
         emit pickerChanged();
     };
     taskbar = new TaskbarIconManager(file, testing, this);
-    connect(taskbar, &TaskbarIconManager::openRequested, this, &SensorTrayManager::openRequested);
+    connect(taskbar, &TaskbarIconManager::openRequested, this, [this] { emit openRequested(true); });
     connect(taskbar, &TaskbarIconManager::desktopActionRequested, this, &SensorTrayManager::desktopActionRequested);
     auto primary = mainDefaults();
     const auto stored =
@@ -104,7 +108,8 @@ SensorTrayManager::SensorTrayManager(const QString &file, bool testing, QObject 
 }
 
 QString SensorTrayManager::compact(const QVariantMap &reading) {
-    if (!usable(reading))
+    double number = 0;
+    if (!usable(reading, &number))
         return QString::fromUtf8("-");
     if (reading["kind"] == "binary")
         return reading["value"].toBool() ? "On" : "Off";
@@ -112,10 +117,6 @@ QString SensorTrayManager::compact(const QVariantMap &reading) {
         return QString::fromUtf8("IMG");
     if (reading["kind"] != "number")
         return reading["value"].toString().left(4);
-    bool ok = false;
-    const double number = reading["value"].toDouble(&ok);
-    if (!ok || !std::isfinite(number))
-        return QString::fromUtf8("-");
     const double magnitude = std::abs(number);
     if (magnitude >= 1e12)
         return QString::number(number, 'g', 2);
@@ -136,26 +137,41 @@ QString SensorTrayManager::tooltip(const QVariantMap &reading) {
     const auto title = (source.isEmpty() ? QString() : source + " / ") +
         (reading["group"].toString().isEmpty() ? QString() : reading["group"].toString() + " / ") +
         reading["name"].toString();
-    if (!usable(reading))
-        return title + "\nUnavailable";
+    double number = 0;
+    if (!usable(reading, &number))
+        return NativeSensorIcon::boundedTip(title, 115) + "\nUnavailable";
+    const auto symbol = SensorPresentation::unit(reading);
     QString value;
     if (reading["kind"] == "number") {
-        const bool temperature = reading["source"] != "flux" &&
-                                 QStringList{"C", "°C", "F", "°F", "K"}.contains(reading["unit"].toString());
-        value = QString::number(reading["value"].toDouble(), temperature ? 'f' : 'g', temperature ? 1 : 15);
-    }
-    else if (reading["kind"] == "binary")
+        const bool flux = reading["source"] == "flux";
+        const bool temperature = symbol == "°C" || symbol == "°F" || symbol == "K";
+        // Match SensorsPage.showValue. The f.lux fade setting may be smaller
+        // than a hundredth and its original precision is significant.
+        if (flux && reading["id"] == "flux_unit_fade") {
+            value = QString::number(number, 'g', 15);
+        } else {
+            const int digits = symbol == "B" || (flux && symbol == "K") ? 0 : temperature ? 1 : 2;
+            value = QString::number(number, 'f', digits);
+            if (digits == 2) {
+                while (value.endsWith('0'))
+                    value.chop(1);
+                if (value.endsWith('.'))
+                    value.chop(1);
+            }
+            if (value == "-0" || value == "-0.0")
+                value.remove(0, 1);
+        }
+    } else if (reading["kind"] == "binary")
         value = reading["value"].toBool() ? "On" : "Off";
     else if (reading["kind"] == "image")
         // Never put the Base64 payload into a tray tip.
         value = QString::fromUtf8("Image");
     else
         value = reading["value"].toString();
-    const auto symbol = unit(reading);
     if (!symbol.isEmpty())
         value += " " + symbol;
     // Windows limits tray tips: keep the formatted reading before a long sensor path.
-    return value + "\n" + title.left(qMax(0, 126 - int(value.size())));
+    return NativeSensorIcon::boundedTip(value + "\n" + title);
 }
 
 QImage SensorTrayManager::render(const QString &text, const QVariantMap &style, int size) {
@@ -270,6 +286,10 @@ void SensorTrayManager::invalidatePickerCatalogue(const QSet<QString> &revoked) 
         ++pickerGeneration;
         pickerPending = true;
         pickerModelData.replace({});
+        if (!pickerPreviews.isEmpty()) {
+            pickerPreviews.clear();
+            emit pickerPreviewsChanged();
+        }
         emit pickerChanged();
     }
 }
@@ -331,6 +351,7 @@ QVariantList pickerRows(const QHash<QString, QVariantMap> &readings, const QStri
 
 void SensorTrayManager::searchPicker(const QString &query, const QVariantMap &collapsed) {
     pickerActive = true;
+    pickerError.clear();
     taskbar->setChoices(availableChoices());
     pickerQuery = query;
     pickerCollapsed = collapsed;
@@ -342,6 +363,7 @@ void SensorTrayManager::searchPicker(const QString &query, const QVariantMap &co
 
 void SensorTrayManager::closePicker() {
     pickerActive = false;
+    pickerError.clear();
     taskbar->setChoices(readings);
     if (!pickerPreviews.isEmpty()) {
         pickerPreviews.clear();
@@ -365,8 +387,10 @@ void SensorTrayManager::preparePicker() {
     pickerJob.submit([snapshot, query, collapsed] { return pickerRows(snapshot, query, collapsed); },
                      [this, generation](QVariantList rows) {
                          // A closed picker or newer search must never receive an older result.
-                         if (pickerActive && generation == pickerGeneration)
+                         if (pickerActive && generation == pickerGeneration) {
+                             pickerError.clear();
                              pickerModelData.replace(rows);
+                         }
                          preparePicker();
                          emit pickerChanged();
                      });
@@ -695,7 +719,7 @@ void SensorTrayManager::activate(const QString &id) {
         if (entry["id"] != id) continue;
         if (DesktopIconOptions::isDesktop(entry)) {
             if (desktopEnabled_) emit desktopActionRequested(DesktopIconOptions::action(entry));
-        } else emit openRequested();
+        } else emit openRequested(false);
         return;
     }
 }

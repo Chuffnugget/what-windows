@@ -379,10 +379,17 @@ QString DesktopDocuments::filters() {
 }
 
 bool DesktopDocuments::supports(const QUrl &url) {
-    if (!url.isLocalFile() || !url.host().isEmpty() || url.hasQuery() || url.hasFragment()) return false;
+    if (!url.isValid() || !url.isLocalFile() || !url.authority().isEmpty() || url.hasQuery() || url.hasFragment())
+        return false;
     const auto path = QDir::fromNativeSeparators(url.toLocalFile());
-    if (path.size() < 4 || path.size() > 32767 || !path[0].isLetter() || path.mid(1,2) != ":/" ||
-        path.mid(2).contains(':') || path.contains(QChar::Null)) return false;
+    // Validate without touching a possibly disconnected mapped drive on the GUI thread.
+    static const QRegularExpression invalid(R"([<>:"|?*\x00-\x1f])");
+    static const QRegularExpression device(
+        R"(/(?:CON|PRN|AUX|NUL|COM[0-9\x{b9}\x{b2}\x{b3}]|LPT[0-9\x{b9}\x{b2}\x{b3}]|CONIN\$|CONOUT\$) *(?:\.|/|$))",
+        QRegularExpression::CaseInsensitiveOption);
+    if (path.size() < 4 || path.size() > 32767 || path[0].toUpper() < u'A' || path[0].toUpper() > u'Z' ||
+        path.mid(1,2) != ":/" || invalid.match(path, 2).hasMatch() || device.match(path).hasMatch())
+        return false;
     return formats.contains(QFileInfo(path).suffix().toLower());
 }
 

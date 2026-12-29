@@ -11,7 +11,7 @@ QVariantMap Controller::moduleIssues() const {
     const auto reader = [&](const QString &module, const QJsonObject &data,
                             const QElapsedTimer &clock, bool healthy, const QString &label = QString{}) {
         // An invalid clock means no result yet, not a failed first connection.
-        if (!clock.isValid() || healthy)
+        if ((!clock.isValid() && !data["connected"].toBool()) || healthy)
             return;
         const auto message = data["connected"].toBool()
                                  ? "Readings have stopped updating. Check the source application and retry."
@@ -39,9 +39,7 @@ QVariantMap Controller::moduleIssues() const {
     }
 
     if (icueDirectEnabled())
-        reader("icue", icueData, icueClock,
-               icueData["connected"].toBool() && icueClock.isValid() && icueClock.elapsed() < 15000,
-               "RGB SDK: ");
+        reader("icue", icueData, icueClock, icueDirectHealthy(), "RGB SDK: ");
     if (icueAutomationEnabled())
         reader("icue", automationData, automationClock,
                icueAutomationState()["connected"].toBool(), "Automation: ");
@@ -81,7 +79,7 @@ QVariantMap Controller::moduleIssues() const {
     worker("windows", "Power plans", controlPermissions()["power_plan"].toBool());
     worker("windows", "Displays", displaysEnabled());
     worker("windows", "Dynamic Lighting", settings.value("modules/windows/lighting", false).toBool());
-    if (windowsClock.isValid() && windowsClock.elapsed() >= qMax(30000, sampleTimer.interval() * 3))
+    if (windowsClock.isValid() && !windowsHealthy())
         add("windows", "Windows readings have stopped updating.");
     if (displaysEnabled() && displayInfo.contains("available") && !displayInfo["available"].toBool())
         add("windows", "Displays: " + displayInfo["status"].toString());

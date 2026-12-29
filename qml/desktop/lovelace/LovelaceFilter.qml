@@ -126,8 +126,8 @@ Item {
     // Evaluate the current page once after the batch. Keep only the decisions,
     // never an extra copy of a revoked reading or a previous home's rows.
     property var matches: []
-    readonly property real ruleWidth: viewport?.screenWidth ?? viewport?.width ?? width
-    readonly property real ruleHeight: viewport?.screenHeight ?? viewport?.height ?? height
+    readonly property real ruleWidth: viewport?.screenWidth ?? viewport?.width ?? filter.Window.window?.width ?? 0
+    readonly property real ruleHeight: viewport?.screenHeight ?? viewport?.height ?? filter.Window.window?.height ?? 0
     function invalidatePage() {
         if (matches.length) matches = [];
         Qt.callLater(evaluatePageRequested);

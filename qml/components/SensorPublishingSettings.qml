@@ -6,6 +6,9 @@ import "../controls"
 ColumnLayout {
     id: settings
 
+    // Let the section narrow below the two-column grid's minimum so it can wrap again.
+    Layout.minimumWidth: 0
+
     required property var controller
     required property var status
     signal notification(string message)
@@ -85,12 +88,14 @@ ColumnLayout {
 
     GridLayout {
         visible: settings.custom
-        Layout.fillWidth: true
-        columns: width >= 360 ? 2 : 1
+        // The fixed-size inputs keep the grid as narrow as one column when stacked.
+        readonly property real singleRowWidth: normalColumn.implicitWidth + fastColumn.implicitWidth + columnSpacing
+        columns: settings.width >= Math.max(360, singleRowWidth) ? 2 : 1
         columnSpacing: Theme.spaceM
         rowSpacing: Theme.spaceS
 
         ColumnLayout {
+            id: normalColumn
             spacing: Theme.spaceXs
             HintLabel { text: qsTr("Normal interval") }
             NumberInput {
@@ -107,6 +112,7 @@ ColumnLayout {
         }
 
         ColumnLayout {
+            id: fastColumn
             spacing: Theme.spaceXs
             HintLabel { text: qsTr("Fast interval") }
             NumberInput {

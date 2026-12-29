@@ -10,6 +10,7 @@ MenuItem {
 
     contentItem: Text {
         textFormat: Text.PlainText
+        font.family: item.font.family
         text: item.text
         color: item.enabled ? Theme.ink : Theme.muted
         font.pixelSize: Theme.fontBody

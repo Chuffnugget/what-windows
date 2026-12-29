@@ -1,4 +1,5 @@
 #include "NativeLayout.h"
+#include "BeacnAudio.h"
 #include <QCoreApplication>
 #include "InstalledFiles.h"
 #include <QtConcurrent/QtConcurrentRun>
@@ -35,7 +36,6 @@
 #include <setupapi.h>
 #include <winusb.h>
 #include <objbase.h>
-#include <mmdeviceapi.h>
 #include <propsys.h>
 #include <oleauto.h>
 #if __has_include(<UIAutomation.h>)
@@ -1122,8 +1122,6 @@ BeacnBackend::BeacnBackend(QObject *parent) : QObject(parent), m_dllPath(default
     m_beacnAppPollTimer->setTimerType(Qt::PreciseTimer);
     connect(m_beacnAppPollTimer, &QTimer::timeout, this, &BeacnBackend::pollBeacnAppFaders);
 #endif
-
-    refreshProfile();
 }
 
 BeacnBackend::~BeacnBackend() {
@@ -1304,13 +1302,17 @@ bool BeacnBackend::tryConnectDriver() {
 
     if (!refreshDeviceInfo())
         appendLog(QStringLiteral("Connected, but one or more device-info queries failed"));
-    if (!refreshMatrix()) {
+    // Apply the same readiness check as recordTick. Otherwise a driver that
+    // opens but never returns a sample rate resets the retry delay every time.
+    const bool audio = m_installation.value("audioMode").toBool();
+    if (audio ? m_sampleRate == 0 : !refreshMatrix()) {
         disconnectDriver();
         m_reconnectPending = true;
         emit connectedChanged();
         updateStatus("Device unavailable. Retrying automatically.");
         return false;
     }
+    // Read legacy presets only after discovery has identified the app.
     refreshProfile();
     refreshNativeStates();
     m_reconnectPending = false;
@@ -2445,6 +2447,11 @@ bool BeacnBackend::refreshDeviceInfo() {
     if (!m_sampleRate)
         ok = false;
     appendLog(QStringLiteral("Sample rate: %1 Hz").arg(m_sampleRate));
+    if (m_installation.value("audioMode").toBool()) {
+        m_mixerVersion = QStringLiteral("Windows audio");
+        emit deviceInfoChanged();
+        return ok;
+    }
 
     std::uint32_t mixerMajor = 0;
     std::uint32_t mixerMinor = 0;
@@ -3106,6 +3113,8 @@ bool BeacnBackend::compareBaseline() {
 }
 
 void BeacnBackend::refreshProfile() {
+    if (m_installation.value("audioMode").toBool())
+        return; // This release uses lastLoaded.profiles, never the newest preset.
     const QString docs = QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation);
     QDir dir(docs + QStringLiteral("/BEACN/profiles/MixerProfiles"));
     if (!dir.exists()) {
@@ -3544,6 +3553,8 @@ QString BeacnBackend::nativeSourceName(int sourcePair) const {
 }
 
 void BeacnBackend::refreshNativeStates(bool allowDiscovery) {
+    if (m_installation.value("audioMode").toBool())
+        return;
     m_nativeFaders.clear();
     m_nativeBase = 0;
     m_nativeBirth = 0;
@@ -4061,9 +4072,11 @@ void BeacnBackend::recordTick() {
     QElapsedTimer elapsed;
     elapsed.start();
     m_recordTick = true;
-    const bool ok = refreshMatrix();
+    const bool audio = m_installation.value("audioMode").toBool();
+    bool ok = audio || refreshMatrix();
     if (ok)
         refreshSampleRate();
+    if (audio) ok = m_sampleRate != 0;
     m_recordTick = false;
     const qint64 duration = elapsed.elapsed();
     refreshNativeStates();
@@ -4085,6 +4098,7 @@ void BeacnBackend::recordTick() {
         emit recordingChanged();
         return;
     }
+    if (audio) return;
     if (duration > 500) {
         // Reads are serialized off the GUI thread in WHAT. Keep observing after
         // a slow sample so UI/HA state cannot silently become stale indefinitely.
@@ -4431,35 +4445,7 @@ void BeacnBackend::readGlobalState(void *handle, quintptr base, const QVector<qu
             }
         }
     }
-    QStringList windowsDefaults;
-    const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    IMMDeviceEnumerator *enumerator = nullptr;
-    if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
-                                   __uuidof(IMMDeviceEnumerator), reinterpret_cast<void **>(&enumerator)))) {
-        const PROPERTYKEY friendlyName = {
-            {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}}, 14};
-        for (int i = 0; i < 4; ++i) {
-            QString name;
-            IMMDevice *device = nullptr;
-            IPropertyStore *properties = nullptr;
-            if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(i < 2 ? eCapture : eRender,
-                                                              i % 2 ? eCommunications : eConsole, &device))) {
-                if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, &properties))) {
-                    PROPVARIANT value{};
-                    if (SUCCEEDED(properties->GetValue(friendlyName, &value)) && value.vt == VT_LPWSTR)
-                        name = QString::fromWCharArray(value.pwszVal);
-                    PropVariantClear(&value);
-                    properties->Release();
-                }
-                device->Release();
-            }
-            windowsDefaults.append(name);
-        }
-        enumerator->Release();
-    }
-    if (SUCCEEDED(com))
-        CoUninitialize();
-    state.insert("windowsDefaults", windowsDefaults);
+    state.insert("windowsDefaults", BeacnAudio::windowsDefaults());
 
     valid.clear();
     for (auto p : osds)

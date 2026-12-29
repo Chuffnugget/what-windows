@@ -7,6 +7,10 @@ ModuleCard {
     id: obsSettings
 
     moduleKey: "obs"
+    function useDetectedPort(value) {
+        if (value >= port.from && value <= port.to)
+            port.value = value;
+    }
     heading: "OBS Studio"
     summary: "Monitor streams, recordings, scenes and rendering performance"
     keywords: "obs studio stream recording replay buffer virtual camera scene websocket fps skipped frames"

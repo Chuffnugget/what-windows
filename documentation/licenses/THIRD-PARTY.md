@@ -1,7 +1,7 @@
 # Third-party components in the Windows binary
 
 WHAT source is LGPL-3.0-or-later. This package dynamically links Qt and
-OpenSSL; users may replace these libraries and rebuild/relink WHAT. All our
+OpenSSL. Users may replace these libraries and rebuild or relink WHAT. All our
 C++/QML source and build scripts are provided in the matching Source.zip release asset.
 The matching Qt source archives are published alongside each release. Rebuilding
 instructions are in `documentation/REBUILDING.md` in the source checkout and
@@ -12,8 +12,13 @@ engineering for debugging modified library versions.
 
 Copyright The Qt Company and other Qt contributors. Uses Qt Base (Core, GUI,
 Widgets, Network, OpenGL, Concurrent), Qt Declarative (QML, Quick, Controls, Layouts, Shapes),
-Qt WebSockets, Qt Image Formats and Qt SVG, under their LGPLv3 option. No Qt MQTT, HTTP Server,
-Virtual Keyboard or Lottie module is required or shipped.
+Qt WebSockets, Qt Image Formats and Qt SVG, under their LGPLv3 option. The
+build uses the Qt Shader Tools compiler. WHAT does not ship Qt Charts, Qt MQTT,
+Qt HTTP Server, Qt Virtual Keyboard, Qt WebEngine or Qt Lottie.
+
+Qt Image Formats includes libtiff 4.7.2 and libwebp 1.6.0 in the TIFF and WebP
+plugins. See `licenses/qtimageformats/src/3rdparty/libtiff/COPYRIGHT` and
+`licenses/qtimageformats/src/3rdparty/libwebp/` for licence and patent notices.
 
 Exact, unmodified corresponding source is freely available from Qt:
 https://download.qt.io/archive/qt/6.11/6.11.2/single/qt-everywhere-src-6.11.2.tar.xz
@@ -23,21 +28,34 @@ https://download.qt.io/archive/qt/6.11/6.11.2/submodules/
 The source tree preserves Qt's licence texts and embedded third-party notices
 under `licenses/` and `documentation/licenses/`. Binary releases combine them
 under `licenses/`. `qt_attribution.json` files identify
-third-party packages and their terms. The supplied upstream module SBOMs are
-broader than this application's deployed subset and include source/build
-components not used at runtime. Example programs, test fixtures and Qt licence-
-checking tools are omitted from this notices directory; the matching Qt source
-archives contain them. Qt itself is dynamically linked without local source
+third-party packages and their terms. Binary releases use the target MSVC
+kit's module inventories in `licenses/sbom/`. The checkout's historical MinGW
+inventories are excluded from binary releases. Upstream inventories also include
+build tools and optional components. For the actual deployed DLLs and their
+hashes, use `licenses/DEPENDENCIES.json`. Qt itself is dynamically linked without local source
 modifications. Use a Qt kit matching the release architecture to build replacement DLLs.
 
 ## OpenSSL
 
 Copyright The OpenSSL Project Authors. Apache License 2.0 (included).
 The generated DEPENDENCIES.json records the actual deployed library versions,
-hashes and build-tool provenance. No FIPS validation is claimed. CI uses Qt's
-OpenSSL toolkit for Windows x64; local builds require MSVC import libraries.
-Upstream source: https://github.com/openssl/openssl
-Qt toolkit distribution: https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/tools_opensslv3_x64/
+hashes and build-tool provenance. No FIPS validation is claimed. CI builds
+OpenSSL 3.5.9 for x64 and ARM64 from the SHA-256 pinned source archive in
+`scripts/Prepare-OpenSSL.ps1`. Local builds require matching MSVC import libraries.
+[Upstream release](https://github.com/openssl/openssl/releases/tag/openssl-3.5.9)
+
+## Desktop icons
+
+The filtered Material Design Icons catalogue uses `@mdi/svg` 7.4.47. Binary
+releases include the Apache-2.0 and MIT notices, the package licence and
+`provenance.json` in `licenses/mdi/`. See `BRAND-ASSETS.md` for other artwork.
+
+## Corsair iCUE SDK 4.0.84
+
+The x64 Windows helper uses the unmodified Corsair SDK DLL. The x64 release
+includes Corsair's Overview and Reference document with its EULA under
+`licenses/Corsair-SDK-Overview-and-EULA.pdf`. See `Corsair-SDK.txt` and
+`REDISTRIBUTION.md` for provenance and redistribution questions.
 
 ## Microsoft Visual C++ runtime
 

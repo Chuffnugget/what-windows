@@ -80,6 +80,35 @@ public:
 class UpdateTests : public QObject {
     Q_OBJECT
 private slots:
+    void testModeLeavesTheRegularProfileAlone() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        {
+            UpdateManager test(dir.path(), true);
+            test.setBetaUpdates(true);
+            test.setAutomatic(false);
+            QCOMPARE(test.settings.status(), QSettings::NoError);
+        }
+        QVERIFY(!QFile::exists(dir.filePath("settings.yaml")));
+        QVERIFY(QFile::exists(dir.filePath("test-settings.yaml")));
+        FixtureNetwork network;
+        UpdateManager normal(dir.path(), false);
+        normal.transport = &network;
+        QVERIFY(normal.settings.value("updates/automatic", true).toBool());
+        QVERIFY(!normal.settings.value("updates/beta", false).toBool());
+        normal.settings.setValue("updates/private", "regular fixture");
+        normal.settings.sync();
+        {
+            UpdateManager test(dir.path(), true);
+            QVERIFY(!test.settings.value("updates/automatic", true).toBool());
+            QVERIFY(test.settings.value("updates/beta", false).toBool());
+            QVERIFY(!test.automaticCheckTimer.isActive());
+        }
+        normal.settings.sync();
+        QCOMPARE(normal.settings.value("updates/private").toString(), "regular fixture");
+        QVERIFY(network.requests.isEmpty());
+    }
+
     void removesOldFinishedPayloadsAndPreservesActiveDownloads() {
         QTemporaryDir dir;
         QDir updates(dir.filePath("updates"));
@@ -610,11 +639,13 @@ private slots:
 
     void automaticChecksRespectDisabledPreferenceAtStartup() {
         QTemporaryDir dir;
+        FixtureNetwork network;
         {
-            UpdateManager updater(dir.path(), true);
+            // Save the preference on the same profile as the next launch.
+            UpdateManager updater(dir.path(), false);
+            updater.transport = &network;
             updater.setAutomatic(false);
         }
-        FixtureNetwork network;
         network.statusCode = 404;
         UpdateManager updater(dir.path(), false);
         updater.transport = &network;

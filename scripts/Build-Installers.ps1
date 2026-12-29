@@ -31,13 +31,7 @@ try {
     if ($untestedArm64) { Write-Warning 'Packaging ARM64 without runtime testing. Compilation and architecture checks do not verify that WHAT runs correctly on ARM64.' }
     & "$PSScriptRoot/Test-RuntimeArchitecture.ps1" -Runtime $state.runtime -Architecture $Architecture
     $currentSources = Get-SourceHashes
-    foreach ($property in $state.sources.PSObject.Properties) {
-        if (!$currentSources.Contains($property.Name) -or $currentSources[$property.Name] -ne $property.Value) { throw "Source changed since Release build: $($property.Name). Run Build-Release.ps1 again." }
-    }
-    if ($currentSources.Count -ne @($state.sources.PSObject.Properties).Count) {
-        $added = @($currentSources.Keys | Where-Object { $_ -notin $state.sources.PSObject.Properties.Name })
-        throw "Source files added since Release build: $($added -join ', '). Run Build-Release.ps1 again."
-    }
+    Assert-ReleaseSourceHashes $state.sources $currentSources
     $runtime = [string]$state.runtime
     $runtimeHashes = Get-Content -LiteralPath "$runtime/SHA256SUMS.json" -Raw | ConvertFrom-Json
     if (@(Get-ChildItem -LiteralPath $runtime -File -Recurse | Where-Object Name -ne 'SHA256SUMS.json').Count -ne @($runtimeHashes.PSObject.Properties).Count) { throw 'Unexpected files in the release runtime. Run Build-Release.ps1 again.' }
@@ -203,6 +197,9 @@ using System.Reflection;
         Invoke-Checked $compiler $compileArgs
         & "$PSScriptRoot/Invoke-TestDesktop.ps1" -Executable $setupExe -Arguments @('--verify-payload', $Architecture)
         $report = [ordered]@{ runtimeTests=$state.tests; version=$state.version; installer=$setupExe; portable=$portableZip; installerSha256=(Get-FileHash $setupExe).Hash; portableSha256=(Get-FileHash $portableZip).Hash; publisher=$subject; updatePackage=$updatePackage; updateManifest="$output/$updateManifest" }
+        # Packaging reads live assets, setup sources and optional archive inputs.
+        # A concurrent edit must not advance either installer report.
+        Assert-ReleaseSourceHashes $state.sources (Get-SourceHashes)
         $report | ConvertTo-Json | Set-Content -LiteralPath "$output/artifacts.json" -Encoding UTF8
         $report | ConvertTo-Json | Set-Content -LiteralPath "$ProjectRoot/build/latest-installers$suffix.json" -Encoding UTF8
         Write-Host "Installers ready: $output" -ForegroundColor Green

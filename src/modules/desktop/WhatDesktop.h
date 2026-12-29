@@ -1,5 +1,6 @@
 #pragma once
 #include <QObject>
+#include <QFuture>
 #include <QAbstractNativeEventFilter>
 #include <QPointer>
 #include <QRect>
@@ -62,6 +63,7 @@ public:
     void performIconAction(const QString &action);
     Q_INVOKABLE void close();
     bool flush();
+    QFuture<bool> flushForExport();
     bool prepareForExit();
     void shutdown();
 public slots:

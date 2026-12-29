@@ -10,7 +10,9 @@ bool Controller::voicemeeterHealthy() const {
 QVariantMap Controller::voicemeeterState() const {
     auto state = voicemeeterUi;
     state["enabled"] = moduleEnabled("voicemeeter");
-    state["connected"] = voicemeeterHealthy();
+    const auto current = readerState(voicemeeterData, state.value("enabled").toBool(), voicemeeterHealthy());
+    state["connected"] = current["connected"].toBool();
+    state["status"] = current["status"].toString();
     state["control_enabled"] = settings.value("modules/voicemeeter/control", false).toBool();
     state["cloud"] = settings.value("modules/voicemeeter/cloud", false).toBool();
     return state;

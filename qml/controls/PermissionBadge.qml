@@ -40,6 +40,7 @@ Control {
         id: label
         text: badge.text
         textFormat: Text.PlainText
+        font.family: badge.font.family
         color: badge.foreground
         font.pixelSize: badge.compact ? Theme.fontBadge : Theme.fontSmall
         font.weight: Font.DemiBold

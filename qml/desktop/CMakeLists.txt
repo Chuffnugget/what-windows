@@ -15,6 +15,7 @@ qt_add_qml_module(what_desktop
         WidgetInspector.qml
         WidgetStudio.qml
         WidgetGallery.qml
+        WidgetSample.qml
         WidgetYamlEditor.qml
         TemplateFields.js
         WidgetTemplateValue.qml
@@ -35,6 +36,7 @@ qt_add_qml_module(what_desktop
         controls/RailButton.qml
         controls/ActionButton.qml
         controls/QuietButton.qml
+        controls/ReadyRepeater.qml
         controls/InputField.qml
         controls/OptionCheckBox.qml
         controls/ValueSlider.qml
@@ -47,12 +49,15 @@ qt_add_qml_module(what_desktop
         lovelace/LovelaceDashboard.qml
         lovelace/LovelacePageLinker.qml
         lovelace/LovelaceCard.qml
+        lovelace/NestedCard.qml
         lovelace/LovelaceLeaf.qml
+        lovelace/LovelaceSensorRing.qml
         lovelace/LayoutGroup.qml
         lovelace/LovelaceFilter.qml
         lovelace/LovelaceLayout.js
         lovelace/Community.js
         lovelace/CommunitySelector.qml
+        lovelace/LovelaceTabCache.qml
         lovelace/CommunityEntities.qml
         lovelace/DisplayPreview.qml
         lovelace/LeafCards.js
@@ -60,7 +65,11 @@ qt_add_qml_module(what_desktop
         lovelace/LovelaceSource.qml
         lovelace/LovelaceInspector.qml
         lovelace/LovelaceEditor.qml
+        lovelace/DashboardImport.qml
+        lovelace/CardOptions.qml
+        lovelace/CardOptionFields.js
         lovelace/Editor.js
+        lovelace/DashboardSelection.js
         WidgetCard.qml
         widgets/MissingWidget.qml
         widgets/MonitorControls.qml
@@ -89,6 +98,11 @@ qt_add_qml_module(what_desktop
         widgets/homeassistant/details/ForecastTile.qml
         widgets/homeassistant/details/GroupTile.qml
         widgets/homeassistant/details/HistoryTile.qml
+        widgets/homeassistant/details/Graph.js
+        widgets/homeassistant/details/GraphSeries.qml
+        widgets/homeassistant/details/GraphView.qml
+        widgets/homeassistant/details/GraphPlot.qml
+        widgets/homeassistant/GraphInspector.qml
         widgets/homeassistant/details/TodoTile.qml
         widgets/homeassistant/EntityBrowserDialog.qml
         widgets/homeassistant/EntityInspector.qml
@@ -120,6 +134,11 @@ qt_add_qml_module(what_desktop
         widgets/GridSettingsWidget.qml
 )
 target_sources(what_desktop PRIVATE
+    ../../src/modules/desktop/DesktopPageViewport.h
+    ../../src/modules/desktop/DesktopFrameMeter.h
+    ../../src/modules/desktop/DesktopFrameMeter.cpp
+    ../../src/modules/desktop/DesktopHistoryPlot.h
+    ../../src/modules/desktop/DesktopHistoryPlot.cpp
     ../../src/modules/desktop/DesktopHomeAssistant.h
     ../../src/modules/desktop/DesktopHomeAssistant.cpp
     ../../src/modules/desktop/WhatDesktop.h
@@ -141,7 +160,7 @@ target_sources(what_desktop PRIVATE
 )
 target_include_directories(what_desktop PUBLIC ../../src PRIVATE ../../src/modules/desktop)
 target_compile_definitions(what_desktop PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(what_desktop PUBLIC Qt6::Quick PRIVATE Qt6::QuickControls2 Qt6::Widgets Qt6::Concurrent what_settings yaml-cpp::yaml-cpp)
+target_link_libraries(what_desktop PUBLIC Qt6::Quick PRIVATE Qt6::GuiPrivate Qt6::QuickControls2 Qt6::Widgets Qt6::Concurrent what_settings yaml-cpp::yaml-cpp)
 if(WIN32)
     add_library(what_documents STATIC ../../src/modules/desktop/DesktopDocuments.cpp
                                       ../../src/modules/desktop/OfficePreview.cpp)

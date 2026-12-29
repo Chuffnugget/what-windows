@@ -76,54 +76,106 @@ ColumnLayout {
             scroll.contentItem.contentX = 0;
         }
     }
-    RowLayout {
+    GridLayout {
+        id: tools
         Layout.fillWidth: true
-        spacing: Theme.spaceXs
         visible: !!viewer.reference
-        QuietButton {
-            visible: viewer.result.count > 1 && !(viewer.showingText && viewer.result.mode === "Word")
-            compact: true
-            objectName: "documentPrevious"
-            text: "‹"
-            Accessible.name: qsTr("Previous page")
-            enabled: viewer.page > 0 && !viewer.pending
-            onClicked: viewer.movePage(-1)
-        }
-        Label {
+        readonly property bool wordText: viewer.showingText && viewer.result.mode === "Word"
+        readonly property bool paged: viewer.result.count > 1 && !wordText
+        readonly property bool stacked: viewer.width < (paged ? 312 : 244) && (paged || modeSwitch.visible)
+        columns: stacked ? 1 : 2
+        rowSpacing: Theme.spaceXs
+        columnSpacing: Theme.spaceXs
+
+        RowLayout {
             Layout.fillWidth: true
             Layout.minimumWidth: 0
-            elide: Text.ElideRight
-            color: Theme.muted
-            font.pixelSize: Theme.fontCaption
-            text: viewer.pending ? qsTr("Loading…") : viewer.showingText && viewer.result.mode === "Word"
-                ? qsTr("Word · all text") : viewer.result.count > 1
-                ? qsTr("%1  %2 / %3").arg(viewer.result.mode).arg(viewer.page + 1).arg(viewer.result.count)
-                : viewer.result.mode || ""
-        }
-        QuietButton {
-            visible: viewer.result.count > 1 && !(viewer.showingText && viewer.result.mode === "Word")
-            compact: true
-            objectName: "documentNext"
-            text: "›"
-            Accessible.name: qsTr("Next page")
-            enabled: viewer.page + 1 < viewer.result.count && !viewer.pending
-            onClicked: viewer.movePage(1)
-        }
-        QuietButton {
-            objectName: "documentTextMode"
-            compact: true
-            visible: !!viewer.result.image && !!viewer.result.text
-            text: viewer.showingText ? qsTr("Page") : qsTr("Text")
-            Accessible.name: viewer.showingText ? qsTr("Show page preview") : qsTr("Show selectable text")
-            onClicked: {
-                viewer.textOnly = !viewer.textOnly;
-                viewer.saveView();
-                scroll.contentItem.contentX = scroll.contentItem.contentY = 0;
+            spacing: Theme.spaceXs
+            QuietButton {
+                visible: tools.paged
+                compact: true
+                objectName: "documentPrevious"
+                glyph: "mdi:chevron-left"
+                Accessible.name: qsTr("Previous page")
+                ToolTip.text: Accessible.name
+                enabled: viewer.page > 0 && !viewer.pending
+                onClicked: viewer.movePage(-1)
+            }
+            Label {
+                objectName: "documentPageCount"
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                horizontalAlignment: tools.stacked && tools.paged ? Text.AlignHCenter : Text.AlignLeft
+                elide: Text.ElideRight
+                color: Theme.secondary
+                font.pixelSize: Theme.fontCaption
+                textFormat: Text.PlainText
+                text: viewer.pending ? qsTr("Loading…") : tools.wordText ? qsTr("Word · all text")
+                    : !tools.paged ? viewer.result.mode || ""
+                    : tools.stacked ? qsTr("%1 / %2").arg(viewer.page + 1).arg(viewer.result.count)
+                    : qsTr("%1  %2 / %3").arg(viewer.result.mode).arg(viewer.page + 1).arg(viewer.result.count)
+                Accessible.name: tools.paged && !viewer.pending
+                    ? qsTr("%1, page %2 of %3").arg(viewer.result.mode).arg(viewer.page + 1).arg(viewer.result.count)
+                    : text
+            }
+            QuietButton {
+                visible: tools.paged
+                compact: true
+                objectName: "documentNext"
+                glyph: "mdi:chevron-right"
+                Accessible.name: qsTr("Next page")
+                ToolTip.text: Accessible.name
+                enabled: viewer.page + 1 < viewer.result.count && !viewer.pending
+                onClicked: viewer.movePage(1)
             }
         }
-        QuietButton { objectName: "documentZoomOut"; compact: true; glyph: "zoomOut"; Accessible.name: qsTr("Zoom out"); enabled: viewer.scaleStep > -2; onClicked: { --viewer.scaleStep; viewer.saveView(); } }
-        QuietButton { objectName: "documentZoomIn"; compact: true; glyph: "zoomIn"; Accessible.name: qsTr("Zoom in"); enabled: viewer.scaleStep < 5; onClicked: { ++viewer.scaleStep; viewer.saveView(); } }
-        QuietButton { objectName: "documentReload"; compact: true; glyph: "mdi:refresh"; Accessible.name: qsTr("Reload document"); enabled: !viewer.pending; onClicked: viewer.refresh() }
+        RowLayout {
+            Layout.fillWidth: tools.stacked
+            Layout.alignment: Qt.AlignRight
+            spacing: Theme.spaceXs
+            QuietButton {
+                id: modeSwitch
+                objectName: "documentTextMode"
+                compact: true
+                visible: !!viewer.result.image && !!viewer.result.text
+                text: viewer.showingText ? qsTr("Page") : qsTr("Text")
+                Accessible.name: viewer.showingText ? qsTr("Show page preview") : qsTr("Show selectable text")
+                ToolTip.text: Accessible.name
+                onClicked: {
+                    viewer.textOnly = !viewer.textOnly;
+                    viewer.saveView();
+                    scroll.contentItem.contentX = scroll.contentItem.contentY = 0;
+                }
+            }
+            Item { visible: tools.stacked; Layout.fillWidth: true }
+            QuietButton {
+                objectName: "documentZoomOut"
+                compact: true
+                glyph: "zoomOut"
+                Accessible.name: qsTr("Zoom out")
+                ToolTip.text: Accessible.name
+                enabled: viewer.scaleStep > -2
+                onClicked: { --viewer.scaleStep; viewer.saveView(); }
+            }
+            QuietButton {
+                objectName: "documentZoomIn"
+                compact: true
+                glyph: "zoomIn"
+                Accessible.name: qsTr("Zoom in")
+                ToolTip.text: Accessible.name
+                enabled: viewer.scaleStep < 5
+                onClicked: { ++viewer.scaleStep; viewer.saveView(); }
+            }
+            QuietButton {
+                objectName: "documentReload"
+                compact: true
+                glyph: "mdi:refresh"
+                Accessible.name: qsTr("Reload document")
+                ToolTip.text: Accessible.name
+                enabled: !viewer.pending
+                onClicked: viewer.refresh()
+            }
+        }
     }
     ScrollView {
         id: scroll
@@ -196,8 +248,10 @@ ColumnLayout {
         text: qsTr("Choose document")
         onClicked: {
             const id = viewer.widgetIdKey;
+            const target = viewer.board?.documentTarget(id);
+            if (!target) return;
             const file = backendManager.chooseDocument();
-            if (viewer.board && id === viewer.widgetIdKey) viewer.board.attachDocument(id, file);
+            if (id === viewer.widgetIdKey) viewer.board?.attachDocument(id, file, target);
         }
     }
 }

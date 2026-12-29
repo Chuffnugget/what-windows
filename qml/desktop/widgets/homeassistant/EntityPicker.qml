@@ -176,7 +176,7 @@ ColumnLayout {
     Component.onDestruction: cancelPending()
 
     Connections {
-        target: picker.bridge
+        target: picker.pending ? picker.bridge : null
         function onResult(requestId, ok, payload) {
             if (!requestId || picker.pending !== requestId)
                 return;

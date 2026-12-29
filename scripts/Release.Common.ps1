@@ -194,6 +194,8 @@ function Get-SourceHashes {
     # path for the root before removing it from each file's path.
     $sourceRoot = (Get-Item -LiteralPath $script:ProjectRoot).FullName.TrimEnd('\','/')
     $files = @(Get-Item (Join-Path $sourceRoot 'CMakeLists.txt'))
+    # Copy-ReleaseNotices deploys these root files alongside the executable.
+    $files += @(Get-ChildItem -LiteralPath $sourceRoot -File | Where-Object Name -in @('LICENSE','COPYING.GPL-3.0','COPYRIGHT'))
     foreach ($dir in @('src','qml','assets','tests','tools','scripts','packaging','licenses','documentation')) { $files += @(Get-ChildItem -LiteralPath (Join-Path $sourceRoot $dir) -File -Recurse) }
     foreach ($file in ($files | Sort-Object FullName)) {
         $relative = $file.FullName.Substring($sourceRoot.Length + 1).Replace('\','/')
@@ -203,6 +205,18 @@ function Get-SourceHashes {
         $result[$relative] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
     }
     return $result
+}
+function Assert-ReleaseSourceHashes($Expected, [Collections.IDictionary]$Current) {
+    # Expected is the same object shape before and after the release.json round trip.
+    $entries = @($Expected.PSObject.Properties)
+    foreach ($entry in $entries) {
+        if (!$Current.Contains($entry.Name)) { throw "Source removed since compilation: $($entry.Name). Run Build-Release.ps1 again." }
+        if ($Current[$entry.Name] -ne $entry.Value) { throw "Source changed since compilation: $($entry.Name). Run Build-Release.ps1 again." }
+    }
+    if ($Current.Count -ne $entries.Count) {
+        $added = @($Current.Keys | Where-Object { !$Expected.PSObject.Properties[$_] })
+        throw "Source files added since compilation: $($added -join ', '). Run Build-Release.ps1 again."
+    }
 }
 function Write-FileHashes([string]$Directory) {
     $result = [ordered]@{}

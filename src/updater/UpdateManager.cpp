@@ -54,8 +54,10 @@ static void removeInactivePayload(const QDir &attempt, const QFileInfo &payload)
 }
 
 UpdateManager::UpdateManager(const QString &path, bool testing, QObject *parent)
-    : QObject(parent), settings(SettingsStore::profilePath(path), SettingsStore::format()), profile(path),
-      family(packageFamily()), testMode(testing) {
+    : QObject(parent), settings(SettingsStore::profilePath(path, testing), SettingsStore::format()), profile(path),
+      family(packageFamily()), testMode(testing || family.startsWith("WHAT.Development_")) {
+    // A development package keeps its own normal preferences with updates
+    // disabled. Only --test-mode should use the test settings file.
     downloadWorker.onStatus = [this](QString error) {
         if (!error.isEmpty()) {
             busy = false;

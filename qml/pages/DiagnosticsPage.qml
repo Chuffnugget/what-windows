@@ -64,7 +64,7 @@ ColumnLayout {
 
                 objectName: "activityLogSection"
                 title: "Activity Log"
-                detail: "Recent events from WHAT and its modules. Last 500 entries."
+                detail: "Last 500 events. May include private details. Use the redacted report for sharing."
                 expanded: true
                 onExpandedChanged: if (expanded && liveSection && publishingSection && loggingSection) {
                     liveSection.expanded = false;
@@ -98,6 +98,7 @@ ColumnLayout {
                     ActionButton {
                         objectName: "saveActivityLog"
                         text: "Save Log…"
+                        enabled: !diagnosticsPage.controller.diagnosticSaving
                         ToolTip.text: "Save the displayed activity log to a text file on your PC."
                         onClicked: diagnosticsPage.controller.saveLogSnapshot(activityLog.displayedText)
                     }
@@ -132,7 +133,7 @@ ColumnLayout {
 
                 objectName: "liveDiagnosticsSection"
                 title: "Live Diagnostics"
-                detail: "Module versions, connection state, permissions and sensor collection."
+                detail: "Local details can include paths and account names. Use the redacted report for sharing."
                 onExpandedChanged: if (expanded) {
                     activitySection.expanded = false;
                     publishingSection.expanded = false;
@@ -239,7 +240,15 @@ ColumnLayout {
                 }
 
                 HintLabel {
-                    text: "Keeps 5 session logs and recent crash reports, labelled by module and process. Logging changes apply to running helpers. Memory dumps are optional and can contain tokens or private data. Existing files remain when logging is disabled."
+                    objectName: "diagnosticPolicyError"
+                    text: diagnosticsPage.status.diagnosticPolicyError || ""
+                    visible: text.length > 0
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                }
+
+                HintLabel {
+                    text: "Keeps 5 session logs and recent crash reports. Logging changes apply to running helpers. Memory dumps may contain tokens and private data. Turning logging off also turns dumps off and keeps existing files."
                     Layout.fillWidth: true
                     wrapMode: Text.WordWrap
                 }

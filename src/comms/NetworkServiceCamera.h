@@ -7,8 +7,7 @@
 
 // Track credit on both sides of the queued connection. The network worker
 // bounds queued GUI events, and the desktop only acknowledges a delivered
-// frame once. A superseded frame can be acknowledged before the previous one
-// finishes decoding.
+// frame once. Defer credit for superseded frames until a decoder is free.
 struct DesktopCameraFlow {
     static constexpr int maxStreams = 2;
     static constexpr std::chrono::seconds frameTimeout{15};
@@ -33,6 +32,14 @@ struct DesktopCameraFlow {
 
     void receive(int sequence) {
         waiting[waiting[0] ? 1 : 0] = latest = sequence;
+    }
+
+    int latestSequence() const { return latest; }
+
+    std::array<int, 2> pendingSequences() const {
+        auto result = waiting;
+        if (result[0] > result[1]) std::swap(result[0], result[1]);
+        return result;
     }
 
     bool acknowledge(int sequence) {

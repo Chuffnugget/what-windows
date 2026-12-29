@@ -22,6 +22,7 @@ ColumnLayout {
     Connections {
         target: review.controller
         function onInstallationConfigurationChanged() { Qt.callLater(review.snapshot) }
+        function onWizardSuggestionsChanged() { Qt.callLater(review.snapshot) }
         // The tray can stop or start sharing without changing any home's client count.
         function onLanEndpointChanged() { Qt.callLater(review.snapshot) }
     }
@@ -89,6 +90,13 @@ ColumnLayout {
             modules.push([label(key), key === "haweb" ? controller.homeAssistantWeb.enabled : controller.moduleEnabled(key)])
         }
         groups.push({title: qsTr("Modules"), step: 3, rows: modules})
+        const sensors = [[qsTr("Selected readings in enabled modules"), String(info.selected)]]
+        for (const key of controller.wizardState.available) {
+            const suggestions = controller.wizardSuggestions[key] || []
+            if (suggestions.length && controller.moduleEnabled(key))
+                sensors.push([label(key), qsTr("%1 of %2 suggested").arg(suggestions.filter(s => s.selected).length).arg(suggestions.length)])
+        }
+        groups.push({title: qsTr("Sensors"), step: 4, rows: sensors})
         groups.push({title: qsTr("Windows readings"), step: 3, rows: switches(info.sources).filter(row => row[0] !== "HWiNFO")})
         groups.push({title: qsTr("Control permissions"), step: 3, rows: switches(info.controlPermissions)})
         const options = []
@@ -123,7 +131,10 @@ ColumnLayout {
         groups.push({title: qsTr("Module settings"), step: 3, rows: options})
         sections = groups
     }
-    Component.onCompleted: snapshot()
+    Component.onCompleted: {
+        snapshot()
+        controller.refreshWizardSuggestions()
+    }
 
     HintLabel {
         Layout.fillWidth: true

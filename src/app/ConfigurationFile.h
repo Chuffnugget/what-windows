@@ -11,9 +11,12 @@ struct Result {
     QJsonObject values;
     QString error;
     QString preview;
+    QString preferencesPreview;
+    bool retiredOnly = false;
 };
 
 bool permission(const QString &key);
+QJsonObject forImport(const QJsonObject &values, bool includePermissions);
 QJsonObject snapshot(QSettings &settings, QString *error = nullptr);
 QByteArray encode(const QJsonObject &values);
 Result decode(const QByteArray &data);
@@ -25,7 +28,7 @@ inline QString readComplete(QFile &file, QByteArray &bytes, qint64 limit = maxim
         return file.errorString();
     return SettingsStore::readComplete(file, bytes, limit);
 }
-Result read(const QString &path);
+Result read(const QString &path, bool buildPreview = true);
 QString write(const QString &path, const QByteArray &data);
 QString applyPending(QSettings &settings);
 } // namespace ConfigurationFile

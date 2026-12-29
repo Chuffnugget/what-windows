@@ -31,6 +31,11 @@ it tests the updater helper against that build's signed MSIX and public certific
 The scripts stop on the first
 build or packaging failure and do not upload anything or install WHAT on the build PC.
 
+Keep the source tree unchanged from compilation through packaging. That includes
+the documentation and licence files that ship with WHAT. If a source check fails,
+finish the edits and rebuild from the updated tree. The final packaging check
+runs before the installer reports are updated.
+
 Choose the `Windows-x64-Setup.exe` file for Intel and AMD PCs, or
 `Windows-arm64-Setup.exe` for Windows on ARM. Each installer output folder includes
 its architecture in the name. Build-All also prints the installer for the build PC
@@ -298,8 +303,12 @@ contains the complete runtime for manual use. `UpdatePayload.msix` and
 `update.json` are used by the installed app's updater. Source ZIPs do not contain
 a runnable application.
 
-Publish the matching WHAT source ZIP, four Qt source archives and
-`Qt-source-SHA256SUMS.json` alongside the binaries. See
+Publish the matching WHAT source ZIP, five Qt source archives and
+`Qt-source-SHA256SUMS.json` alongside the binaries. The release scripts use
+[`scripts/qt-release.json`](../scripts/qt-release.json) for both the module list and
+the version. Each target kit must include its own `sbom` directory. When updating
+Qt, refresh the attribution records and licence files from the matching module
+archives and review the plugins in `licenses/DEPENDENCIES.json`. See
 [Rebuilding](REBUILDING.md) and [Redistribution](REDISTRIBUTION.md).
 
 ## Version and tag
@@ -379,6 +388,9 @@ You can run the same read-only check locally with your GitHub CLI login:
 Use the version you intend to release. This does not create a tag or release.
 
 The build packages both architectures, then uploads them together to a draft Release.
+Keep the upload directory limited to the public assets for this tag, its
+architectures and the pinned Qt sources. The local `artifacts.json` report stays
+on disk. Extra files, including hidden ones, stop the upload.
 `scripts/Publish-Release.ps1` checks the exact asset set, sizes and SHA-256 hashes
 before publication. It finds drafts with `gh release view`, then lists assets
 using the release's numeric ID. GitHub's REST release-by-tag endpoint only returns

@@ -23,6 +23,12 @@ class BorderRenderTests : public QObject
 {
     Q_OBJECT
 private slots:
+    void initTestCase()
+    {
+        // Select the renderer once, before any of the test windows exist.
+        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
+    }
+
     void mdiLookupLeavesTheGuiResponsiveUntilIconsAreReady()
     {
         // Run first in a fresh process. Hold the worker so readiness does not depend on machine speed.
@@ -51,7 +57,6 @@ private slots:
 
     void svgGlyphsRenderAtMultipleSizes()
     {
-        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
         QQuickRenderControl renderer;
         QQuickWindow window(&renderer);
         window.setColor(Qt::transparent);
@@ -102,7 +107,6 @@ private slots:
     void borderCoverageAcrossZoomAndSubpixelPositions()
     {
         // Render only a synthetic card into memory: no native window or screen capture.
-        QQuickWindow::setGraphicsApi(QSGRendererInterface::Software);
         QTemporaryDir directory;
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, directory.path());

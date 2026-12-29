@@ -91,9 +91,12 @@ int main(int argc, char **argv) {
         return 1;
     if (args.isSet("restart-after") && !AppRestart::waitForPrevious(args.value("restart-after").toLongLong()))
         return 1;
+    const bool testing = args.isSet("test-mode");
     QString directory = args.isSet("data-dir")
                             ? QDir(args.value("data-dir")).absolutePath()
                             : QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+    if (testing && !args.isSet("data-dir"))
+        directory = QDir(directory).filePath("test-profile");
     const auto startupFailure = [&](const QString &message) {
         qCritical().noquote() << message;
         if (!args.isSet("test-mode"))
@@ -138,10 +141,14 @@ int main(int argc, char **argv) {
     }
     try {
         const auto diagnosticPath = QDir::toNativeSeparators(directory + "/diagnostics");
-        SetEnvironmentVariableW(L"WHAT_DIAGNOSTICS_DIR", reinterpret_cast<LPCWSTR>(diagnosticPath.utf16()));
-        qputenv("WHAT_DIAGNOSTICS_VERSION", app.applicationVersion().toUtf8());
         LocalDiagnostics localDiagnostics(directory + "/diagnostics");
-        const bool testing = args.isSet("test-mode");
+        auto shareDiagnosticPath = [&](bool available) {
+            SetEnvironmentVariableW(L"WHAT_DIAGNOSTICS_DIR",
+                                    available ? reinterpret_cast<LPCWSTR>(diagnosticPath.utf16()) : nullptr);
+        };
+        // Reconcile legacy markers before the controller can start any helper.
+        shareDiagnosticPath(localDiagnostics.setEnabled(false));
+        qputenv("WHAT_DIAGNOSTICS_VERSION", app.applicationVersion().toUtf8());
         Controller controller(directory, testing, nullptr,
                               args.isSet("data-dir") && !testing ? Controller::ProfileMode::Isolated
                                                                  : Controller::ProfileMode::Standard);
@@ -153,11 +160,23 @@ int main(int argc, char **argv) {
         QTimer diagnosticTimer;
         diagnosticTimer.setInterval(30000);
         auto syncDiagnostics = [&] {
-            if (!localDiagnostics.setEnabled(controller.diagnosticLoggingEnabled())) {
+            const bool logging = controller.diagnosticLoggingEnabled();
+            const bool dumps = controller.crashDumpsEnabled();
+            QString error;
+            if (!localDiagnostics.setEnabled(logging)) {
+                shareDiagnosticPath(false);
                 controller.setDiagnosticLogging(false);
+                error = "Could not update diagnostic files. Check the log folder permissions and restart WHAT.";
+            } else if (logging && !localDiagnostics.setDumpsEnabled(dumps)) {
+                if (dumps)
+                    controller.setCrashDumpsEnabled(false);
+                else
+                    controller.setDiagnosticLogging(false);
+                error = "Could not update the memory dump setting. Check the log folder permissions and restart WHAT.";
+            } else {
+                shareDiagnosticPath(true);
             }
-            if (!localDiagnostics.setDumpsEnabled(controller.crashDumpsEnabled()))
-                controller.setCrashDumpsEnabled(false);
+            controller.setDiagnosticPolicyError(error);
             if (controller.diagnosticLoggingEnabled()) {
                 if (!diagnosticTimer.isActive())
                     diagnosticTimer.start();
@@ -184,8 +203,7 @@ int main(int argc, char **argv) {
                                        {"beacn_versions", versions}});
         });
         syncDiagnostics();
-        UpdateManager updater(directory,
-                              args.isSet("test-mode") || packageFamily().startsWith("WHAT.Development_"));
+        UpdateManager updater(directory, testing);
         QObject::connect(&updater, &UpdateManager::diagnostic, &controller, &Controller::log);
         auto restartArguments = app.arguments().mid(1);
         const auto executable = app.applicationFilePath(), workingDirectory = QDir::currentPath();

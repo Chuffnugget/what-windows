@@ -22,10 +22,14 @@ inline decltype(&SymFunctionTableAccess64) functions = nullptr;
 inline decltype(&SymGetModuleBase64) moduleBase = nullptr;
 
 inline bool enabled(const wchar_t *directory, const wchar_t *flag) {
+    if (!directory || !*directory || wcslen(directory) >= 2048 || !flag || wcslen(flag) > 32)
+        return false;
     wchar_t path[2100];
     if (swprintf_s(path, L"%s\\%s", directory, flag) < 0)
         return false;
-    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+    const auto attributes = GetFileAttributesW(path);
+    return attributes != INVALID_FILE_ATTRIBUTES &&
+           !(attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
 }
 
 inline void appendAt(const wchar_t *directory, const char *module, const char *level, const char *message,
@@ -50,7 +54,7 @@ inline void appendAt(const wchar_t *directory, const char *module, const char *l
                              now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond,
                              now.wMilliseconds, role, module, GetCurrentProcessId(), thread, level, message);
         DWORD written;
-        if (count > 0)
+        if (count > 0 && size_t(count) < sizeof(line) && size.QuadPart + count <= 4 * 1024 * 1024)
             WriteFile(file, line, DWORD(count), &written, nullptr);
     }
     CloseHandle(file);

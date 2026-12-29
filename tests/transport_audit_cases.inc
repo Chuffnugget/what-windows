@@ -1,3 +1,89 @@
+    void installationTransportTimeoutMatchesAttempt_data() {
+        QTest::addColumn<QString>("change");
+        QTest::addColumn<bool>("rollback");
+        QTest::newRow("broker-correction") << QStringLiteral("broker") << false;
+        QTest::newRow("password-only") << QStringLiteral("password") << false;
+        QTest::newRow("same-settings-new-attempt") << QStringLiteral("retry") << false;
+        QTest::newRow("different-home") << QStringLiteral("other") << true;
+        QTest::newRow("label-only") << QStringLiteral("rename") << true;
+    }
+
+    void installationTransportTimeoutMatchesAttempt() {
+        QFETCH(QString, change);
+        QFETCH(bool, rollback);
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        QSettings settings(SettingsStore::profilePath(dir.path(), true), SettingsStore::format());
+        settings.setValue("service_enabled", false);
+        settings.sync();
+        Controller local(dir.path(), true);
+        auto home = local.installations().first().toMap();
+        const auto id = home["id"].toString();
+        home["enabled"] = true;
+        home["type"] = "api";
+        home["mqtt"] = QVariantMap{{"host", "127.0.0.1"}, {"port", 1}, {"tls", true}, {"scope", "local"},
+                                   {"username", "fixture"}, {"ca", dir.filePath("missing-ca.pem")},
+                                   {"certificate", ""}, {"key", ""}};
+        QVERIFY(local.saveInstallation(home, "fixture-old"));
+        auto *manager = local.server.worker;
+        // The manager stays offline. Model an already-verified API route and an
+        // already-configured bridge so switching only updates its preference.
+        QMetaObject::invokeMethod(manager, [&] {
+            auto *worker = manager->installations.value(id);
+            if (!worker) return;
+            worker->recordVerifiedTransport();
+            worker->mqttOptions = worker->installationOptions["mqtt"].toObject();
+            worker->mqttOptions["enabled"] = true;
+            worker->mqttOptions["preferred"] = true;
+            worker->stopped = false;
+        }, Qt::BlockingQueuedConnection);
+        QCOMPARE(local.server.verifiedTransport(id), QStringLiteral("api"));
+        QSignalSpy failure(&local.server, &NetworkService::installationTransportFailed);
+        home["type"] = "mqtt";
+        QVERIFY(local.saveInstallation(home));
+        const auto first = local.server.transportAttempt(id);
+        QVERIFY(first);
+        bool expired = false;
+        QMetaObject::invokeMethod(manager, [&] {
+            auto *worker = manager->installations.value(id);
+            if (!worker || !worker->transportDeadline || !worker->transportDeadline->isActive()) return;
+            worker->transportDeadline->stop();
+            expired = QMetaObject::invokeMethod(worker->transportDeadline, "timeout", Qt::DirectConnection);
+            worker->stop();
+        }, Qt::BlockingQueuedConnection);
+        QVERIFY(expired);
+        QVERIFY(failure.isEmpty());
+
+        // The timeout has fired on the worker but the GUI has not received it.
+        if (change == "other") {
+            QVERIFY(local.saveInstallation({{"name", "Other"}, {"type", "api"}, {"url", ""},
+                                            {"enabled", false}, {"controls", false}}));
+        } else {
+            if (change == "broker") {
+                auto mqtt = home["mqtt"].toMap();
+                mqtt["port"] = 2;
+                home["mqtt"] = mqtt;
+            } else if (change == "rename") {
+                home["name"] = "Renamed";
+            } else if (change == "retry") {
+                home["type"] = "api";
+                QVERIFY(local.saveInstallation(home));
+                home["type"] = "mqtt";
+            }
+            QVERIFY(local.saveInstallation(home, change == "password" ? QStringLiteral("fixture-new") : QString()));
+        }
+        QCOMPARE(local.server.transportAttempt(id) == first, rollback);
+        QTRY_COMPARE(failure.size(), 1);
+        QCOMPARE(failure.first().last().toULongLong(), first);
+        QVERIFY(!failure.first().at(3).toString().contains("fixture-"));
+        const auto current = local.installations().first().toMap();
+        QCOMPARE(current["type"].toString(), rollback ? QStringLiteral("api") : QStringLiteral("mqtt"));
+        if (change == "rename") QCOMPARE(current["name"].toString(), QStringLiteral("Renamed"));
+        if (change == "broker") QCOMPARE(current["mqtt"].toMap()["port"].toInt(), 2);
+        const auto credentials = local.settings.value("connections/credentials/" + id).toMap();
+        QCOMPARE(credentials.contains("transportFallback"), !rollback);
+    }
+
     void pairedTransportRecovery_data() {
         QTest::addColumn<bool>("fromMqtt");
         QTest::addColumn<QString>("outcome");

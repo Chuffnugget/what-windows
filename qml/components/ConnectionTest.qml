@@ -19,6 +19,7 @@ ColumnLayout {
     readonly property var savedHome: homeId ? controller.installationConfiguration.find(row => row.id === homeId) : null
     readonly property bool keepsPassword: !clearPassword && !!savedHome && !!configuration?.mqtt
         && controller.canReuseBrokerPassword(savedHome, configuration.mqtt)
+    readonly property int savedRevision: keepsPassword && !password ? savedHome?.brokerRevision ?? 0 : 0
     spacing: Theme.spaceS
 
     function reset() {
@@ -34,6 +35,7 @@ ColumnLayout {
     onPasswordChanged: reset()
     onClearPasswordChanged: reset()
     onKeepsPasswordChanged: reset()
+    onSavedRevisionChanged: reset()
     onEnabledChanged: if (!enabled) reset()
     onVisibleChanged: if (!visible) reset()
 

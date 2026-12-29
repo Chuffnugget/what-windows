@@ -52,14 +52,21 @@ Item {
     readonly property bool interacting: (dragHandler.active || resizeHandler.active) && !interactionCancelled
     readonly property bool resizing: resizeHandler.active
     property point interactionPointer: Qt.point(0, 0)
-    property point startPointer: Qt.point(0, 0)
-    property point startOffset: Qt.point(0, 0)
+    property point startWorld: Qt.point(0, 0)
     property rect startBounds: Qt.rect(0, 0, 0, 0)
+
+    function boardPoint(position) {
+        return viewport ? viewport.mapFromItem(null, position.x, position.y) : position;
+    }
+
+    function worldPoint(point) {
+        return Qt.point((point.x + (viewport ? viewport.offsetX : 0)) / viewZoom,
+                        (point.y + (viewport ? viewport.offsetY : 0)) / viewZoom);
+    }
 
     function beginInteraction(handler) {
         interactionCancelled = false;
-        startPointer = handler.centroid.scenePressPosition;
-        startOffset = viewport ? Qt.point(viewport.offsetX, viewport.offsetY) : Qt.point(0, 0);
+        startWorld = worldPoint(boardPoint(handler.centroid.scenePressPosition));
         startBounds = Qt.rect(x, y, width, height);
         // The derived interacting binding can still be false during activeChanged.
         // Use the handler that woke us before the board starts its first pan frame.
@@ -67,16 +74,16 @@ Item {
         interactionStarted();
     }
 
-    // Both pointer movement and camera movement use the same scene coordinates.
-    // A stationary pointer can therefore keep dragging while the canvas pans.
+    // Keep the original grab in world coordinates. Panning or zooming can
+    // change the transform between the press and the next pointer event.
     function updateInteraction(handler) {
         const source = handler || (resizeHandler.active ? resizeHandler : dragHandler);
         if (interactionCancelled || !source.active || source.centroid.id < 0)
             return;
-        const pointer = source.centroid.scenePosition;
-        interactionPointer = viewport ? viewport.mapFromItem(null, pointer.x, pointer.y) : pointer;
-        const dx = (pointer.x - startPointer.x + (viewport ? viewport.offsetX : 0) - startOffset.x) / viewZoom;
-        const dy = (pointer.y - startPointer.y + (viewport ? viewport.offsetY : 0) - startOffset.y) / viewZoom;
+        interactionPointer = boardPoint(source.centroid.scenePosition);
+        const current = worldPoint(interactionPointer);
+        const dx = current.x - startWorld.x;
+        const dy = current.y - startWorld.y;
         if (source === resizeHandler) {
             width = Math.max(240, Math.min(1200, startBounds.width + dx));
             height = Math.max(minExpandedHeight, Math.min(1600, startBounds.height + dy));

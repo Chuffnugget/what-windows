@@ -56,6 +56,9 @@ try {
         Invoke-Checked $tools.CMake @('--build',$build,'--target','icon_builder','--parallel','4')
         Invoke-Checked (Join-Path $build 'icon_builder.exe') @((Join-Path $ProjectRoot 'assets/app-icon.png'),(Join-Path $ProjectRoot 'assets'))
     }
+    # Capture the actual compile inputs after intentional icon regeneration.
+    # Never bless a newer checkout by first hashing it after deployment.
+    $compiledSources = [pscustomobject](Get-SourceHashes)
     Write-Host "WHAT build task: Compiling $Architecture"
     Invoke-Checked $tools.CMake @('--build',$build,'--parallel','4')
     Copy-Item -LiteralPath (Join-Path $build 'WHAT.exe') -Destination $runtime
@@ -81,14 +84,8 @@ try {
     }
     foreach ($dll in @("libcrypto-3-$Architecture.dll","libssl-3-$Architecture.dll")) { Copy-Item -LiteralPath "$($tools.OpenSSLRoot)/bin/$dll" -Destination $runtime -Force }
     if (!(Test-ReleaseOpenSSLVersion $runtime $Architecture)) { throw "Unexpected OpenSSL DLLs in $runtime" }
-    foreach ($name in @('LICENSE','COPYING.GPL-3.0','COPYRIGHT')) { Copy-Item -LiteralPath "$ProjectRoot/$name" -Destination $runtime }
-    Copy-Item -LiteralPath "$ProjectRoot/licenses" -Destination $runtime -Recurse
-    # Keep generated icon notices paired with the exact catalogue compiled above.
-    Get-ChildItem -LiteralPath "$ProjectRoot/qml/desktop/mdi/licenses" -File | Copy-Item -Destination "$runtime/licenses/mdi" -Force
-    Copy-Item -LiteralPath "$ProjectRoot/qml/desktop/mdi/provenance.json" -Destination "$runtime/licenses/mdi/provenance.json" -Force
-    Get-ChildItem -LiteralPath "$ProjectRoot/documentation/licenses" | Copy-Item -Destination "$runtime/licenses" -Recurse -Force
+    & "$PSScriptRoot/Copy-ReleaseNotices.ps1" -Runtime $runtime -QtRoot $tools.Qt -Architecture $Architecture
     if ($Architecture -eq 'x64') { Copy-Item -LiteralPath "$ProjectRoot/build/dependencies/icue-4.0.84/iCUESDK/doc/iCUE SDK - Overview and Reference.pdf" -Destination "$runtime/licenses/Corsair-SDK-Overview-and-EULA.pdf" }
-    Copy-Item -LiteralPath "$ProjectRoot/documentation/REBUILDING.md" -Destination "$runtime/licenses/REBUILDING.md"
     Copy-Item -LiteralPath "$build/_deps/webview2-src/LICENSE.txt" -Destination "$runtime/licenses/WebView2-SDK-LICENSE.txt"
     Copy-Item -LiteralPath "$build/_deps/webview2-src/NOTICE.txt" -Destination "$runtime/licenses/WebView2-SDK-NOTICE.txt"
     & "$PSScriptRoot/Write-DependencyInventory.ps1" -Runtime $runtime -Tools $tools
@@ -105,10 +102,14 @@ try {
     & "$PSScriptRoot/Test-RuntimeArchitecture.ps1" -Runtime $runtime -Architecture $Architecture
     Write-FileHashes $runtime
     Write-FileHashes $tests
-    $state = [ordered]@{ version=$version; architecture=$Architecture; release=$release; runtime=$runtime; tools=$tools; sources=(Get-SourceHashes); builtAt=(Get-Date).ToString('o'); tests='pending' }
-    Write-ReleaseRecord "$release/release.json" $state
     $nativeArchitecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-    if ($Architecture -eq 'arm64' -and $nativeArchitecture -ne 'ARM64') {
+    $crossCompiled = $Architecture -eq 'arm64' -and $nativeArchitecture -ne 'ARM64'
+    # Test-ReleaseRuntime checks this snapshot on native builds. Cross-built
+    # ARM64 can be packaged while pending, so check before authorizing that stage.
+    if ($crossCompiled) { Assert-ReleaseSourceHashes $compiledSources (Get-SourceHashes) }
+    $state = [ordered]@{ version=$version; architecture=$Architecture; release=$release; runtime=$runtime; tools=$tools; sources=$compiledSources; builtAt=(Get-Date).ToString('o'); tests='pending' }
+    Write-ReleaseRecord "$release/release.json" $state
+    if ($crossCompiled) {
         Write-ReleaseRecord "$ProjectRoot/build/latest-release-arm64.json" $state
         Write-Warning "ARM64 build staged, not runtime-tested: $release. Installer packaging is allowed; runtime validation remains pending."
     } else {

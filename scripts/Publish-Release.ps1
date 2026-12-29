@@ -28,9 +28,12 @@ if ($CheckOnly) {
     Write-Host "Release destination is available: $Repository $Tag"
     return
 }
-$files = @(Get-ChildItem -LiteralPath $ArtifactDirectory -File)
-$manifests = @($files | Where-Object Name -in @('update.json', 'update-arm64.json'))
+# Build-Installers also writes a local report containing absolute paths. Keep
+# that report on disk, outside both the upload and the expected remote set.
+$files = @(Get-ChildItem -LiteralPath $ArtifactDirectory -File -Force | Where-Object Name -cne 'artifacts.json')
+$manifests = @($files | Where-Object Name -cin @('update.json', 'update-arm64.json'))
 if (!$manifests.Count) { throw 'No supported update manifest found.' }
+$publicNames = @('Qt-source-SHA256SUMS.json', "WHAT-$version-Source.zip") + $manifests.Name
 foreach ($manifest in $manifests) {
     $update = Get-Content -LiteralPath $manifest.FullName -Raw | ConvertFrom-Json
     $architecture = if ($manifest.Name -eq 'update.json') { 'x64' } else { 'arm64' }
@@ -38,8 +41,9 @@ foreach ($manifest in $manifests) {
         throw "Update manifest version or architecture differs: $($manifest.Name)"
     }
     foreach ($ending in @('Setup.exe', 'UpdatePayload.msix', 'Portable.zip')) {
-        $name = "WHAT-$($update.version)-Windows-$architecture-$ending"
+        $name = "WHAT-$version-Windows-$architecture-$ending"
         if (@($files | Where-Object Name -ceq $name).Count -ne 1) { throw "Missing release asset: $name" }
+        $publicNames += $name
     }
     $schema = $update.schema
     $minimum = $update.minimumUpdaterVersion
@@ -55,17 +59,23 @@ foreach ($manifest in $manifests) {
         throw "Update manifest filename or SHA-256 differs from its payload: $($manifest.Name)"
     }
 }
-foreach ($pattern in @('*Setup.exe', '*UpdatePayload.msix', '*Portable.zip')) {
-    if (@($files | Where-Object Name -like $pattern).Count -ne $manifests.Count) {
-        throw "Release assets do not match the supplied architectures: $pattern"
-    }
+if (@($files | Where-Object Name -like '*Source.zip').Count -ne 1 -or "WHAT-$version-Source.zip" -cnotin $files.Name) {
+    throw 'Expected one WHAT source archive matching the release version.'
 }
-if (@($files | Where-Object Name -like '*Source.zip').Count -ne 1) { throw 'Expected one WHAT source archive.' }
 if ('Qt-source-SHA256SUMS.json' -cnotin $files.Name) { throw 'Missing Qt source checksum inventory.' }
 $qtSources = Get-Content -LiteralPath (Join-Path $ArtifactDirectory 'Qt-source-SHA256SUMS.json') -Raw | ConvertFrom-Json
+$qt = Get-Content -LiteralPath "$PSScriptRoot/qt-release.json" -Raw | ConvertFrom-Json
+$requiredQtSources = @($qt.modules | ForEach-Object { "$_-everywhere-src-$($qt.version).tar.xz" })
 $qtArchives = @($files | Where-Object Name -like '*-everywhere-src-*.tar.xz')
-if (!$qtArchives.Count -or $qtArchives.Count -ne @($qtSources.PSObject.Properties).Count) {
-    throw 'Qt source archives do not match the checksum inventory.'
+if (!$qtArchives.Count -or $qtArchives.Count -ne @($qtSources.PSObject.Properties).Count -or
+    $qtArchives.Count -ne $requiredQtSources.Count -or
+    @($requiredQtSources | Where-Object { $_ -cnotin $qtArchives.Name }).Count) {
+    throw 'Qt source archives do not match the required modules, version or checksum inventory.'
+}
+$publicNames += $requiredQtSources
+$unexpected = @($files | Where-Object { $_.Name -cnotin $publicNames })
+if ($unexpected.Count) {
+    throw "Unexpected release assets: $($unexpected.Name -join ', '). Only public files for this tag and its architectures may be uploaded."
 }
 foreach ($archive in $qtArchives) {
     $checksum = $qtSources.PSObject.Properties[$archive.Name]

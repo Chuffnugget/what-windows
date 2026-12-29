@@ -19,8 +19,10 @@ ColumnLayout {
         text: editor.widget?.settings?.documentRef ? qsTr("Replace document") : qsTr("Choose document")
         onClicked: {
             const id = editor.widget?.idKey;
+            const target = editor.board?.documentTarget(id);
+            if (!target) return;
             const file = backendManager.chooseDocument();
-            if (id && editor.widget?.idKey === id) editor.board.attachDocument(id, file);
+            if (editor.widget?.idKey === id) editor.board?.attachDocument(id, file, target);
         }
     }
 }

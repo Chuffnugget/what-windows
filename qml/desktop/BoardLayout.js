@@ -1,5 +1,11 @@
 .pragma library
 
+const coordinateLimit = 10000000;
+
+function worldCoordinate(value) {
+    return Math.max(-coordinateLimit, Math.min(coordinateLimit, value));
+}
+
 function snap(value, step) {
     return step > 0 ? Math.round(value / step) * step : value;
 }
@@ -18,19 +24,22 @@ function placeBlock(widgets, viewport, point, width, height, count, step) {
     const across = Math.max(1, 1 + Math.floor((viewport.width - width) / dx));
     const rows = Math.max(1, 1 + Math.floor((viewport.height - height) / dy));
     function arrange(columns, visibleOnly) {
-        const w = width + (columns - 1) * dx;
-        const h = height + (Math.ceil(count / columns) - 1) * dy;
-        const at = findBlockOrigin(widgets, viewport, point, w, h, step, gap, visibleOnly);
+        const spanX = (columns - 1) * dx, spanY = (Math.ceil(count / columns) - 1) * dy;
+        const w = width + spanX, h = height + spanY;
+        const tail = count % columns;
+        // Bound the last viewer's origin before searching. Clamping individual
+        // viewers after placement would stack them at a coordinate limit.
+        const shape = {w, h, maxX: coordinateLimit - spanX, maxY: coordinateLimit - spanY,
+            tailWidth: tail ? width + (tail - 1) * dx : w, fullHeight: tail ? h - dy : h};
+        const at = findBlockOrigin(widgets, viewport, point, shape, step, gap, visibleOnly);
         return at && {x: at.x, y: at.y, width: w, height: h, columns, dx, dy};
     }
     const preferred = Math.min(count, across);
     if (count <= across * rows) {
         // Try the usual row first, then wrap a batch into a narrower free space.
-        // For each remaining height only the narrowest shape needs checking.
+        // Two batches of equal height can leave different openings in the last row.
         const minimum = Math.ceil(count / rows);
         for (let columns = preferred; columns >= minimum; --columns) {
-            if (columns !== preferred && columns > minimum
-                    && Math.ceil(count / columns) === Math.ceil(count / (columns - 1))) continue;
             const fit = arrange(columns, true);
             if (fit) return fit;
         }
@@ -42,16 +51,32 @@ function placeBlock(widgets, viewport, point, width, height, count, step) {
     }
 }
 
-function findBlockOrigin(widgets, viewport, point, w, h, step, gap, visibleOnly) {
+function findBlockOrigin(widgets, viewport, point, shape, step, gap, visibleOnly) {
     const up = v => step > 0 ? Math.ceil(v / step) * step : v;
     const down = v => step > 0 ? Math.floor(v / step) * step : v;
-    function origin(value, low, high) {
-        return Math.max(up(low), Math.min(down(high), snap(value, step)));
+    const right = viewport.x + viewport.width - shape.w, bottom = viewport.y + viewport.height - shape.h;
+    const minX = up(visibleOnly ? Math.max(-coordinateLimit, viewport.x) : -coordinateLimit);
+    const minY = up(visibleOnly ? Math.max(-coordinateLimit, viewport.y) : -coordinateLimit);
+    const maxX = down(visibleOnly ? Math.min(shape.maxX, right) : shape.maxX);
+    const maxY = down(visibleOnly ? Math.min(shape.maxY, bottom) : shape.maxY);
+    if (minX > maxX || minY > maxY) return null;
+    function origin(value, low, high, min, max) {
+        const preferred = Math.max(up(low), Math.min(down(high), snap(value, step)));
+        return Math.max(min, Math.min(max, preferred));
     }
-    const right = viewport.x + viewport.width - w, bottom = viewport.y + viewport.height - h;
-    const x = origin(point.x, viewport.x, right);
-    const y = origin(point.y, viewport.y, bottom);
-    if (visibleOnly && (x > right || y > bottom)) return null;
+    const x = origin(point.x, viewport.x, right, minX, maxX);
+    const y = origin(point.y, viewport.y, bottom, minY, maxY);
+    // An obstacle to the right of the last viewer in a partial row only
+    // needs to clear the complete rows above it.
+    function depth(left, item) {
+        if (left >= item.posX + item.w + gap || left + shape.w + gap <= item.posX) return 0;
+        return left + shape.tailWidth + gap > item.posX ? shape.h : shape.fullHeight;
+    }
+    if (!widgets.some(item => {
+        const h = depth(x, item);
+        return h && y < item.posY + item.h + gap && y + h + gap > item.posY;
+    })) return {x, y};
+
     let best = null, distance = Infinity;
     function choose(left, top) {
         const cost = Math.abs(left - x) + Math.abs(top - y);
@@ -59,43 +84,29 @@ function findBlockOrigin(widgets, viewport, point, w, h, step, gap, visibleOnly)
         best = {x: left, y: top};
         distance = cost;
     }
-    function consider(left, top) {
-        if (Math.abs(left - x) + Math.abs(top - y) >= distance) return;
-        const block = {x: left, y: top, w, h};
-        if (!widgets.some(widget => intersects(block, widget, gap))) choose(left, top);
+    // Scan once per obstacle edge, independent of grid density. The lower
+    // ends of the forbidden intervals stay ordered even when depth changes.
+    const screen = {x: viewport.x, y: viewport.y, w: viewport.width, h: viewport.height};
+    const obstacles = visibleOnly ? widgets.filter(item => intersects(screen, item, gap)) : widgets.slice();
+    obstacles.sort((a, b) => (b.posY + b.h) - (a.posY + a.h));
+    const edges = new Set([x]);
+    for (const item of obstacles) {
+        edges.add(down(item.posX - gap - shape.w));
+        if (shape.tailWidth < shape.w) edges.add(down(item.posX - gap - shape.tailWidth));
+        edges.add(up(item.posX + item.w + gap));
     }
-    consider(x, y);
-    if (!best && visibleOnly) {
-        // A gap can require movement on both axes. At each possible column
-        // edge, scan the occupied vertical intervals once and keep the closest gap.
-        // This is bounded by the widget count, independent of the grid size.
-        const screen = {x: viewport.x, y: viewport.y, w: viewport.width, h: viewport.height};
-        const visible = widgets.filter(item => intersects(screen, item, gap)).sort((a, b) => a.posY - b.posY);
-        const edges = new Set([x]);
-        for (const item of visible) {
-            edges.add(down(item.posX - gap - w));
-            edges.add(up(item.posX + item.w + gap));
+    for (const left of edges) {
+        if (left < minX || left > maxX || Math.abs(left - x) >= distance) continue;
+        let top = maxY;
+        for (const item of obstacles) {
+            const h = depth(left, item);
+            if (!h) continue;
+            const start = up(item.posY + item.h + gap);
+            if (start <= top) choose(left, Math.max(start, Math.min(top, y)));
+            top = Math.min(top, down(item.posY - gap - h));
+            if (top < minY) break;
         }
-        for (const left of edges) {
-            if (left < viewport.x || left > right || Math.abs(left - x) >= distance) continue;
-            let top = up(viewport.y);
-            for (const item of visible) {
-                if (left >= item.posX + item.w + gap || left + w + gap <= item.posX) continue;
-                const end = down(item.posY - gap - h);
-                if (top <= end) choose(left, Math.min(end, Math.max(top, y)));
-                top = Math.max(top, up(item.posY + item.h + gap));
-                if (top > bottom) break;
-            }
-            if (top <= bottom) choose(left, Math.max(top, y));
-        }
-    }
-    if (!best && !visibleOnly) {
-        for (const item of widgets) {
-            consider(down(item.posX - gap - w), y);
-            consider(up(item.posX + item.w + gap), y);
-            consider(x, down(item.posY - gap - h));
-            consider(x, up(item.posY + item.h + gap));
-        }
+        if (top >= minY) choose(left, Math.min(top, y));
     }
     return best;
 }

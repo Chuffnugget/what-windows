@@ -33,6 +33,7 @@ ColumnLayout {
                 objectName: permission.objectName + "Label"
                 text: toggle.text
                 textFormat: Text.PlainText
+                font.family: toggle.font.family
                 leftPadding: 30
                 verticalAlignment: Text.AlignVCenter
                 wrapMode: Text.WordWrap

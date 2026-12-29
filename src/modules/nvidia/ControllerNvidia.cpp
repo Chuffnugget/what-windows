@@ -6,9 +6,10 @@ bool Controller::nvidiaHealthy() const {
 }
 
 void Controller::pollNvidia() {
-    if (testMode || !moduleEnabled("nvidia") || nvidiaJob.isRunning())
+    if (testMode || windowsSuspended || !moduleEnabled("nvidia") || nvidiaJob.isRunning())
         return;
     const auto generation = nvidiaGeneration;
+    nvidiaJobGeneration = generation;
     nvidiaJob.submit([session = nvidiaSession] { return session->read(); },
                      [this, generation, started = sampleStart()](QJsonObject data) {
                          if (generation != nvidiaGeneration || !moduleEnabled("nvidia"))

@@ -4,7 +4,20 @@
 void Controller::initMonitors() {
     connect(&obs, &ObsMonitor::sample, this, &Controller::acceptObs);
     connect(&networkPoll, &QTimer::timeout, this, &Controller::pollNetwork);
-    networkJob.onStatus = [this](const QString &issue) { workerStatus("PC connectivity", issue); };
+    networkJob.onStatus = [this](const QString &issue) {
+        // The worker frees its slot here on both success and exception. If a
+        // pre-sleep poll blocked the resume scan, replace it once when active.
+        if (networkJobGeneration != networkGeneration) {
+            pollNetwork();
+            return;
+        }
+        workerStatus("PC connectivity", issue);
+        if (!issue.isEmpty()) {
+            networkClock.invalidate();
+            networkData = {{"connected", false}, {"status", tr("Windows could not report connectivity.")}};
+            refreshNetworkReadings();
+        }
+    };
     probeJob.onStatus = [this](const QString &issue) {
         if (issue.isEmpty() || !probeBusy || !moduleEnabled("network")) return;
         acceptProbe({{"status","Windows could not finish the host check. Try again."}});
@@ -15,33 +28,65 @@ void Controller::initMonitors() {
 
 void Controller::configureMonitor(const QString &source) {
     if (source == "obs") {
-        resetObsMonitoring(false);
+        resetObsMonitoring(windowsSuspended);
     } else {
         probeData = {};
         probeBusy = false;
-        resetNetworkPolling(false);
+        resetNetworkPolling(windowsSuspended);
     }
 }
 
 void Controller::resetObsMonitoring(bool suspended) {
+    const auto generation = ++obsGeneration;
     const bool enabled = moduleEnabled("obs");
     obsClock.invalidate();
     const auto status = !enabled ? "Disabled" : suspended ? "Waiting for Windows to resume…" : "Connecting to OBS…";
     obsData = {{"connected", false}, {"status", status}};
     mergeReadings("obs", enabled ? ObsMonitor::readings({},false) : QJsonArray{});
-    QByteArray password;
-    if (enabled && !suspended && settings.contains("modules/obs/password")) {
-        try {
-            password = unprotectSecret(settings.value("modules/obs/password").toByteArray());
-        } catch (const std::exception &) {
-            obs.configure(false, 4455, {}, 2000);
-            obsData["status"] = "Saved OBS password unavailable. Enter it again or forget it.";
-            obsClock.start();
-            return;
-        }
+    // Retire the previous socket and its retry timer before waiting for Windows.
+    const bool active = enabled && !suspended;
+    const bool saved = active && settings.contains("modules/obs/password");
+    obs.configure(active && !saved && !testMode, settings.value("modules/obs/port", 4455).toInt(),
+                  {}, settings.value("modules/obs/poll_ms", 2000).toInt());
+    if (!saved) return;
+    if (!obsPasswordJob) obsPasswordJob = std::make_unique<BackgroundWorker>("OBS password");
+    if (obsPasswordJob->isRunning()) return;
+    obsPasswordJob->submit(
+        [encrypted = settings.value("modules/obs/password").toByteArray(),
+         read = testObsPasswordReader]() -> std::optional<QByteArray> {
+            try {
+                return read ? read(encrypted) : unprotectSecret(encrypted);
+            } catch (...) {
+                return std::nullopt; // Never forward credential errors to diagnostics.
+            }
+        },
+        [this, generation](const std::optional<QByteArray> &password) {
+            if (windowsSuspended || !moduleEnabled("obs")) return;
+            if (generation != obsGeneration) {
+                // Coalesce edits and resumes. Clearing the password already restarted OBS.
+                if (settings.contains("modules/obs/password")) resetObsMonitoring(false);
+                return;
+            }
+            if (!password) {
+                acceptObs(false, "Saved OBS password unavailable. Enter it again or forget it.",
+                          ObsMonitor::readings({}, false));
+                return;
+            }
+            obs.configure(!testMode, settings.value("modules/obs/port", 4455).toInt(),
+                          *password, settings.value("modules/obs/poll_ms", 2000).toInt());
+        });
+}
+
+QJsonObject Controller::readerState(QJsonObject data, bool enabled, bool fresh) {
+    if (!enabled) {
+        data["connected"] = false;
+        data["status"] = tr("Disabled");
+    } else if (!fresh && data.value("connected").toBool()) {
+        // Only supersede a previous success. Preserve actionable reader errors.
+        data["connected"] = false;
+        data["status"] = tr("Readings have stopped updating. Check the source application and retry.");
     }
-    obs.configure(enabled && !suspended && !testMode, settings.value("modules/obs/port",4455).toInt(),
-                  password, settings.value("modules/obs/poll_ms",2000).toInt());
+    return data;
 }
 
 bool Controller::obsHealthy() const {
@@ -62,7 +107,8 @@ void Controller::resetNetworkPolling(bool suspended) {
     networkPoll.stop();
     networkClock.invalidate();
     const bool enabled = moduleEnabled("network");
-    networkData = {{"connected",false},{"status",enabled ? "Checking connectivity…" : "Disabled"}};
+    const auto status = !enabled ? "Disabled" : suspended ? "Waiting for Windows to resume…" : "Checking connectivity…";
+    networkData = {{"connected",false},{"status",status}};
     // Keep completed one-time checks across sleep. Never replay an interrupted check.
     if (probeBusy) {
         probeBusy = false;
@@ -114,17 +160,12 @@ bool Controller::networkHealthy() const {
 }
 
 void Controller::pollNetwork() {
-    if (!networkPoll.isActive() || networkJob.isRunning() || !moduleEnabled("network") ||
+    if (windowsSuspended || !networkPoll.isActive() || networkJob.isRunning() || !moduleEnabled("network") ||
         (testMode && !testNetworkPoll)) return;
+    networkJobGeneration = networkGeneration;
     networkJob.submit([read = testNetworkPoll] { return read ? read() : NetworkTools::connectivity(); },
         [this,generation = networkGeneration,started = sampleStart()](const QJsonObject &data) {
-            if (generation != networkGeneration) {
-                // A pre-sleep call occupied the worker when we tried to resume.
-                // The timer is inactive if still suspended or disabled.
-                pollNetwork();
-                return;
-            }
-            if (!moduleEnabled("network")) return;
+            if (generation != networkGeneration || !moduleEnabled("network")) return;
             networkData = data;
             networkClock = started;
             refreshNetworkReadings();
@@ -132,7 +173,7 @@ void Controller::pollNetwork() {
 }
 
 bool Controller::checkNetwork(const QString &target, bool ping) {
-    if (!moduleEnabled("network") || probeBusy || probeJob.isRunning() ||
+    if (windowsSuspended || !moduleEnabled("network") || probeBusy || probeJob.isRunning() ||
             !NetworkTools::validTarget(target) || testMode) return false;
     probeBusy = true;
     probeJob.submit([target,ping] { return NetworkTools::check(target,ping); },

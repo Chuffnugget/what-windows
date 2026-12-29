@@ -97,6 +97,18 @@ ColumnLayout {
             }
         }
     }
+    Loader {
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        active: editor.definition.kind === "HaGraph"
+        visible: active
+        sourceComponent: GraphInspector {
+            widgetId: editor.widgetId
+            settings: editor.settings
+            bridge: editor.bridge
+            onChanged: graph => editor.patch("graph", graph)
+        }
+    }
     PanelLabel { visible: !!editor.definition.control; Layout.fillWidth: true; color: Theme.ink; text: qsTr("Action target") }
     PanelLabel {
         visible: !!editor.definition.control

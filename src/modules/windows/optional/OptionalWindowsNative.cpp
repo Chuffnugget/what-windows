@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <chrono>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 using Microsoft::WRL::ComPtr;
@@ -304,6 +305,60 @@ OptionalWindows::Result OptionalWindows::Backend::collectMeters(const QSet<QStri
     return result;
 }
 
+QString OptionalWindows::printerStatusText(quint32 flags) {
+    if (!flags)
+        return QStringLiteral("Ready");
+
+    // Show blocking conditions before warnings and routine spooler activity.
+    static constexpr std::pair<quint32, const char *> statuses[] = {
+        {PRINTER_STATUS_ERROR, "Error"},
+        {PRINTER_STATUS_PAPER_JAM, "Paper Jam"},
+        {PRINTER_STATUS_PAPER_OUT, "Out of Paper"},
+        {PRINTER_STATUS_PAPER_PROBLEM, "Paper Problem"},
+        {PRINTER_STATUS_MANUAL_FEED, "Manual Feed"},
+        {PRINTER_STATUS_NO_TONER, "No Toner"},
+        {PRINTER_STATUS_DOOR_OPEN, "Door Open"},
+        {PRINTER_STATUS_OUTPUT_BIN_FULL, "Output Bin Full"},
+        {PRINTER_STATUS_OUT_OF_MEMORY, "Out of Memory"},
+        {PRINTER_STATUS_OFFLINE, "Offline"},
+        {PRINTER_STATUS_NOT_AVAILABLE, "Unavailable"},
+        {PRINTER_STATUS_SERVER_UNKNOWN, "Server Unknown"},
+#ifdef PRINTER_STATUS_SERVER_OFFLINE
+        {PRINTER_STATUS_SERVER_OFFLINE, "Server Offline"},
+#endif
+#ifdef PRINTER_STATUS_DRIVER_UPDATE_NEEDED
+        {PRINTER_STATUS_DRIVER_UPDATE_NEEDED, "Driver Update Needed"},
+#endif
+        {PRINTER_STATUS_PENDING_DELETION, "Pending Deletion"},
+        {PRINTER_STATUS_PAUSED, "Paused"},
+        {PRINTER_STATUS_USER_INTERVENTION, "Needs Attention"},
+        {PRINTER_STATUS_TONER_LOW, "Toner Low"},
+        {PRINTER_STATUS_PRINTING, "Printing"},
+        {PRINTER_STATUS_BUSY, "Busy"},
+        {PRINTER_STATUS_PROCESSING, "Processing"},
+        {PRINTER_STATUS_IO_ACTIVE, "I/O Active"},
+        {PRINTER_STATUS_WAITING, "Waiting"},
+        {PRINTER_STATUS_INITIALIZING, "Initializing"},
+        {PRINTER_STATUS_WARMING_UP, "Warming Up"},
+        {PRINTER_STATUS_POWER_SAVE, "Power Save"}};
+    QStringList labels;
+    for (const auto &[flag, label] : statuses) {
+        if (flags & flag) {
+            labels.append(QString::fromLatin1(label));
+            flags &= ~flag;
+        }
+    }
+    if (flags)
+        labels.append(QStringLiteral("Unknown status"));
+    auto text = labels.join(", ");
+    // Home Assistant accepts at most 255 characters for a text sensor.
+    if (text.size() > 255) {
+        const auto suffix = flags ? QStringLiteral(", …, Unknown status") : QStringLiteral(", …");
+        text = text.left(text.lastIndexOf(", ", 255 - suffix.size())) + suffix;
+    }
+    return text;
+}
+
 namespace {
 OptionalWindows::Result camera() {
     OptionalWindows::Result result;
@@ -381,20 +436,8 @@ OptionalWindows::Result printers() {
         add(result, "printers", key + "_jobs", group, "Queued Jobs", int(p.cJobs));
         add(result, "printers", key + "_offline", group, "Offline", bool(p.Status & PRINTER_STATUS_OFFLINE),
             "binary");
-        QStringList status;
-        for (const auto &[flag, label] : std::initializer_list<std::pair<DWORD, const char *>>{
-                 {PRINTER_STATUS_ERROR, "Error"},
-                 {PRINTER_STATUS_PAPER_JAM, "Paper Jam"},
-                 {PRINTER_STATUS_PAPER_OUT, "Out of Paper"},
-                 {PRINTER_STATUS_PAUSED, "Paused"},
-                 {PRINTER_STATUS_PRINTING, "Printing"},
-                 {PRINTER_STATUS_OFFLINE, "Offline"},
-                 {PRINTER_STATUS_USER_INTERVENTION, "Needs Attention"},
-                 {PRINTER_STATUS_TONER_LOW, "Toner Low"}})
-            if (p.Status & flag)
-                status.append(QString::fromLatin1(label));
         add(result, "printers", key + "_status", group, "Status",
-            status.isEmpty() ? QString("Ready") : status.join(", "), "text");
+            OptionalWindows::printerStatusText(p.Status), "text");
     }
     return result;
 }

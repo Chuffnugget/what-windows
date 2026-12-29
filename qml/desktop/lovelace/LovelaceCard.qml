@@ -1,12 +1,13 @@
 pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls.Basic
+import WHAT.Desktop
 import "../controls"
 import "../widgets/homeassistant"
 import "LovelaceLayout.js" as Engine
 import "Community.js" as Community
 
-Item {
+DesktopCardItem {
     id: root
     required property var card
     required property var board
@@ -39,11 +40,20 @@ Item {
         cards:stateChoice && adapted.states[stateChoice]?.type ? [adapted.states[stateChoice]] : []
     } : adapted
     readonly property string mode: Engine.container(presentation, section)
-    readonly property bool editing: !!board?.editing
-    readonly property bool inView: !viewport || (originY < viewport.contentY + viewport.height
-        && originY + Math.max(1, height) > viewport.contentY
-        && (viewport.contentX === undefined || (originX < viewport.contentX + viewport.width
-            && originX + Math.max(1, width) > viewport.contentX)))
+    readonly property bool editing: !!board?.editing && enabled
+    pageViewport: !mode && visible && enabled ? (viewport as DesktopPageViewport) : null
+    pageOrigin: Qt.point(originX, originY)
+    readonly property bool inView: {
+        if (mode || !visible || !enabled) return false;
+        if (!viewport) return true;
+        if (pageViewport) return intersectsPage;
+        const area = viewport.bounds;
+        const top = area?.y ?? viewport.contentY;
+        const left = area?.x ?? viewport.contentX;
+        return originY < top + (area?.height ?? viewport.height) && originY + Math.max(1, height) > top
+            && (left === undefined || (originX < left + (area?.width ?? viewport.width)
+                && originX + Math.max(1, width) > left));
+    }
     readonly property var conditions: {
         const rules = card.visibility === undefined ? [] :
             card.visibility instanceof Array ? Array.from(card.visibility) : [null];
@@ -60,16 +70,15 @@ Item {
     readonly property bool retainOffscreen: !!body.item?.retainOffscreen
     readonly property bool capacityMiss: {
         if (oversized || switchWatch.item?.limitReached) return true;
-        for (let i = 0; i < subscriptions.count; ++i)
-            if ((subscriptions.itemAt(i) as EntitySubscription)?.limitReached) return true;
+        for (const watcher of subscriptions.readyItems)
+            if (watcher?.limitReached) return true;
         return false;
     }
     readonly property bool matches: {
         if (oversized) return false;
         if (!conditions.length && !filterIds) return true;
         const states = new Map();
-        for (let i = 0; i < subscriptions.count; ++i) {
-            const watcher = subscriptions.itemAt(i) as EntitySubscription;
+        for (const watcher of subscriptions.readyItems) {
             if (watcher && (watcher.online || watcher.row.local) && watcher.row.entity_id)
                 states.set(watcher.binding.entityId, watcher.row);
         }
@@ -77,9 +86,11 @@ Item {
             const row = states.get(id);
             return row?.entity_id === id && !!row.domain && row.state_present !== false;
         })) return false;
+        // A standalone card has no page viewport. Its own height depends
+        // on this decision, so use the hosting window for screen queries.
         return conditions.every(condition => Engine.testCondition(condition, states,
-            viewport?.screenWidth ?? viewport?.width ?? width,
-            viewport?.screenHeight ?? viewport?.height ?? height) === true);
+            viewport?.screenWidth ?? viewport?.width ?? root.Window.window?.width ?? 0,
+            viewport?.screenHeight ?? viewport?.height ?? root.Window.window?.height ?? 0) === true);
     }
     readonly property bool catalogue: presentation.type === "community-entities" && ["custom:auto-entities","custom:volcano-hybrid-card","custom:device-card"].includes(card.type)
     readonly property bool grouped: catalogue || ["entities", "glance", "graphs", "picture"].includes(mode)
@@ -93,7 +104,7 @@ Item {
     // A collapsed stack hides its children until they report a height.
     readonly property bool protectedButton: Community.protectedButton(card)
     readonly property real noticeHeight: capacityMiss || protectedButton ? statusLine.implicitHeight + Theme.spaceS : 0
-    implicitHeight: noticeHeight + (body.active && !hideEmpty ? (body.item?.implicitHeight ?? 0) + heading.height + inset * 2 : 0)
+    implicitHeight: noticeHeight + (body.showing && !hideEmpty ? (body.item?.implicitHeight ?? 0) + heading.height + inset * 2 : 0)
     visible: matches || editing || capacityMiss
 
     Loader {
@@ -105,9 +116,9 @@ Item {
             watching: true
         }
     }
-    Repeater {
+    ReadyRepeater {
         id: subscriptions
-        model: root.live && !root.editing && !root.oversized ? root.dependencies : []
+        model: root.dependencies.length && root.live && !root.editing && !root.oversized ? root.dependencies : null
         delegate: EntitySubscription {
             required property var modelData
             bridge: typeof backendManager === "undefined" ? null : backendManager.homeAssistant
@@ -153,15 +164,41 @@ Item {
     }
     Loader {
         id: body
-        enabled: !root.protectedButton
+        readonly property bool showing: root.matches || root.editing
+        readonly property bool conditional: (root.mode === "conditional" || !!root.filterIds)
+            && !!root.viewport?.tabCache && !root.editing
+        property int held: 0
+        function release() {
+            if (!held) return;
+            const cache = root.viewport?.tabCache;
+            if (cache) cache.conditionalBudget += held;
+            held = 0;
+        }
+        // A predicate temporarily loses its readings on leaving the page.
+        // Retain only the small, inert layout across that gap. A real state
+        // change, an editor session or replacing the card discards it.
+        onLoaded: {
+            if (conditional && root.live && root.matches && !root.reviewRequired)
+                held = root.viewport.tabCache.holdConditional(root.card);
+        }
+        onShowingChanged: if (!showing && (root.live || root.retainOffscreen)) release()
+        Component.onDestruction: release()
+        enabled: showing && !root.protectedButton
+        visible: showing
         x: root.inset
         y: root.inset + heading.height + root.noticeHeight
         width: Math.max(0, root.width - root.inset * 2)
         height: Math.max(0, root.height - y - root.inset)
-        active: root.matches || root.editing
+        active: showing || held > 0
+        // A single state reply can reveal many nested graphs and controls.
+        // Let the window incubate those trees between frames on the grid.
+        asynchronous: conditional
         sourceComponent: root.depth > 32 ? nestedLimit : root.catalogue ? catalogueRows
             : root.presentation.type === "desktop-clock" ? clock : root.mode ? container : leaf
     }
+    onCardChanged: body.release()
+    onInstallationIdChanged: body.release()
+    onReviewRequiredChanged: body.release()
     Component {
         id: nestedLimit
         PanelLabel { text: qsTr("This card is nested too deeply."); color: Theme.warning }
@@ -244,7 +281,7 @@ Item {
             installationId: root.installationId
             // A nested predicate determines the scroll extent even off screen.
             // Individual leaves below it still release their live data.
-            live: root.live
+            live: root.live && root.matches
             reviewRequired: root.reviewRequired
             viewport: root.viewport
             originX: root.originX + body.x
@@ -261,9 +298,9 @@ Item {
             board: root.board
             installationId: root.installationId
             live: root.live && root.inView
-            // Only the first screen of a neighbouring page needs its chart
-            // controls ready for horizontal movement. Feeds still use inView.
-            prepareHistory: mode === "details/HistoryTile.qml" && !!root.viewport?.prepareCharts
+            // Prepare first-screen control shells as well as charts. Hidden
+            // shells have no live data or action grants. Cameras stay demand-only.
+            prepareInline: (mode === "details/HistoryTile.qml" || mode === "auto") && !!root.viewport?.prepareControls
                 && root.originY < root.viewport.screenHeight
             reviewRequired: root.reviewRequired
             onNavigate: path => root.navigate(path)

@@ -53,6 +53,10 @@ class Controller : public QObject, public QAbstractNativeEventFilter {
     Q_PROPERTY(bool sidebarCollapsed READ sidebarCollapsed NOTIFY sidebarChanged)
     Q_PROPERTY(QStringList moduleOrder READ moduleOrder NOTIFY moduleOrderChanged)
     Q_PROPERTY(QVariantMap wizardState READ wizardState NOTIFY wizardStateChanged)
+    Q_PROPERTY(QVariantMap wizardDiscovery MEMBER wizardDiscovery NOTIFY wizardDiscoveryChanged)
+    Q_PROPERTY(bool wizardScanning MEMBER wizardScanning NOTIFY wizardDiscoveryChanged)
+    Q_PROPERTY(QVariantMap wizardSuggestions MEMBER wizardSuggestions NOTIFY wizardSuggestionsChanged)
+    Q_PROPERTY(bool wizardReading MEMBER wizardReading NOTIFY wizardReadingChanged)
     Q_PROPERTY(qint64 lastHaCommunication READ lastHaCommunication NOTIFY haCommunicationChanged)
     Q_PROPERTY(bool haFeedbackSupported READ haFeedbackSupported NOTIFY haCommunicationChanged)
     Q_PROPERTY(QVariantMap haEntity READ haEntity NOTIFY haEntityChanged)
@@ -64,6 +68,9 @@ class Controller : public QObject, public QAbstractNativeEventFilter {
     Q_PROPERTY(Announcements *announcements MEMBER announcements CONSTANT)
     Q_PROPERTY(QVariantMap info READ uiInfo NOTIFY uiChanged)
     Q_PROPERTY(QString executablePath READ executablePath CONSTANT)
+    Q_PROPERTY(QString startupConfigurationMessage MEMBER startupConfigurationMessage CONSTANT)
+    Q_PROPERTY(bool configurationImportPending READ configurationImportPending NOTIFY configurationStateChanged)
+    Q_PROPERTY(bool configurationBusy READ isConfigurationBusy NOTIFY configurationStateChanged)
     Q_PROPERTY(QVariantList sensors READ sensors NOTIFY sensorsChanged)
     Q_PROPERTY(QVariantList browser READ browser NOTIFY sensorsChanged)
     Q_PROPERTY(QAbstractItemModel *sensorModel READ sensorModel CONSTANT)
@@ -85,6 +92,7 @@ class Controller : public QObject, public QAbstractNativeEventFilter {
     Q_PROPERTY(QString installationError READ installationError NOTIFY installationsChanged)
     Q_PROPERTY(QString diagnosticReport READ diagnosticReport NOTIFY diagnosticReportChanged)
     Q_PROPERTY(bool diagnosticReportBusy READ diagnosticReportBusy NOTIFY diagnosticReportChanged)
+    Q_PROPERTY(bool diagnosticSaving READ diagnosticSaving NOTIFY diagnosticSavingChanged)
     Q_PROPERTY(QString specs READ specs NOTIFY specsChanged)
     Q_PROPERTY(bool specsRefreshing READ specsRefreshing NOTIFY specsChanged)
     Q_PROPERTY(QString specsLastRefreshed READ specsLastRefreshed NOTIFY specsChanged)
@@ -123,13 +131,18 @@ public:
     QString lightingFeedback;
     Q_SIGNAL void dynamicLightingChanged();
     Q_INVOKABLE void exportConfiguration();
+    void exportConfigurationTo(const QString &path);
     // Read and validate a file asynchronously, then emit a preview without applying it.
     Q_INVOKABLE void previewConfiguration();
     // Save the accepted draft for the next start. Permission changes require an explicit opt-in.
     Q_INVOKABLE void stageConfiguration(bool includePermissions);
     Q_INVOKABLE void cancelConfigurationImport();
     Q_SIGNAL void configurationResult(const QString &message);
-    Q_SIGNAL void configurationPreview(const QString &text);
+    Q_SIGNAL void configurationPreview(const QString &text, const QString &preferences);
+    Q_SIGNAL void configurationStateChanged();
+    bool isConfigurationBusy() const { return configurationBusy; }
+    bool configurationImportPending() const;
+    QString startupConfigurationMessage;
     bool configurationBusy = false;
     QJsonObject configurationDraft;
     Q_INVOKABLE void addSensorToTray(const QString &id);
@@ -150,7 +163,17 @@ public:
     bool serviceListening() const { return server.isListening(); }
     int connectedClientCount() const { return clientCount; }
     bool diagnosticLoggingEnabled() const { return settings.value("diagnostics/logging", false).toBool(); }
-    bool crashDumpsEnabled() const { return settings.value("diagnostics/dumps", false).toBool(); }
+    bool crashDumpsEnabled() const {
+        return diagnosticLoggingEnabled() && settings.value("diagnostics/dumps", false).toBool();
+    }
+    void setDiagnosticPolicyError(const QString &message) {
+        if (diagnosticPolicyError == message)
+            return;
+        diagnosticPolicyError = message;
+        if (!message.isEmpty())
+            log(message);
+        emit changed();
+    }
     QVariantList sensors() const;
     QVariantList browser() const;
 
@@ -362,11 +385,12 @@ public:
     std::function<bool()> restartBlocked;
 
     Q_INVOKABLE void setCrashDumpsEnabled(bool enabled) {
-        if (crashDumpsEnabled() == enabled)
+        if ((enabled && !diagnosticLoggingEnabled()) || crashDumpsEnabled() == enabled)
             return;
         settings.setValue("diagnostics/dumps", enabled);
         scheduleSettingsFlush();
         emit diagnosticSettingsChanged();
+        flushSettingsAsync();
         emit changed();
     }
 
@@ -379,6 +403,12 @@ public:
     Q_SIGNAL void sidebarChanged();
     QVariantMap wizardState() const;
     Q_INVOKABLE QVariantMap wizardReviewInfo() const;
+    Q_INVOKABLE void discoverWizardModules();
+    Q_INVOKABLE void refreshWizardSuggestions();
+    Q_INVOKABLE void shareWizardSuggestions(const QStringList &ids, bool enabled);
+    Q_SIGNAL void wizardDiscoveryChanged();
+    Q_SIGNAL void wizardSuggestionsChanged();
+    Q_SIGNAL void wizardReadingChanged();
     Q_SIGNAL void wizardStateChanged();
     Q_INVOKABLE void finishWizard();
     Q_INVOKABLE QString routeChangeNotice(const QString &id, bool allowLan, const QString &url) const;
@@ -420,6 +450,8 @@ public:
     bool diagnosticReportBusy() const {
         return reportBusy;
     }
+
+    bool diagnosticSaving() const { return savingDiagnostic; }
 
     Q_INVOKABLE void prepareDiagnosticReport();
 
@@ -487,6 +519,8 @@ signals:
     void installationSaved(const QString &id);
     void certificateRenewalFinished(bool ok, const QString &message);
     void diagnosticReportChanged();
+    void diagnosticSavingChanged();
+    void diagnosticSaveResult(bool saved, const QString &message);
     void commandStreamChanged();
     void localIcueReply(const QString &requestId, bool ok, const QString &message);
     void localIcueFinished(bool ok, const QString &message);
@@ -730,6 +764,9 @@ private:
         return clock;
     }
     void pollIcue();
+    bool icueDirectHealthy() const;
+    // Present the same connection state in settings, exports and the sensor feed.
+    static QJsonObject readerState(QJsonObject data, bool enabled, bool fresh);
     void acceptIcue(QJsonObject data, QElapsedTimer started = sampleStart());
     void acceptIcueAutomation(QJsonObject data, QElapsedTimer started = sampleStart());
     void resetIcueAutomation();
@@ -753,6 +790,9 @@ private:
     BackgroundWorker reportJob{"Diagnostic report"};
     QString reportText;
     bool reportBusy = false;
+    bool savingDiagnostic = false;
+    enum class DiagnosticFile { Activity, Report };
+    void writeDiagnosticFile(const QString &path, const QString &snapshot, DiagnosticFile kind);
     QVariantMap entityCleanupState;
     QJsonObject entityCleanupRequest;
     QString entityCleanupToken, entityCleanupSession, entityCleanupInstallation, entityCleanupReview;
@@ -765,13 +805,16 @@ private:
     void sendEntityCleanup(const QString &operation, int page = 0);
     void handleEntityCleanupResult(const QString &session, const QJsonObject &command);
     ObsMonitor obs;
+    std::unique_ptr<BackgroundWorker> obsPasswordJob;
+    std::function<QByteArray(const QByteArray &)> testObsPasswordReader;
+    quint64 obsGeneration = 0;
     QJsonObject obsData, networkData, probeData;
     QElapsedTimer obsClock, networkClock;
     QTimer networkPoll;
     BackgroundWorker networkJob{"PC connectivity"};
     BackgroundWorker probeJob{"Host check"};
     std::function<QJsonObject()> testNetworkPoll;
-    quint64 networkGeneration = 0;
+    quint64 networkGeneration = 0, networkJobGeneration = 0;
     bool probeBusy = false;
     void initMonitors();
     void configureMonitor(const QString &source);
@@ -789,7 +832,7 @@ private:
     BackgroundWorker coretempJob{"Core Temp reader"};
     QTimer coretempTimer;
     QElapsedTimer coretempClock;
-    quint64 coretempGeneration = 0;
+    quint64 coretempGeneration = 0, coretempJobGeneration = 0;
     QJsonObject coretempData;
     void pollCoreTemp();
     void acceptCoreTemp(QJsonObject data, QElapsedTimer started = sampleStart());
@@ -837,7 +880,7 @@ private:
     std::shared_ptr<Nvidia::Session> nvidiaSession = std::make_shared<Nvidia::Session>();
     QTimer nvidiaTimer;
     QElapsedTimer nvidiaClock;
-    quint64 nvidiaGeneration = 0;
+    quint64 nvidiaGeneration = 0, nvidiaJobGeneration = 0;
     SensorTrayManager *sensorTray = nullptr;
     QTimer sensorTrayTimer;
     QTimer voicemeeterTimer;
@@ -927,6 +970,7 @@ private:
     QString wifiIssue;
     QJsonObject sourceOptions() const;
     bool collectionReadingFresh(qint64 ageMs, int minimumMs) const;
+    bool windowsHealthy() const;
     QJsonArray allReadings(const QSet<QString> *ids = nullptr) const;
     QJsonObject publishingPolicies;
     void refreshPublishingPolicies();
@@ -950,10 +994,11 @@ private:
     void sampleWindows();
     void sampleFastWindows(QJsonObject options);
     void sampleWindowsJobs();
+    void invalidateWindowsSamples();
     void refreshWindowsJobs();
     void refreshAfterWindowsCommand(const QString &action);
     QTimer windowsJobsTimer;
-    bool windowsRefreshPending = false;
+    bool windowsRefreshPending = false, windowsSuspended = false;
     std::function<QJsonArray(const QJsonObject &)> testFastWindows;
     std::shared_ptr<WindowsCollector> windows = std::make_shared<WindowsCollector>();
     std::shared_ptr<WindowsCollector> slowWindows = std::make_shared<WindowsCollector>();
@@ -972,6 +1017,8 @@ private:
     // Cached rows have no live status until their own collector delivers its first sample.
     QHash<QString, QMap<int, QSet<QString>>> unconfirmedReadingIds;
     QSet<QString> historicalReadingIds, missingNetworkReadings;
+    // A hardware disconnect can leave one last known set eligible for offline setup.
+    QHash<QString, QSet<QString>> wizardOfflineReadingIds;
     // Only complete adapter scans can confirm a disappearance. Keep the user's
     // sharing choice separate from the active selection while an adapter is gone.
     QSet<QString> networkRetirementCandidates, dormantNetworkSelection;
@@ -988,15 +1035,27 @@ private:
     QJsonValue displayState = QJsonValue(QJsonValue::Null);
     void *powerNotification = nullptr;
     quintptr nativeWindow = 0;
-    quint64 collectionGeneration = 0, windowsJobGeneration = 0;
+    quint64 collectionGeneration = 0, windowsJobGeneration = 0, hwinfoJobGeneration = 0;
     QString settingsStatus;
+    QString diagnosticPolicyError;
     QString directory;
     void initialiseInstallations();
     void ensureInstallationColours();
     void applyInstallations();
     QHash<QString, QVariantMap> installationStates;
+    // Local editor invalidation only. Never persist credential markers.
+    QHash<QString, quint32> brokerRevisions;
     QString installationFailure;
     void initialiseWizard();
+    QVariantMap wizardDiscovery, wizardSuggestions;
+    bool wizardScanning = false, wizardReading = false, wizardRescanRequested = false;
+    void scanWizardSuggestions();
+    bool matchesWizardSuggestion(const QString &source, const QVariantMap &row, bool requirePresent = true) const;
+    static int hardwareSuggestion(const QString &name, const QString &unit);
+    static QSet<QString> retiredRecommendations(QSet<QString> historical,
+                                                const QHash<QString, QSet<QString>> &offline);
+    static QVariantMap suggestedReadings(const QVariantList &readings, const QSet<QString> &reportedHardware,
+                                         const QSet<QString> &retired);
     bool firstRunWizard = false;
     QStringList wizardFeatures, newWizardFeatures;
     bool testMode;

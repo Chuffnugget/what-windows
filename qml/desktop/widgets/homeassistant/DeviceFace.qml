@@ -14,11 +14,11 @@ RowLayout {
     readonly property var row: tile?.displayRow || ({})
     readonly property var attrs: row.attributes || ({})
     readonly property string domain: tile?.sourceBinding?.attribute ? "" : row.domain || ""
-    readonly property string state: String(row.state ?? "")
+    readonly property string deviceState: String(row.state ?? "")
     readonly property bool available: !!tile?.hasReading
     readonly property string reported: tile?.sourceBinding?.attribute ? tile.valueText : Presentation.stateLabel(row, tile?.valueText || "")
     readonly property bool thermostat: ["climate", "water_heater"].includes(domain)
-    readonly property double timerFinish: domain === "timer" && state === "active" && attrs.finishes_at
+    readonly property double timerFinish: domain === "timer" && deviceState === "active" && attrs.finishes_at
         ? Date.parse(attrs.finishes_at) : NaN
     property double now: Date.now()
     Timer {
@@ -32,14 +32,14 @@ RowLayout {
         if (!available) return "";
         if (thermostat && Presentation.validNumber(attrs.current_temperature))
             return Presentation.displayNumber(row, "temperature", attrs.current_temperature);
-        if (domain === "media_player" && attrs.media_title && !["idle","off","standby"].includes(state)) return attrs.media_title;
+        if (domain === "media_player" && attrs.media_title && !["idle","off","standby"].includes(deviceState)) return attrs.media_title;
         if (Number.isFinite(timerFinish)) {
             const seconds = Math.max(0, Math.ceil((timerFinish - now) / 1000));
             return Math.floor(seconds / 3600) + ":" + String(Math.floor(seconds / 60) % 60).padStart(2, "0")
                 + ":" + String(seconds % 60).padStart(2, "0");
         }
-        if (domain === "timer" && attrs.remaining && ["active","paused"].includes(state)) return attrs.remaining;
-        if (showDeviceLevel && domain === "fan" && state !== "off" && Presentation.validNumber(attrs.percentage)) return qsTr("%1%").arg(attrs.percentage);
+        if (domain === "timer" && attrs.remaining && ["active","paused"].includes(deviceState)) return attrs.remaining;
+        if (showDeviceLevel && domain === "fan" && deviceState !== "off" && Presentation.validNumber(attrs.percentage)) return qsTr("%1%").arg(attrs.percentage);
         if (showDeviceLevel && domain === "cover" && Presentation.validNumber(attrs.current_position)) return qsTr("%1% open").arg(attrs.current_position);
         return reported;
     }
@@ -53,13 +53,13 @@ RowLayout {
         }
         if (domain === "media_player") return [headline !== reported ? reported : "", headline !== reported ? attrs.media_artist : attrs.source].filter(Boolean).join("  ·  ");
         if (domain === "fan") return [headline !== reported ? reported : "", Presentation.humanState(attrs.preset_mode)].filter(Boolean).join("  ·  ");
-        if (domain === "timer" && state === "active" && attrs.finishes_at) {
+        if (domain === "timer" && deviceState === "active" && attrs.finishes_at) {
             const end = new Date(attrs.finishes_at);
             if (!isNaN(end.getTime())) return qsTr("Ends at %1").arg(Qt.formatTime(end, Qt.locale().timeFormat(Locale.ShortFormat)));
         }
         if (domain === "timer") return headline !== reported ? reported : "";
-        if (domain === "cover") return ["opening","closing"].includes(state) ? reported : "";
-        if (domain === "vacuum" && attrs.status && attrs.status !== state) return Presentation.humanState(attrs.status);
+        if (domain === "cover") return ["opening","closing"].includes(deviceState) ? reported : "";
+        if (domain === "vacuum" && attrs.status && attrs.status !== deviceState) return Presentation.humanState(attrs.status);
         return "";
     }
     readonly property real level: {
@@ -68,9 +68,9 @@ RowLayout {
         return available && Presentation.validNumber(value) ? Math.min(1, Math.max(0, value / 100)) : -1;
     }
     readonly property color tint: {
-        if (domain === "alarm_control_panel" && ["triggered","pending"].includes(state)) return Theme.error;
-        if (domain === "lock" && ["unlocked","jammed"].includes(state)) return Theme.warning;
-        if (thermostat && (attrs.hvac_action === "heating" || state === "heat")) return Theme.warning;
+        if (domain === "alarm_control_panel" && ["triggered","pending"].includes(deviceState)) return Theme.error;
+        if (domain === "lock" && ["unlocked","jammed"].includes(deviceState)) return Theme.warning;
+        if (thermostat && (attrs.hvac_action === "heating" || deviceState === "heat")) return Theme.warning;
         if (domain === "media_player") return Theme.mediaInk;
         if (domain === "timer") return Theme.timeInk;
         return Theme.widgetIconColor(tile?.widgetSettings);
@@ -80,21 +80,24 @@ RowLayout {
         case "climate": case "water_heater": return "mdi:thermometer";
         case "media_player": return attrs.device_class === "tv" ? "mdi:television" : "mdi:music-note";
         case "cover": return Number(attrs.current_position) > 0 ? "mdi:blinds-open" : "mdi:blinds";
-        case "fan": return state === "off" ? "mdi:fan-off" : "mdi:fan";
+        case "fan": return deviceState === "off" ? "mdi:fan-off" : "mdi:fan";
         case "vacuum": return "mdi:robot-vacuum";
-        case "lock": return state === "unlocked" ? "mdi:lock-open-variant" : "mdi:lock";
-        case "alarm_control_panel": return state === "triggered" ? "mdi:shield-alert" : "mdi:shield-home";
+        case "lock": return deviceState === "unlocked" ? "mdi:lock-open-variant" : "mdi:lock";
+        case "alarm_control_panel": return deviceState === "triggered" ? "mdi:shield-alert" : "mdi:shield-home";
         case "timer": return "mdi:timer-outline";
         default: return "";
         }
     }
-    visible: available
+    visible: available && tile?.widgetSettings?.presentation?.secondary_info !== "none"
     spacing: Theme.spaceM
     Loader {
         // Artwork is an independently authorised HA image, never an external URL.
         // One cancellable read per revision. Destruction drops the bytes on revoke.
         id: cover
         active: face.domain === "media_player" && face.available && !!face.tile?.activeOnBoard
+                && face.tile?.widgetSettings?.presentation?.secondary_info !== "none"
+                && face.tile?.widgetSettings?.presentation?.hide?.artwork !== true
+                && face.tile?.widgetSettings?.presentation?.artwork !== "none"
                 && !!face.row.artwork?.registry_id && !!face.row.artwork?.revision
                 && !!face.tile?.sourceBinding?.installationId && !!face.tile?.bridge
         visible: active && status === Loader.Ready && item?.ready === true
@@ -136,7 +139,7 @@ RowLayout {
             Component.onCompleted: Qt.callLater(fetchRequested)
             Component.onDestruction: discard()
             Connections {
-                target: art.bridge ?? null
+                target: art.requestId ? art.bridge ?? null : null
                 function onResult(id, ok, payload) {
                     if (!art.requestId || id !== art.requestId || art.requested !== art.identity) return;
                     art.requestId = "";

@@ -1,9 +1,5 @@
 .pragma library
 
-function copy(value) {
-    return JSON.parse(JSON.stringify(value));
-}
-
 function itemAt(document, path) {
     let value = document;
     for (const key of path) {
@@ -26,6 +22,18 @@ function dashboardPath(value, document) {
     return match ? match[1] : "";
 }
 
+// The local path resolves links in the copied YAML. The saved HA path
+// identifies the source for refresh, including the empty default URL.
+function importLinkBase(current, source, previous, sameHome) {
+    return sameHome && previous?.urlPath === source.urlPath ? current : source.urlPath || "lovelace";
+}
+
+function dashboardSource(origin, previous, installationId) {
+    if (origin) return origin;
+    return installationId && previous?.display?.installationId === installationId
+        ? previous.dashboardSource : null;
+}
+
 function sectionNames(view) {
     if (!view || !(view.sections instanceof Array)) return [];
     return Array.from(view.sections, (section, i) => section.title ||
@@ -34,22 +42,29 @@ function sectionNames(view) {
 
 // Only copy the branch being changed. Other cards and templates can be
 // large, and are immutable while the modal editor is open.
-function change(document, path, card, index, section) {
+function copyBranch(document, path) {
     const next = Object.assign({}, document);
+    let parent = next;
+    for (const part of path) {
+        if (!Object.prototype.hasOwnProperty.call(parent, part)) return null;
+        const value = parent[part];
+        if (!value || typeof value !== "object") return null;
+        // QML exposes QVariantList as an array-like sequence. It may
+        // pass instanceof Array while Array.isArray still returns false.
+        parent[part] = value instanceof Array || Array.isArray(value)
+            ? Array.from(value) : Object.assign({}, value);
+        parent = parent[part];
+    }
+    return {next, parent};
+}
+
+function change(document, path, card, index, section) {
+    const branch = copyBranch(document, path.slice(0, -1));
+    if (!branch) return null;
+    const {next, parent} = branch;
     if (path.length) {
-        let parent = next;
-        for (const part of path.slice(0, -1)) {
-            if (!Object.prototype.hasOwnProperty.call(parent, part)) return null;
-            const value = parent[part];
-            if (!value || typeof value !== "object") return null;
-            // QML exposes QVariantList as an array-like sequence. It may
-            // pass instanceof Array while Array.isArray still returns false.
-            parent[part] = value instanceof Array || Array.isArray(value)
-                ? Array.from(value) : Object.assign({}, value);
-            parent = parent[part];
-        }
         const key = path[path.length - 1];
-        if (!parent || !Object.prototype.hasOwnProperty.call(parent, key)) return null;
+        if (!Object.prototype.hasOwnProperty.call(parent, key)) return null;
         if (!card && Array.isArray(parent)) parent.splice(key, 1);
         else if (card) parent[key] = card;
         else return null;

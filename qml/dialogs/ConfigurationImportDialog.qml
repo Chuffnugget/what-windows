@@ -7,10 +7,18 @@ GlassDialog {
     id: configurationImport
 
     required property var controller
-    function preview(text) {
-        importPreview.text = text;
+    property string fullPreview: ""
+    property string preferencesPreview: ""
+    readonly property string selectedPreview: importPermissions.checked ? fullPreview : preferencesPreview
+    function preview(text, preferences) {
         importPermissions.checked = false;
+        fullPreview = text;
+        preferencesPreview = preferences;
         open();
+    }
+    onClosed: {
+        fullPreview = "";
+        preferencesPreview = "";
     }
 
     objectName: "configurationImportDialog"
@@ -25,7 +33,15 @@ GlassDialog {
         spacing: Theme.spaceM
 
         HintLabel {
-            text: "Listed settings replace your saved values on the next start. Other settings and this PC's pairing identity are kept. MQTT and remote connections must be enabled again; MQTT credentials must be re-entered. A private local settings backup is saved before applying."
+            text: "Review what will be queued for the next start. Any listed Desktop profiles replace your whole collection, including dashboard bindings. WHAT saves a private local backup before applying the changes."
+            wrapMode: Text.WordWrap
+            Layout.fillWidth: true
+        }
+
+        HintLabel {
+            visible: configurationImport.controller.configurationImportPending === true
+            text: "An import is already pending. Confirming this one will replace it."
+            color: Theme.warning
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
         }
@@ -38,6 +54,9 @@ GlassDialog {
             TextArea {
                 id: importPreview
 
+                objectName: "configurationImportText"
+                text: configurationImport.selectedPreview
+                placeholderText: "No preferences to restore. This file only contains settings that require your permission."
                 readOnly: true
                 selectByMouse: true
                 textFormat: TextEdit.PlainText
@@ -55,13 +74,15 @@ GlassDialog {
         OptionCheckBox {
             id: importPermissions
 
-            ToolTip.text: "Include the backup's source and control permissions in the import. Leave this off to keep this PC's current permissions."
+            ToolTip.text: "Include module settings, collection permissions, sensor selections, sharing policies, controls and connection details."
             objectName: "configurationImportPermissions"
-            text: "Also Restore Module, Collection, Sharing and Control Permissions"
+            text: "Also Restore Modules, Permissions, Shared Sensors and Connections"
         }
 
         HintLabel {
-            text: "Leave unticked to keep your current permissions and shared sensor selections. Imported sensor IDs may be unavailable on a different PC."
+            text: importPermissions.checked
+                ? "Imported connections start disabled. Re-enter MQTT credentials and review controls before reconnecting. Some sensors may be unavailable on a different PC."
+                : "Your existing modules, controls, shared sensors and connection details will be kept. A saved default home can still select a matching home on this PC."
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
         }
@@ -69,6 +90,8 @@ GlassDialog {
         RowLayout {
             ActionButton {
                 ToolTip.text: "Stage the reviewed configuration for import the next time WHAT starts."
+                objectName: "configurationImportApply"
+                enabled: configurationImport.selectedPreview.length > 0
                 text: "Import on Next Start"
                 primary: true
 

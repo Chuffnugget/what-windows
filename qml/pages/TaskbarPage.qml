@@ -15,7 +15,39 @@ ColumnLayout {
     spacing: Theme.spaceM
     property bool active: visible
     property string expandedIcon: ""
-    onExpandedIconChanged: iconExpansion.targetItem = null
+    property bool apps: false
+    Connections {
+        target: root.manager
+        function onOpenRequested(appIcon) { root.showDestination(appIcon) }
+    }
+    onExpandedIconChanged: {
+        iconExpansion.targetItem = null;
+        if (expandedIcon) apps = expandedIcon.startsWith("app:");
+    }
+    function showDestination(appIcons) {
+        if (apps === appIcons) return;
+        expandedIcon = "";
+        apps = appIcons;
+        iconsScroll.contentItem.contentY = 0;
+    }
+    function addShortcut(appIcon) {
+        const id = (appIcon ? manager.appIcons : manager).addDesktop();
+        if (!id) return;
+        expandedIcon = (appIcon ? "app:" : "tray:") + id;
+        // Adding changes the model and rebuilds its delegates. Resolve the
+        // stable key after layout instead of retaining a previous delegate.
+        Qt.callLater(revealShortcut, expandedIcon);
+    }
+    function revealShortcut(key) {
+        if (expandedIcon !== key || !active) return;
+        for (let i = 0; i < iconRows.count; ++i) {
+            const row = iconRows.itemAt(i);
+            if (row?.objectName !== "managedIcon_" + key) continue;
+            iconExpansion.targetItem = row;
+            iconExpansion.follow(true);
+            return;
+        }
+    }
     property ExpansionScroll iconExpansion: ExpansionScroll {
         targetItem: null
         expanded: targetItem !== null && root.expandedIcon.length > 0
@@ -31,6 +63,7 @@ ColumnLayout {
 
     // Sensor-browser shortcuts prefill this picker. Icons change only after confirmation.
     function openForSensor(sensorId, sensorName, appIcon, replaceDefault) {
+        showDestination(appIcon);
         picker.mode = replaceDefault ? "edit" : appIcon ? "app" : "tray";
         picker.targetApp = appIcon;
         picker.targetId = "main";
@@ -38,19 +71,118 @@ ColumnLayout {
         picker.open();
     }
 
-    Label {
-        textFormat: Text.PlainText
-        text: "Add sensor readings or WHAT Desktop shortcuts beside the clock or as separate app icons. You can also customise WHAT's own icons."
-        color: Theme.muted
+    component Destination: AbstractButton {
+        id: destination
+        required property bool appIcons
+        required property string detail
+        readonly property bool selected: root.apps === appIcons
+        Layout.fillWidth: true
+        Layout.minimumWidth: 0
+        Layout.preferredWidth: 1
+        implicitHeight: Math.max(78, contentItem.implicitHeight + 2 * padding)
+        padding: Theme.spaceM
+        hoverEnabled: true
+        Accessible.name: text
+        Accessible.description: detail
+        Accessible.role: Accessible.PageTab
+        Accessible.selected: selected
+        onClicked: root.showDestination(appIcons)
+        background: Rectangle {
+            color: destination.selected ? Qt.alpha(Theme.accent, 0.09)
+                : destination.hovered ? Theme.hover : Theme.surface
+            border.color: destination.visualFocus || destination.selected ? Theme.accent : Theme.outline
+            border.width: destination.visualFocus ? 2 : 1
+            radius: 7
+        }
+        contentItem: RowLayout {
+            spacing: Theme.spaceM
+            // Both previews use the same taskbar, with the destination highlighted.
+            Rectangle {
+                visible: destination.width > 310
+                Layout.preferredWidth: 84
+                Layout.preferredHeight: 46
+                color: Theme.inset
+                border.color: Theme.outline
+                radius: 4
+                Rectangle {
+                    x: 1
+                    y: 30
+                    width: parent.width - 2
+                    height: 15
+                    color: Theme.button
+                    Row {
+                        x: 13
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 3
+                        Repeater {
+                            model: 3
+                            delegate: Rectangle {
+                                width: 9
+                                height: 9
+                                radius: 2
+                                color: destination.appIcons ? Theme.accent : Theme.outlineStrong
+                            }
+                        }
+                    }
+                    Row {
+                        x: 57
+                        anchors.verticalCenter: parent.verticalCenter
+                        spacing: 2
+                        Repeater {
+                            model: 3
+                            delegate: Rectangle {
+                                width: 5
+                                height: 5
+                                radius: 3
+                                color: destination.appIcons ? Theme.outlineStrong : Theme.accent
+                            }
+                        }
+                    }
+                }
+            }
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                spacing: Theme.spaceXs
+                HintLabel {
+                    Layout.fillWidth: true
+                    text: destination.text
+                    font.pixelSize: Theme.fontSection
+                    font.weight: Font.DemiBold
+                    color: destination.selected ? Theme.accent : Theme.ink
+                    wrapMode: Text.WordWrap
+                }
+                HintLabel {
+                    Layout.fillWidth: true
+                    text: destination.detail
+                    wrapMode: Text.WordWrap
+                }
+            }
+        }
+    }
+    RowLayout {
         Layout.fillWidth: true
         Layout.rightMargin: Theme.scrollGutter
-        wrapMode: Text.WordWrap
+        spacing: Theme.spaceM
+        Destination {
+            objectName: "showTaskbarApps"
+            appIcons: true
+            text: qsTr("App icons  ·  %1").arg(root.manager.appIcons.entries.length)
+            detail: qsTr("Alongside your open apps")
+        }
+        Destination {
+            objectName: "showSystemTray"
+            appIcons: false
+            text: qsTr("System tray  ·  %1").arg(root.manager.entries.length)
+            detail: qsTr("Beside the Windows clock")
+        }
     }
 
     Label {
+        objectName: "taskbarDestinationError"
         textFormat: Text.PlainText
         visible: text.length > 0
-        text: root.manager.error || root.manager.appIcons.error
+        text: root.apps ? root.manager.appIcons.error : root.manager.error
         color: Theme.error
         Layout.fillWidth: true
         Layout.rightMargin: Theme.scrollGutter
@@ -59,7 +191,7 @@ ColumnLayout {
 
     HintLabel {
         objectName: "iconTextWarning"
-        text: "Icons work best with 1-2 characters, such as a two-digit number. You can choose any reading, but longer text or values may be difficult to read at taskbar and system tray sizes."
+        text: qsTr("Icons work best with 1-2 characters. Longer readings may be cut off.")
         color: Theme.muted
         Layout.fillWidth: true
         Layout.rightMargin: Theme.scrollGutter
@@ -72,7 +204,9 @@ ColumnLayout {
 
         Label {
             textFormat: Text.PlainText
-            text: "Your Icons"
+            text: root.apps ? qsTr("Taskbar app icons") : qsTr("System tray icons")
+            elide: Text.ElideRight
+            Layout.minimumWidth: 0
             color: Theme.ink
             font.pixelSize: 18
             font.weight: Font.DemiBold
@@ -81,7 +215,8 @@ ColumnLayout {
 
         ActionButton {
             ToolTip.text: "Choose sensor readings to show as extra icons beside the Windows clock. Home Assistant sharing is not required."
-            text: "Add System Tray…"
+            visible: !root.apps
+            text: qsTr("+ Sensor icon")
             objectName: "addTraySensor"
             enabled: root.manager.entries.length < 65
 
@@ -93,7 +228,8 @@ ColumnLayout {
 
         ActionButton {
             ToolTip.text: "Choose readings to show as separate Windows taskbar icons. They stay active while WHAT is running."
-            text: "Add App Icon…"
+            visible: root.apps
+            text: qsTr("+ Sensor icon")
             objectName: "addAppIcon"
             enabled: root.manager.appIcons.entries.length < 33
 
@@ -102,26 +238,22 @@ ColumnLayout {
                 picker.open();
             }
         }
-    }
-
-    Flow {
-        Layout.fillWidth: true
-        Layout.rightMargin: Theme.scrollGutter
-        spacing: Theme.spaceS
 
         ActionButton {
             objectName: "addDesktopTrayIcon"
-            text: "Add Desktop System Tray Icon"
+            visible: !root.apps
+            text: qsTr("+ Desktop shortcut")
             enabled: root.manager.desktopEnabled && root.manager.entries.length < 65
             ToolTip.text: "Add a WHAT Desktop shortcut beside the clock. Choose its click action and optionally display a sensor reading. Enable WHAT Desktop in Modules first."
-            onClicked: root.expandedIcon = "tray:" + root.manager.addDesktop()
+            onClicked: root.addShortcut(false)
         }
         ActionButton {
             objectName: "addDesktopAppIcon"
-            text: "Add Desktop App Icon"
+            visible: root.apps
+            text: qsTr("+ Desktop shortcut")
             enabled: root.manager.desktopEnabled && root.manager.appIcons.entries.length < 33
             ToolTip.text: "Add a separate taskbar shortcut for WHAT Desktop, with configurable artwork and click action. Enable WHAT Desktop in Modules first."
-            onClicked: root.expandedIcon = "app:" + root.manager.appIcons.addDesktop()
+            onClicked: root.addShortcut(true)
         }
     }
 
@@ -141,6 +273,7 @@ ColumnLayout {
 
     DragScrollView {
         id: iconsScroll
+        objectName: "taskbarIconsScroll"
 
         Layout.fillWidth: true
         Layout.fillHeight: true
@@ -160,16 +293,10 @@ ColumnLayout {
             spacing: 2
 
             Repeater {
+                id: iconRows
                 objectName: "managedIcons"
-                model: {
-                    const app = root.manager.appIcons.entries.map(e => Object.assign({}, e, {
-                            appIcon: true
-                        }));
-                    const tray = root.manager.entries.map(e => Object.assign({}, e, {
-                            appIcon: false
-                        }));
-                    return [app[0], tray[0]].concat(app.slice(1), tray.slice(1));
-                }
+                model: (root.apps ? root.manager.appIcons.entries : root.manager.entries)
+                    .map(e => Object.assign({}, e, { appIcon: root.apps }))
 
                 delegate: Rectangle {
                     id: entry
@@ -180,6 +307,7 @@ ColumnLayout {
                     readonly property var reading: editor.values[modelData.id] || ({})
                     Layout.fillWidth: true
                     readonly property string key: (modelData.appIcon ? "app:" : "tray:") + modelData.id
+                    objectName: "managedIcon_" + key
                     readonly property bool expanded: root.expandedIcon === key
                     implicitHeight: iconHeader.height + iconDetails.height + 1
                     color: Theme.surface
@@ -210,6 +338,7 @@ ColumnLayout {
                                 Layout.preferredWidth: 16
                                 Layout.preferredHeight: 16
                                 source: "qrc:/assets/chevron.svg"
+                                sourceSize: Qt.size(16, 16)
                                 rotation: entry.expanded ? 0 : -90
                                 Behavior on rotation {
                                     NumberAnimation { duration: Theme.animationsEnabled ? Theme.timings.controls : 0 }
@@ -245,13 +374,7 @@ ColumnLayout {
 
                                 Label {
                                     objectName: "iconTitle_" + entry.key
-                                    text: entry.modelData.name
-                                        + (entry.reading.module ? " · " + entry.reading.module : "")
-                                        + (entry.modelData.id === "main"
-                                        ? ""
-                                        : entry.modelData.appIcon
-                                        ? " · App Icon"
-                                        : " · System Tray")
+                                    text: entry.modelData.name + (entry.reading.module ? " · " + entry.reading.module : "")
                                     color: Theme.ink
                                     font.weight: Font.DemiBold
                                     Layout.fillWidth: true
@@ -277,6 +400,7 @@ ColumnLayout {
 
                             ActionButton {
                                 objectName: "removeIcon_" + entry.key
+                                Accessible.name: qsTr("Remove %1").arg(entry.modelData.name)
                                 ToolTip.text: "Remove this extra icon from Windows and WHAT. The sensor and its Home Assistant sharing are kept."
                                 visible: entry.modelData.id !== "main"
                                 text: "Remove"
@@ -315,6 +439,7 @@ ColumnLayout {
                                 spacing: Theme.spaceM
                                 InputField {
                                     visible: entry.modelData.appIcon && entry.modelData.id !== "main"
+                                    Accessible.name: qsTr("App icon name")
                                     Layout.fillWidth: true
                                     text: entry.modelData.name
                                     placeholderText: "App Icon Name"
@@ -339,6 +464,7 @@ ColumnLayout {
                                     }
                                     ChoiceBox {
                                         objectName: "desktopIconAction_" + entry.key
+                                        Accessible.name: qsTr("Click action for %1").arg(entry.modelData.name)
                                         Layout.fillWidth: true
                                         model: root.manager.desktopActions
                                         textRole: "name"
@@ -449,6 +575,7 @@ ColumnLayout {
             }
 
             AddListEntry {
+                visible: !root.apps
                 Layout.topMargin: Theme.spaceM
                 title: root.manager.entries.length === 1 ? "No Sensor Icons Yet" : "Add a System Tray Icon"
                 detail: "Choose a reading to show beside the Windows clock."
@@ -462,6 +589,7 @@ ColumnLayout {
             }
 
             AddListEntry {
+                visible: root.apps
                 title: root.manager.appIcons.entries.length === 1 ? "No Extra App Icons Yet" : "Add an App Icon"
                 detail: "Show a reading or a custom image as a separate taskbar icon."
                 buttonText: "+ App Icon"
@@ -477,7 +605,9 @@ ColumnLayout {
 
     Label {
         textFormat: Text.PlainText
-        text: (root.manager.entries.length - 1) + " / 64 extra system tray icons · " + (root.manager.appIcons.entries.length - 1) + " / 32 extra app icons. Icons run while WHAT is open. Sensor icons open this page; Desktop shortcuts use their configured click action. Remove an icon here to stop it. Windows may put system tray icons in the tray overflow."
+        text: root.apps
+            ? qsTr("%1 of 32 extra app icons. These shortcuts stay on the taskbar while WHAT is open.").arg(root.manager.appIcons.entries.length - 1)
+            : qsTr("%1 of 64 extra tray icons. Windows may put new icons in the overflow beside the clock.").arg(root.manager.entries.length - 1)
         color: Theme.muted
         Layout.fillWidth: true
         wrapMode: Text.WordWrap

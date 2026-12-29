@@ -1,4 +1,6 @@
 #include "DiagnosticReport.h"
+#include <QDateTime>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMap>
@@ -6,15 +8,49 @@
 #include <QStringList>
 #include <algorithm>
 
+namespace {
+const QRegularExpression privateOperation("command|notification|foreground|clipboard|profile|preset",
+                                         QRegularExpression::CaseInsensitiveOption);
+const QRegularExpression privateCredential(
+    R"(token|password|passphrase|secret|fingerprint|authorization|(?:\b|_)(?:pair(?:ing)?[ _-]?code|api[ _-]?key|bearer)\b|(?:\b|_)(?:user[ _-]?name|pin)(?:\\?["'])?\s*[:=])",
+    QRegularExpression::CaseInsensitiveOption);
+
+// Only the affected line is hidden, including any spaces or quotes inside its value.
+const QRegularExpression credentialValue(
+    R"((?:password|passphrase|secret|token|authorization|fingerprint|(?:\b|_)(?:pair(?:ing)?[ _-]?code|api[ _-]?key|user[ _-]?name|pin|bearer))(?:\\?["'])?[ \t]*(?:[:=]|[ \t])[^\r\n]*)",
+    QRegularExpression::CaseInsensitiveOption);
+
+QString maskAddresses(const QString &text) {
+    // Validate candidates so a clock, timestamp or namespace isn't treated as an address.
+    static const QRegularExpression candidate(
+        R"((?<![a-f0-9:])(?:[a-f0-9]{0,4}:){2,8}(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}|[a-f0-9]{0,4})(?:%[\w.-]+)?)",
+        QRegularExpression::CaseInsensitiveOption);
+    QString result;
+    qsizetype start = 0;
+    for (const auto &match : candidate.globalMatch(text)) {
+        if (QHostAddress(match.captured()).protocol() != QAbstractSocket::IPv6Protocol)
+            continue;
+        result += QStringView(text).mid(start, match.capturedStart() - start);
+        result += "[IPv6]";
+        start = match.capturedEnd();
+    }
+    if (!start)
+        return text;
+    result += QStringView(text).mid(start);
+    return result;
+}
+
 static QString redact(QString text, const QStringList &secrets) {
+    text.replace(credentialValue, "[private field]");
+    static const QRegularExpression url(
+        R"(\b(?:https?|wss?|mqtts?|rtsps?|ftps?|file|smb)://[^\s<>"']+)", QRegularExpression::CaseInsensitiveOption);
+    text.replace(url, "[URL]");
+    text = maskAddresses(text);
+    text.replace(QRegularExpression(R"(\b(?:\d{1,3}\.){3}\d{1,3}\b)"), "[IP]");
+    text.replace(QRegularExpression(R"(\b[A-Za-z]:[\\/][^\r\n"<>]+)"), "[path]");
+    text.replace(QRegularExpression(R"(\\\\[^\r\n"<>]+)"), "[path]");
     for (const auto &secret : secrets)
         text.replace(secret, "[redacted]", Qt::CaseInsensitive);
-    text.replace(QRegularExpression(R"(https?://[^\s<>"']+)", QRegularExpression::CaseInsensitiveOption),
-                 "[URL]");
-    text.replace(QRegularExpression(R"(\b(?:\d{1,3}\.){3}\d{1,3}\b)"), "[IP]");
-    text.replace(QRegularExpression(R"(\b(?:[a-fA-F0-9]{0,4}:){3,}[a-fA-F0-9:%]+\b)"), "[IPv6]");
-    text.replace(QRegularExpression(R"(\b[A-Za-z]:[\\/][^\r\n"<>]+)"), "[path]");
-    text.replace(QRegularExpression(R"(\\\\[^\s]+)"), "[path]");
     text.replace(QRegularExpression(R"([\w.+-]+@[\w.-]+\.[A-Za-z]{2,})"), "[email]");
     text.replace(QRegularExpression(R"(\b[a-fA-F0-9]{8}-[a-fA-F0-9-]{27,}\b)"), "[ID]");
     text.replace(QRegularExpression(R"(\b[a-fA-F0-9]{32,}\b)"), "[ID]");
@@ -23,17 +59,18 @@ static QString redact(QString text, const QStringList &secrets) {
                  "[serial/model-code]");
     return text;
 }
+} // namespace
 
 QString DiagnosticReport::activity(QString text) {
-    static const QRegularExpression privateOperation(
-        "command|notification|foreground|clipboard|profile|preset|token|password|secret|fingerprint|authorization",
-        QRegularExpression::CaseInsensitiveOption);
-    if (privateOperation.match(text).hasMatch()) {
+    const bool credential = privateCredential.match(text).hasMatch();
+    if (credential || privateOperation.match(text).hasMatch()) {
         const bool failed = text.contains("fail", Qt::CaseInsensitive) ||
                             text.contains("reject", Qt::CaseInsensitive) ||
                             text.contains("error", Qt::CaseInsensitive);
         QString result =
             failed ? "Operation failed; private details omitted" : "Private operation details omitted";
+        if (credential)
+            return result;
         static const QRegularExpression codes("\\b(state|bridge|Win32|exit|PID|code)[=: ]+(-?[0-9]{1,10})\\b",
                                               QRegularExpression::CaseInsensitiveOption);
         auto matches = codes.globalMatch(text);
@@ -119,12 +156,12 @@ QString DiagnosticReport::build(const QJsonObject &s) {
         }
     }
     report += "\nRECENT ACTIVITY\n";
-    const QRegularExpression sensitive("command|notification|foreground|clipboard|profile|preset",
-                                       QRegularExpression::CaseInsensitiveOption);
     for (auto value : s["logs"].toArray()) {
         auto line = value.toString();
-        if (sensitive.match(line).hasMatch())
-            line = line.left(19) + "  [Private operation details omitted]";
+        if (privateOperation.match(line).hasMatch() || privateCredential.match(line).hasMatch()) {
+            const auto stamp = QDateTime::fromString(line.left(19), "yyyy-MM-dd'T'HH:mm:ss");
+            line = stamp.toString("yyyy-MM-dd'T'HH:mm:ss") + "  [Private operation details omitted]";
+        }
         report += line.left(2000) + "\n";
     }
     report = clean(report);

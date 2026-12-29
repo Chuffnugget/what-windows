@@ -186,6 +186,7 @@ Popup {
     MenuMotion {
         objectName: "menuMotion"
         targetItem: menuContent
+        slidingDrawer: !root.placeAtPointer
         reveal: root.reveal
     }
     TapHandler {
@@ -254,6 +255,7 @@ Popup {
             }
             ActionButton {
                 objectName: "appendLovelaceCard"
+                enabled: !root.board?.dashboardLoading
                 Layout.fillWidth: true
                 visible: !!root.board?.isDashboard && !root.browsing && !root.selectedEntity
                 glyph: "dashboard"

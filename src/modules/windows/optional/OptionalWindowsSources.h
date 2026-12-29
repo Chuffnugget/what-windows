@@ -17,6 +17,7 @@ bool reportedInUse(quint64 start, quint64 stop);
 inline constexpr int maxAudioSessions = 128;
 inline constexpr int maxCameraRecords = 256;
 bool activityKnown(bool observedActive, bool complete, int count, int limit);
+QString printerStatusText(quint32 flags);
 QString featureForId(const QString &id);
 int scopeForId(const QString &id);
 bool permitted(const QString &id, const QJsonObject &options);

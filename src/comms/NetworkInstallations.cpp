@@ -50,11 +50,31 @@ void NetworkService::setInstallations(QJsonArray definitions) {
     for (const auto &value : definitions) {
         auto options = value.toObject();
         const auto id = options["id"].toString();
+        // Match applyInstallationOptions: a label edit cannot restart a switch.
+        // Compare all other inputs, including credential-only corrections, without
+        // retaining a second plaintext password or sending it in a failure signal.
+        auto settings = options;
+        settings.remove("name");
+        const auto key = QCryptographicHash::hash(QJsonDocument(settings).toJson(QJsonDocument::Compact),
+                                                  QCryptographicHash::Sha256);
+        if (transportSettings.value(id) != key) {
+            transportSettings.insert(id, key);
+            transportAttempts.insert(id, ++lastTransportAttempt);
+        }
         // Editing a route must leave the current route alive during handover.
         // Identity and permission changes still revoke commands synchronously.
         options = installationIdentity(options);
         next.insert(id, options);
         if (!installationGuards.contains(id) || installationDefinitions.value(id) != options) {
+            // Changing HA's control of the PC revokes commands immediately.
+            // HA's own Desktop stream can survive only that in-place edit.
+            auto previous = installationDefinitions.value(id);
+            previous["controls"] = options.value("controls");
+            if (!desktopGuards.contains(id) || previous != options) {
+                if (auto guard = desktopGuards.value(id))
+                    *guard = false;
+                desktopGuards[id] = std::make_shared<std::atomic_bool>(true);
+            }
             if (auto guard = installationGuards.value(id))
                 *guard = false;
             installationGuards[id] = std::make_shared<std::atomic_bool>(true);
@@ -62,6 +82,10 @@ void NetworkService::setInstallations(QJsonArray definitions) {
     }
     for (const auto &id : installationGuards.keys())
         if (!next.contains(id)) {
+            transportSettings.remove(id);
+            transportAttempts.remove(id);
+            if (auto guard = desktopGuards.take(id))
+                *guard = false;
             *installationGuards.take(id) = false;
         }
     // Revoke accepted but not yet dispatched commands immediately on the GUI side.
@@ -81,8 +105,9 @@ void NetworkService::setInstallations(QJsonArray definitions) {
                     *lease = false;
     }
     installationDefinitions = next;
-    QMetaObject::invokeMethod(worker, [target = worker, definitions, guards = installationGuards] {
-        target->setInstallations(definitions, guards);
+    QMetaObject::invokeMethod(worker, [target = worker, definitions, guards = installationGuards,
+                                      desktop = desktopGuards, attempts = transportAttempts] {
+        target->setInstallations(definitions, guards, desktop, attempts);
     });
 }
 
@@ -126,7 +151,9 @@ void NetworkWorker::renewInstallationPermissions(std::shared_ptr<std::atomic_boo
 }
 
 void NetworkWorker::setInstallations(QJsonArray definitions,
-                                     QHash<QString, std::shared_ptr<std::atomic_bool>> guards) {
+                                     QHash<QString, std::shared_ptr<std::atomic_bool>> guards,
+                                     const QHash<QString, std::shared_ptr<std::atomic_bool>> &desktopGuards,
+                                     const QHash<QString, quint64> &attempts) {
     if (!managedInstallations) {
         setRemote({});
         setMqtt({});
@@ -162,7 +189,9 @@ void NetworkWorker::setInstallations(QJsonArray definitions,
         const auto options = value.toObject();
         const auto id = options["id"].toString();
         if (installations.contains(id)) {
-            installations[id]->applyInstallationOptions(options);
+            auto *child = installations.value(id);
+            child->transportAttempt = attempts.value(id);
+            child->applyInstallationOptions(options);
             continue;
         }
         auto *child = new NetworkWorker(this);
@@ -171,7 +200,9 @@ void NetworkWorker::setInstallations(QJsonArray definitions,
         child->installationOptions = options;
         child->activeInstallationTransport = options["type"].toString();
         child->transportRevision = QUuid::createUuid().toString(QUuid::Id128);
+        child->transportAttempt = attempts.value(id);
         child->installationAlive = guards.value(id);
+        child->desktopAlive = desktopGuards.value(id);
         child->initialize();
         installations.insert(id, child);
         child->appliedGeneration = appliedGeneration;
@@ -531,6 +562,7 @@ void NetworkWorker::applyInstallationOptions(QJsonObject options) {
             const auto requested = installationOptions["type"].toString();
             if (requested == activeInstallationTransport)
                 return;
+            const auto failedAttempt = transportAttempt;
             auto restored = installationOptions;
             restored["type"] = activeInstallationTransport;
             restored.remove("transportFallback");
@@ -542,7 +574,7 @@ void NetworkWorker::applyInstallationOptions(QJsonObject options) {
                          activeInstallationTransport == "mqtt" ? "MQTT" : "Home Assistant API");
             updateInstallationState({{"switching", false}, {"switchError", message}, {"status", message}});
             emit diagnostic(message);
-            emit installationTransportFailed(installationId, requested, activeInstallationTransport, message);
+            emit installationTransportFailed(installationId, requested, activeInstallationTransport, message, failedAttempt);
         });
     }
     transportDeadline->stop();

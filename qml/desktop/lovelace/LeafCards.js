@@ -28,6 +28,19 @@ function pictureEntity(card, id) {
     return /^(camera|image)\./.test(source) ? source : ""
 }
 
+// Return a height multiplier. HA picture cards accept a single ratio or a
+// percentage of width. Advanced Camera Card also uses a slash separator.
+function pictureProportion(card) {
+    const raw = text(card.aspect_ratio)
+    if (!raw || raw.length > 40) return 0
+    const value = raw.trim()
+    const ratio = /^(\d{1,5}(?:\.\d{1,6})?)(?:\s*([:x/])\s*(\d{1,5}(?:\.\d{1,6})?)|(%))?$/i.exec(value)
+    if (!ratio || +ratio[1] <= 0) return 0
+    if (card._whatCameraStatic === true && ratio[2] !== ":" && ratio[2] !== "/") return 0
+    const scale = ratio[4] ? +ratio[1] / 100 : +(ratio[3] ?? 1) / +ratio[1]
+    return scale >= 0.125 && scale <= 4 ? scale : 0
+}
+
 function kind(card) {
     switch (card.type) {
     case "heading": case "section": return "heading"
@@ -51,7 +64,7 @@ function body(card, id) {
     switch (card.type) {
     case "gauge": return "readings/GaugeTile.qml"
     case "history-graph": case "statistics-graph": return "details/HistoryTile.qml"
-    case "sensor": return card.graph === "line" ? "details/HistoryTile.qml" : ""
+    case "sensor": return ["line","bar"].includes(card.graph) ? "details/HistoryTile.qml" : ""
     case "weather-forecast": return card.show_forecast === false ? "" : "details/ForecastTile.qml"
     case "calendar": return "details/CalendarTile.qml"
     case "todo-list": return "auto"

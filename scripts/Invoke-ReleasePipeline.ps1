@@ -41,6 +41,10 @@ switch ($Stage) {
         }
     }
     'Build' {
+        # Both architectures use the x64 host tool. Exercise renewal with
+        # disposable certificates before any release artifact is produced.
+        $hostOpenSSL = Join-Path (Get-ReleaseOpenSSLRoot (Read-Configuration) 'x64' -Prepare) 'bin/openssl.exe'
+        Invoke-PipelineTest 'signing-renewal-tests' (Join-Path $PSHOME 'pwsh.exe') @('-OpenSSL', $hostOpenSSL)
         & "$PSScriptRoot/Build-Release.ps1" -Architecture $Architecture -Clean:$Clean -ResultPath $ResultPath
     }
     'Package' {

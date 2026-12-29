@@ -61,7 +61,9 @@ use the [beta installers on Windows releases](https://github.com/Chuffnugget/wha
    collection and automatic update installation. For portable use, download the
    matching portable ZIP from [Windows releases](https://github.com/Chuffnugget/what-windows/releases),
    extract it completely and run `WHAT.exe`.
-2. Install the [Home Assistant integration](https://github.com/Chuffnugget/what-integration#readme).
+2. In Home Assistant, open **HACS**, search for **WHAT** and download the
+   integration. Restart Home Assistant. If you can't find WHAT or don't use
+   HACS, see the [alternative installation steps](https://github.com/Chuffnugget/what-integration#install-and-pair).
 3. Open **Wizard** to choose the connection, configure pairing and try the
    animated Desktop preview. Click any step to switch sections without losing a
    draft. **Pairing** remembers your selection between steps, even while you
@@ -155,7 +157,7 @@ Check for updates automatically in the background and install them from within t
 
 Put Home Assistant readings and controls on your Windows desktop. Pick a home and an entity to get a widget that follows its capabilities, from a dimmable light to an air conditioner with temperature, mode and fan controls. A single canvas can show a temperature from one house and operate a device in another. Each home decides what the paired PC can view and control. [Set up WHAT Desktop](documentation/DESKTOP.md#home-assistant-widgets)
 
-Already have a dashboard? [Paste its Lovelace YAML](documentation/DESKTOP.md#lovelace-dashboards-and-cards) to create a Desktop profile, or add individual cards alongside your existing widgets. You can edit the local copy and copy its YAML back to Home Assistant.
+Already have a dashboard? [Import from a paired home](documentation/DESKTOP.md#import-from-a-paired-home) to choose a dashboard and its tabs, or [paste Lovelace YAML](documentation/DESKTOP.md#paste-yaml-manually). You can also add a single card to a freeform grid. Refreshing a dashboard saves a local backup. Your Home Assistant dashboard stays unchanged.
 
 ## Planned features
 
@@ -182,7 +184,7 @@ PC access. See [remote API setup](documentation/REMOTE.md) and
 | Core Temp | Per-core and highest core temperatures, per-core load, clocks and supported voltage/power readings |
 | f.lux | Live lighting readings, saved colour targets and optional local or Home Assistant controls |
 | NVIDIA | GPU telemetry through NVML, supplied by supported NVIDIA drivers |
-| BEACN | Supported mixer and application controls |
+| [BEACN](documentation/BEACN.md) | Windows audio controls and saved Live Profile readings on 1.4.5.1, native mixer controls on compatible builds |
 | Voicemeeter | Strip and bus levels, routing, gain, mute, EQ and edition-specific mixer controls. Local tools for devices, MIDI, MacroButtons and audio processing |
 | iCUE RGB | Supported RGB devices and individual LEDs through the iCUE SDK |
 | iCUE Automation | Supported profile, device and Lighting Link controls |

@@ -40,6 +40,7 @@ CheckBox {
     contentItem: Text {
         textFormat: Text.PlainText
         text: c.text
+        font.family: c.font.family
         leftPadding: 20 + Theme.spaceS
         verticalAlignment: Text.AlignVCenter
         color: c.enabled ? Theme.ink : Theme.muted

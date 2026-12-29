@@ -1,6 +1,9 @@
 #include "DesktopHomeAssistant.h"
+#include "DesktopCameraConsumers.h"
 #include "DesktopLayoutYaml.h"
 #include "app/InstallationConfig.h"
+#include "app/SensorPresentation.h"
+#include "comms/NetworkServiceDashboard.h"
 
 #include <QDesktopServices>
 #include <QCryptographicHash>
@@ -21,6 +24,7 @@ constexpr int maximumWatches = 128;
 constexpr int maximumQueuedDetails = 512; // One full board per installation.
 constexpr int maximumActiveDetails = 4;   // Leave HA capacity for subscriptions and interactive commands.
 constexpr int detailSpacingMs = 50;
+constexpr int detailWindowMs = maximumActiveDetails * detailSpacingMs;
 QString newId() { return QUuid::createUuid().toString(QUuid::Id128); }
 
 struct Page { const char *key; const char *name; const char *path; };
@@ -54,15 +58,30 @@ QString interrupted(const QString &op) {
         ? QStringLiteral("The connection changed before Home Assistant confirmed the action. Check the target before retrying.")
         : QStringLiteral("The Home Assistant connection changed.");
 }
+
+QVariantMap cameraReference(const QVariantMap &binding) {
+    const auto ref = reference(binding);
+    static const QRegularExpression camera(QStringLiteral("^camera\\.[a-z0-9_]+\\z"));
+    if (!camera.match(ref.value("entity_id").toString()).hasMatch() ||
+        (!binding.value("registry_id").toString().isEmpty() && !ref.contains("registry_id")))
+        return {};
+    return ref;
+}
 }
 
 DesktopHomeAssistant::DesktopHomeAssistant(QObject *parent) : QObject(parent) {
     QT_KEEP_SYMBOL(qml_register_types_WHAT_Desktop)
     flushTimer_.setSingleShot(true);
-    flushTimer_.setInterval(40);
     connect(&flushTimer_, &QTimer::timeout, this, &DesktopHomeAssistant::flushSubscriptions);
     detailTimer_.setSingleShot(true);
     connect(&detailTimer_, &QTimer::timeout, this, &DesktopHomeAssistant::flushDetails);
+    // Successful reads, route changes, timeouts and deferred failures all
+    // finish through result(). Busy retries keep the original request ID.
+    connect(this, &DesktopHomeAssistant::result, this,
+            [this](const QString &id, bool ok, const QVariantMap &payload) {
+        if (auto reply = detailReplies_.take(id))
+            emit reply->finished(id, ok, payload);
+    });
     deadlineTimer_.setInterval(500);
     connect(&deadlineTimer_, &QTimer::timeout, this, [this] {
         const auto ids = pending_.keys();
@@ -76,7 +95,7 @@ DesktopHomeAssistant::DesktopHomeAssistant(QObject *parent) : QObject(parent) {
                 : QStringLiteral("Home Assistant did not reply in time.");
             if (job.op == "subscribe")
                 retrySubscription(job.installation, id);
-            if (job.op == "camera_open")
+            if (job.op == "camera_open" || DesktopDashboardRead::isRequest(job.op))
                 emit request(job.installation, job.route, {{"type", "desktop_request"}, {"op", "cancel"},
                                                             {"id", newId()}, {"target", id}});
             const auto home = houses_.constFind(job.installation);
@@ -84,8 +103,27 @@ DesktopHomeAssistant::DesktopHomeAssistant(QObject *parent) : QObject(parent) {
             emit result(id, false, {{"message", reason}, {"code", "timeout"}});
             if (job.op == "camera_open") emit cameraSlotReleased(job.installation);
         }
-        if (pending_.isEmpty()) deadlineTimer_.stop();
+        const auto homes = snapshotDeadlines_.keys();
+        for (const auto &installation : homes) {
+            const auto deadline = snapshotDeadlines_.constFind(installation);
+            if (deadline == snapshotDeadlines_.cend() || !deadline->hasExpired()) continue;
+            snapshotDeadlines_.remove(installation);
+            auto house = houses_.find(installation);
+            if (house == houses_.end() || house->snapshotMissing.isEmpty()) continue;
+            // No completion packet arrived. Retire this subscription before
+            // notifying widgets, so a late packet cannot restore an old grant.
+            house->subscription.clear();
+            if (house->requestedSubscription.isEmpty()) scheduleSubscription(installation);
+            acceptRows(installation, {{"snapshot_complete",true},
+                {"message",tr("Incomplete update. Requesting fresh readings…")}});
+        }
+        updateDeadlineTimer();
     });
+}
+
+void DesktopHomeAssistant::updateDeadlineTimer() {
+    if (pending_.isEmpty() && snapshotDeadlines_.isEmpty()) deadlineTimer_.stop();
+    else if (!deadlineTimer_.isActive()) deadlineTimer_.start();
 }
 
 QVariantList DesktopHomeAssistant::pages() const {
@@ -115,6 +153,7 @@ QVariantList DesktopHomeAssistant::installations() const {
         if (it != houses_.cend())
             rows.append(QVariantMap{{"id", id}, {"name", it->name}, {"enabled", it->enabled},
                                     {"connected", it->connected}, {"supported", !it->route.isEmpty()},
+                                    {"dashboardImport", it->dashboardImport},
                                     {"templates", it->templates}, {"webAvailable", !it->webBase.isEmpty()}, {"lastSeenMs", it->lastSeen}});
     }
     InstallationConfig::labelHomes(rows);
@@ -202,6 +241,7 @@ void DesktopHomeAssistant::setRoute(const QString &installation, const QString &
     it->route = route;
     it->templates = false;
     it->cameraStream = false;
+    it->dashboardImport = false;
     it->webBase = QUrl{};
     it->subscription.clear();
     it->requestedSubscription.clear();
@@ -239,11 +279,13 @@ void DesktopHomeAssistant::failLater(const QString &id, const QString &reason, c
 }
 
 void DesktopHomeAssistant::retire(const QString &installation) {
+    snapshotDeadlines_.remove(installation);
     auto home = houses_.find(installation);
     if (home != houses_.end()) {
         for (const auto &read : std::as_const(home->detailQueue))
             failLater(read.message["id"].toString(), interrupted("detail"));
         home->detailQueue.clear();
+        home->detailWindow.clear();
         home->preferCameraPreview = false;
         home->nextDetail = QDeadlineTimer{};
     }
@@ -252,7 +294,7 @@ void DesktopHomeAssistant::retire(const QString &installation) {
         failLater(it.key(), interrupted(it->op));
         it = pending_.erase(it);
     }
-    if (pending_.isEmpty()) deadlineTimer_.stop();
+    updateDeadlineTimer();
 }
 
 QString DesktopHomeAssistant::bindingKey(const QVariantMap &binding) const {
@@ -286,7 +328,7 @@ QVariantMap DesktopHomeAssistant::watch(const QString &installation, const QVari
         }
         reading.bindingBytes = bytes;
         house->bindingBytes += bytes;
-        scheduleSubscription(installation);
+        scheduleSubscription(installation, true);
     }
     ++house->readings[key].references;
     const auto handle = newId();
@@ -308,10 +350,12 @@ void DesktopHomeAssistant::unwatch(const QString &handle) {
     if (it != house->readings.end() && attributes && --it->attributeReferences == 0 && !it->sample.isEmpty())
         scheduleSubscription(where.first);
     if (it != house->readings.end() && --it->references == 0) {
+        const bool camera = it->row.value("domain") == "camera";
         house->bindingBytes -= it->bindingBytes;
         it->updates->deleteLater();
         house->readings.erase(it);
-        scheduleSubscription(where.first);
+        scheduleSubscription(where.first, true);
+        if (camera) revokeCameraConsumers(where.first, where.second);
         emit watchCapacityAvailable(where.first);
     }
 }
@@ -367,9 +411,38 @@ QVariantList DesktopHomeAssistant::filterStates(const QString &installation, con
     return states;
 }
 
-void DesktopHomeAssistant::scheduleSubscription(const QString &installation) {
+void DesktopHomeAssistant::setDashboardMotion(QObject *board, const QString &installation) {
+    if (!board) return;
+    for (auto it = houses_.begin(); it != houses_.end(); ++it) {
+        if (!installation.isEmpty() && it.key() == installation) {
+            it->movingBoard = board;
+        } else if (it->movingBoard == board) {
+            it->movingBoard.clear();
+            if (dirty_.contains(it.key()) && !it->watchDeadline.hasExpired()) {
+                it->watchDeadline = {};
+                armSubscriptionTimer(0);
+            }
+        }
+    }
+}
+
+void DesktopHomeAssistant::armSubscriptionTimer(int delayMs) {
+    if (!flushTimer_.isActive() || flushTimer_.remainingTime() > delayMs)
+        flushTimer_.start(delayMs);
+}
+
+void DesktopHomeAssistant::scheduleSubscription(const QString &installation, bool watchChange) {
+    auto it = houses_.find(installation);
+    if (it == houses_.end()) return;
+    // During a pan the visible set can change on every frame. Coalesce
+    // replacement snapshots for this home only, starting a fixed deadline
+    // on the first change. Existing values and revocations still flow live.
+    if (!watchChange || !it->movingBoard || it->subscription.isEmpty() || it->readings.isEmpty())
+        it->watchDeadline = {};
+    else if (!dirty_.contains(installation))
+        it->watchDeadline.setRemainingTime(135);
     dirty_.insert(installation);
-    if (!flushTimer_.isActive()) flushTimer_.start();
+    armSubscriptionTimer(it->watchDeadline.hasExpired() ? 40 : int(it->watchDeadline.remainingTime()));
 }
 
 void DesktopHomeAssistant::setLocalSource(const QString &pc, QSettings *settings) {
@@ -414,9 +487,7 @@ void DesktopHomeAssistant::updateLocalReadings(const QSet<QString> &sampled, con
         const auto raw = row.value("value");
         const auto state = row.value("kind") == "binary" ? (raw.toBool() ? QStringLiteral("on") : QStringLiteral("off"))
                                                           : raw.toString();
-        auto unit = row.value("unit").toString();
-        if (unit == "C" || unit == "F") unit.prepend(QChar(0x00b0));
-        samples.insert(id, {{"state", state}, {"unit", unit}});
+        samples.insert(id, {{"state", state}, {"unit", SensorPresentation::unit(row)}});
     }
     QList<QPair<QString, QString>> changed;
     for (auto house = houses_.begin(); house != houses_.end(); ++house) {
@@ -453,6 +524,12 @@ void DesktopHomeAssistant::flushSubscriptions() {
         auto it = houses_.find(id);
         if (it == houses_.end() || it->route.isEmpty() ||
             (it->readings.isEmpty() && it->subscription.isEmpty() && it->requestedSubscription.isEmpty())) continue;
+        if (it->movingBoard && !it->watchDeadline.hasExpired()) {
+            dirty_.insert(id);
+            armSubscriptionTimer(int(it->watchDeadline.remainingTime()));
+            continue;
+        }
+        it->watchDeadline = {};
         QJsonArray bindings;
         it->requestedKeys.clear();
         for (auto watch = it->readings.cbegin(); watch != it->readings.cend(); ++watch) {
@@ -480,13 +557,33 @@ void DesktopHomeAssistant::retrySubscription(const QString &installation, const 
     });
 }
 
-QString DesktopHomeAssistant::send(const QString &installation, const QString &op, QJsonObject parameters) {
+QString DesktopHomeAssistant::listDashboards(const QString &installation) {
+    return send(installation, "dashboard_list", {});
+}
+
+QString DesktopHomeAssistant::fetchDashboard(const QString &installation, const QString &urlPath) {
+    return send(installation, "dashboard_get", {{"url_path", urlPath}});
+}
+
+QString DesktopHomeAssistant::send(const QString &installation, const QString &op, QJsonObject parameters,
+                                  QSharedPointer<DesktopCameraConsumers> consumers) {
     const auto id = newId();
     auto house = houses_.find(installation);
     if (house == houses_.end() || !house->enabled || house->route.isEmpty()) {
         const bool connected = house != houses_.end() && house->enabled && house->connected;
         failLater(id, connected ? "Enable WHAT Desktop access in this installation's integration options and check its version."
                                 : "This Home Assistant installation is offline or disabled.");
+        return id;
+    }
+    const bool dashboard = DesktopDashboardRead::isRequest(op);
+    if (dashboard && (!house->connected || !house->dashboardImport)) {
+        failLater(id, house->connected
+            ? "Enable View all entities and Allow dashboard imports in the WHAT integration for this PC."
+            : "This Home Assistant installation is offline.", "dashboard_unavailable");
+        return id;
+    }
+    if (op == "dashboard_get" && !DesktopDashboardRead::validPath(parameters["url_path"])) {
+        failLater(id, "Invalid dashboard path.", "invalid_dashboard");
         return id;
     }
     parameters.insert("id", id);
@@ -514,8 +611,14 @@ QString DesktopHomeAssistant::send(const QString &installation, const QString &o
         return id;
     }
     qsizetype count = 0;
-    for (const auto &job : std::as_const(pending_))
-        if (job.installation == installation) ++count;
+    for (const auto &job : std::as_const(pending_)) {
+        if (job.installation != installation) continue;
+        if (dashboard && DesktopDashboardRead::isRequest(job.op)) {
+            failLater(id, "A dashboard request is already in progress.", "busy");
+            return id;
+        }
+        ++count;
+    }
     if (count >= 60 && op != "subscribe") {
         failLater(id, "Too many requests are waiting for this installation.", "busy");
         return id;
@@ -526,8 +629,8 @@ QString DesktopHomeAssistant::send(const QString &installation, const QString &o
     }
     // Opening a camera can include a six-second reader handoff and a
     // twelve-second first frame. The shorter frame watchdog starts on delivery.
-    pending_.insert(id, {installation, house->route, op, QDeadlineTimer(20000), {}});
-    if (!deadlineTimer_.isActive()) deadlineTimer_.start();
+    pending_.insert(id, {installation, house->route, op, QDeadlineTimer(20000), {}, {}, std::move(consumers)});
+    updateDeadlineTimer();
     emit request(installation, house->route, parameters);
     return id;
 }
@@ -546,7 +649,14 @@ void DesktopHomeAssistant::flushDetails() {
         for (const auto &job : std::as_const(pending_))
             if (job.installation == id && job.op != "camera_open") ++active;
         if (active >= maximumActiveDetails) continue;
-        const int delay = int(home->nextDetail.remainingTime());
+        // An idle connection can start a chart's series together. Charge
+        // every read (including retries and cancelled reads) to the same
+        // sliding window: four starts per 200 ms, still 20 per second.
+        while (!home->detailWindow.isEmpty() && home->detailWindow.constFirst().hasExpired())
+            home->detailWindow.removeFirst();
+        int delay = int(home->nextDetail.remainingTime());
+        if (home->detailWindow.size() >= maximumActiveDetails)
+            delay = qMax(delay, qMax(1, int(home->detailWindow.constFirst().remainingTime())));
         if (delay > 0) {
             scheduleDetails(delay);
             continue;
@@ -561,9 +671,11 @@ void DesktopHomeAssistant::flushDetails() {
         const auto route = home->route;
         const auto requestId = read.message["id"].toString();
         pending_.insert(requestId, {id, route, "detail", QDeadlineTimer(20000), read});
-        home->nextDetail = QDeadlineTimer(detailSpacingMs);
-        if (!home->detailQueue.isEmpty()) scheduleDetails(detailSpacingMs);
-        if (!deadlineTimer_.isActive()) deadlineTimer_.start();
+        home->detailWindow.append(QDeadlineTimer(detailWindowMs, Qt::PreciseTimer));
+        const int spacing = read.message["kind"] == "history" ? 0 : detailSpacingMs;
+        home->nextDetail = QDeadlineTimer(spacing);
+        if (!home->detailQueue.isEmpty()) scheduleDetails(spacing);
+        updateDeadlineTimer();
         emit request(id, route, read.message);
     }
 }
@@ -603,6 +715,17 @@ QString DesktopHomeAssistant::detail(const QString &installation, const QVariant
     return send(installation, "detail", parameters);
 }
 
+QString DesktopHomeAssistant::detailFor(DesktopDetailReply *reply, const QString &installation,
+                                        const QVariantMap &binding, const QString &kind,
+                                        const QVariantMap &options) {
+    if (!reply) return {};
+    // detail() queues the request or posts a deferred failure. Neither
+    // path can synchronously deliver a reply before registration.
+    const auto id = detail(installation, binding, kind, options);
+    detailReplies_.insert(id, reply);
+    return id;
+}
+
 bool DesktopHomeAssistant::cameraStreaming(const QString &installation) const {
     const auto home = houses_.constFind(installation);
     return home != houses_.cend() && home->enabled && !home->route.isEmpty() && home->cameraStream;
@@ -619,17 +742,97 @@ bool DesktopHomeAssistant::cameraSlotAvailable(const QString &installation) cons
 
 QString DesktopHomeAssistant::openCamera(const QString &installation, const QVariantMap &binding, int fps) {
     if (!cameraSlotAvailable(installation) || !DesktopCameraFlow::validRate(fps)) return {};
-    const auto ref = reference(binding);
-    static const QRegularExpression camera(QStringLiteral("^camera\\.[a-z0-9_]+\\z"));
-    if (!camera.match(ref.value("entity_id").toString()).hasMatch() ||
-        (!binding.value("registry_id").toString().isEmpty() && !ref.contains("registry_id")))
-        return {};
+    const auto ref = cameraReference(binding);
+    if (ref.isEmpty()) return {};
     return send(installation, "camera_open", {{"binding", QJsonObject::fromVariantMap(ref)}, {"fps", fps}});
 }
 
+QVariantMap DesktopHomeAssistant::acquireCamera(const QString &installation, const QVariantMap &binding, int fps) {
+    if (!cameraStreaming(installation) || !DesktopCameraFlow::validRate(fps)) return {};
+    const auto ref = cameraReference(binding);
+    if (ref.isEmpty()) return {};
+    const auto row = state(installation, ref);
+    const auto entity = ref.value("entity_id").toString();
+    const auto registry = row.value("registry_id").toString();
+    const auto key = bindingKey(ref);
+    // Match the watched live row, never just a saved name. Keep name-pinned
+    // and registry-bound reads separate because HA's rename policy differs.
+    const bool verified = !registry.isEmpty() && registry.size() <= 255 && row.value("available").toBool()
+        && row.value("domain") == "camera" && row.value("entity_id") == entity
+        && (!ref.contains("registry_id") || ref.value("registry_id") == registry);
+    const auto route = houses_.constFind(installation)->route;
+    if (verified) {
+        for (auto it = pending_.cbegin(); it != pending_.cend(); ++it) {
+            const auto &group = it->consumers;
+            if (!group || it->installation != installation || it->route != route || it->deadline.hasExpired()
+                || group->watchKey != key || group->entity != entity || group->registry != registry || group->fps != fps)
+                continue;
+            const auto token = newId();
+            const int after = it->camera.latestSequence();
+            group->joinedAfter.insert(token, after);
+            return {{"id", it.key()}, {"consumer", token}, {"after", after}};
+        }
+    }
+    if (!cameraSlotAvailable(installation)) return {{"waiting", true}};
+    if (!verified) return {{"id", openCamera(installation, binding, fps)}};
+    auto group = QSharedPointer<DesktopCameraConsumers>::create();
+    group->watchKey = key;
+    group->entity = entity;
+    group->registry = registry;
+    group->fps = fps;
+    const auto token = newId();
+    group->joinedAfter.insert(token, 0);
+    const auto id = send(installation, "camera_open",
+                         {{"binding", QJsonObject::fromVariantMap(ref)}, {"fps", fps}}, group);
+    return {{"id", id}, {"consumer", token}};
+}
+
+void DesktopHomeAssistant::releaseCamera(const QString &id, const QString &consumer) {
+    const auto it = pending_.constFind(id);
+    if (it == pending_.cend() || !it->consumers) return;
+    const auto group = it->consumers;
+    if (!group->joinedAfter.remove(consumer)) return;
+    if (group->joinedAfter.isEmpty()) {
+        cancelPending(id);
+        return;
+    }
+    const auto outstanding = it->camera.pendingSequences();
+    for (const int seq : outstanding)
+        if (seq && group->orphaned(seq)) ackCamera(id, seq);
+}
+
+void DesktopHomeAssistant::revokeCameraConsumers(const QString &installation, const QString &watchKey) {
+    const auto ids = pending_.keys();
+    for (const auto &id : ids) {
+        const auto it = pending_.constFind(id);
+        if (it == pending_.cend() || it->installation != installation || !it->consumers ||
+            it->consumers->watchKey != watchKey) continue;
+        cancelPending(id);
+        emit result(id, false, {{"message", "Camera access changed."}, {"code", "forbidden"}});
+    }
+}
+
 void DesktopHomeAssistant::ackCamera(const QString &id, int sequence) {
+    acceptCameraFrame(id, {}, sequence);
+}
+
+void DesktopHomeAssistant::presentCameraFrame(const QString &id, const QString &consumer, int sequence) {
+    const auto it = pending_.constFind(id);
+    if (it == pending_.cend() || it->op != "camera_open" || sequence <= 0 ||
+        sequence > it->camera.latestSequence() || (it->consumers && consumer.isEmpty())) return;
+    // Each tile keeps only the newest JPEG. Release credit for older packets
+    // only once a decoder can take another. A late joiner cannot retire a
+    // packet from before it joined, even if it has already decoded a newer one.
+    // Snapshot the two numbers because a synchronous ACK may remove the job.
+    const auto waiting = it->camera.pendingSequences();
+    for (int seq : waiting)
+        if (seq && seq <= sequence) acceptCameraFrame(id, consumer, seq);
+}
+
+void DesktopHomeAssistant::acceptCameraFrame(const QString &id, const QString &consumer, int sequence) {
     auto it = pending_.find(id);
     if (it == pending_.end() || it->op != "camera_open" || it->deadline.hasExpired() ||
+        (it->consumers ? !it->consumers->eligible(consumer, sequence) : !consumer.isEmpty()) ||
         !it->camera.acknowledge(sequence))
         return;
     // Credit updates never consume an ordinary request slot or expect a reply.
@@ -661,6 +864,7 @@ void DesktopHomeAssistant::acceptRows(const QString &installation, const QVarian
     auto house = houses_.find(installation);
     if (house == houses_.end()) return;
     QSet<QString> updated;
+    QSet<QString> revokedCameras;
     const auto rows = message.value(QStringLiteral("rows")).toList();
     for (const auto &value : rows) {
         auto row = value.toMap();
@@ -697,6 +901,10 @@ void DesktopHomeAssistant::acceptRows(const QString &installation, const QVarian
             }
             if (it->binding.contains(QStringLiteral("registry_id"))) rememberOrigin(installation, key, origin);
             if (it->row == row) return;
+            if (it->row.value("domain") == "camera" && (!row.value("available").toBool()
+                || row.value("domain") != "camera" || row.value("registry_id") != it->row.value("registry_id")
+                || row.value("entity_id") != it->row.value("entity_id")))
+                revokedCameras.insert(key);
             it->row = row;
             updated.insert(key);
         };
@@ -728,6 +936,7 @@ void DesktopHomeAssistant::acceptRows(const QString &installation, const QVarian
         for (const auto &key : std::exchange(house->snapshotMissing, {})) {
             auto it = house->readings.find(key);
             if (it != house->readings.end() && it->row != unavailable) {
+                if (it->row.value("domain") == "camera") revokedCameras.insert(key);
                 it->row = unavailable;
                 it->origin.clear();
                 it->sample.clear();
@@ -736,6 +945,9 @@ void DesktopHomeAssistant::acceptRows(const QString &installation, const QVarian
             }
         }
     }
+    if (house->snapshotMissing.isEmpty() && snapshotDeadlines_.remove(installation))
+        updateDeadlineTimer();
+    for (const auto &key : revokedCameras) revokeCameraConsumers(installation, key);
     for (const auto &key : updated) notifyReading(installation, key);
     if (!updated.isEmpty()) emit readingsChanged(installation);
 }
@@ -752,19 +964,27 @@ void DesktopHomeAssistant::receiveMessage(const QString &installation, const QSt
         }
         const bool templates = message.value("widget_templates").toBool();
         const bool cameraStream = QJsonValue::fromVariant(message.value("camera_stream")).toBool();
-        if (base != house->webBase || templates != house->templates || cameraStream != house->cameraStream) {
-            const bool revoked = house->cameraStream && !cameraStream;
+        const bool dashboardImport = QJsonValue::fromVariant(message.value("dashboard_import")).toBool();
+        if (base != house->webBase || templates != house->templates || cameraStream != house->cameraStream ||
+            dashboardImport != house->dashboardImport) {
+            const bool cameraRevoked = house->cameraStream && !cameraStream;
+            const bool dashboardRevoked = house->dashboardImport && !dashboardImport;
+            house->dashboardImport = dashboardImport;
             house->cameraStream = cameraStream;
             house->templates = templates;
             house->webBase = base;
-            if (revoked) {
+            if (cameraRevoked || dashboardRevoked) {
                 const auto ids = pending_.keys();
                 for (const auto &id : ids) {
                     const auto job = pending_.constFind(id);
-                    if (job == pending_.cend() || job->installation != installation || job->op != "camera_open")
-                        continue;
-                    cancel(id);
-                    failLater(id, interrupted("camera_open"), "stream_unavailable");
+                    if (job == pending_.cend() || job->installation != installation) continue;
+                    if (cameraRevoked && job->op == "camera_open") {
+                        cancelPending(id);
+                        failLater(id, interrupted("camera_open"), "stream_unavailable");
+                    } else if (dashboardRevoked && DesktopDashboardRead::isRequest(job->op)) {
+                        cancel(id);
+                        failLater(id, "Home Assistant revoked dashboard access for this PC.", "dashboard_unavailable");
+                    }
                 }
             }
             emit installationsChanged();
@@ -789,11 +1009,22 @@ void DesktopHomeAssistant::receiveMessage(const QString &installation, const QSt
         return;
     }
     if (message["type"] != "desktop_result") return;
+    if (DesktopDashboardRead::isRequest(it->op) && it->deadline.hasExpired())
+        return; // Let the deadline timer cancel the read and issue one timeout.
     const auto job = it.value();
     const auto &op = job.op;
     pending_.erase(it);
-    if (pending_.isEmpty()) deadlineTimer_.stop();
+    updateDeadlineTimer();
     if (!house->detailQueue.isEmpty()) scheduleDetails();
+    if (DesktopDashboardRead::isRequest(op)) {
+        const auto ok = QJsonValue::fromVariant(message.value("ok"));
+        const auto key = op == "dashboard_list" ? "dashboards" : "views";
+        if (!ok.isBool() || (ok.toBool() &&
+            message.value("data").toMap().value(key).typeId() != QMetaType::QVariantList)) {
+            emit result(id, false, {{"code", "invalid_dashboard"}, {"message", "Invalid dashboard response."}});
+            return;
+        }
+    }
     if (op == "detail" && !message["ok"].toBool()) {
         auto response = message;
         // Older integrations describe transient failures with these exact messages.
@@ -828,6 +1059,14 @@ void DesktopHomeAssistant::receiveMessage(const QString &installation, const QSt
         // Older integrations send explicit unavailable rows but no end marker.
         // Never infer a removal from the first packet of a multipart snapshot.
         house->snapshotMissing = std::exchange(house->requestedKeys, {});
+        // Only a peer explicitly promising another chunk is subject to
+        // this deadline. Legacy companions do not send completion markers.
+        const auto complete = QJsonValue::fromVariant(message.value("snapshot_complete"));
+        if (complete.isBool() && !complete.toBool() && !house->snapshotMissing.isEmpty())
+            snapshotDeadlines_.insert(installation, QDeadlineTimer(20000));
+        else
+            snapshotDeadlines_.remove(installation);
+        updateDeadlineTimer();
         acceptRows(installation, message);
         return;
     }
@@ -836,20 +1075,28 @@ void DesktopHomeAssistant::receiveMessage(const QString &installation, const QSt
 }
 
 void DesktopHomeAssistant::cancel(const QString &id) {
+    const auto it = pending_.constFind(id);
+    if (it != pending_.cend() && it->consumers) return;
+    cancelPending(id);
+}
+
+void DesktopHomeAssistant::cancelPending(const QString &id) {
+    detailReplies_.remove(id);
     auto it = pending_.find(id);
     if (it == pending_.end()) {
         for (auto &home : houses_)
             if (home.detailQueue.removeIf([&id](const DetailRead &read) { return read.message["id"] == id; })) return;
         return;
     }
-    if (it->op != "detail" && it->op != "search" && it->op != "camera_open") return;
+    if (it->op != "detail" && it->op != "search" && it->op != "camera_open" &&
+        !DesktopDashboardRead::isRequest(it->op)) return;
     const auto job = pending_.take(id);
     // A service call may already have changed the house. Only cancellable reads
     // get a cancellation frame; actions keep their original result correlation.
     emit request(job.installation, job.route, {{"type", "desktop_request"}, {"op", "cancel"},
                                               {"id", newId()}, {"target", id}});
     if (job.op == "camera_open") emit cameraSlotReleased(job.installation);
-    if (pending_.isEmpty()) deadlineTimer_.stop();
+    updateDeadlineTimer();
     scheduleDetails();
 }
 

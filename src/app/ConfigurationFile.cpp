@@ -13,6 +13,7 @@
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QStringDecoder>
 #include <QTemporaryDir>
 #include <QFileInfo>
@@ -294,7 +295,19 @@ QByteArray scalar(const QJsonValue &value) {
 bool permission(const QString &key) {
     return key.startsWith("controls/") || key.startsWith("sources/") || key.startsWith("modules/") ||
            key.startsWith("publishing/") || key == "selected" || key == "remote/enabled" ||
-           key == "service_enabled" || key == "connections/installations";
+           key == "service_enabled" || key == "connections/installations" || key == "port" ||
+           key == "remote/url" || key == "mqtt/options";
+}
+
+QJsonObject forImport(const QJsonObject &values, bool includePermissions) {
+    if (includePermissions) return values;
+    // Rebuild the small list of preferences instead of erasing thousands of
+    // sensor policies from a shared JSON object on the GUI thread.
+    QJsonObject result;
+    for (auto it = values.constBegin(); it != values.constEnd(); ++it)
+        if (!permission(it.key()))
+            result.insert(it.key(), it.value());
+    return result;
 }
 
 // A selected reading without a policy is Local on the source PC. Carry that
@@ -375,13 +388,29 @@ QJsonObject snapshot(QSettings &settings, QString *error) {
     return values;
 }
 
-QByteArray encode(const QJsonObject &values) {
+static QByteArray encodeUpTo(const QJsonObject &values, qsizetype limit) {
     QByteArray data =
-        "# WHAT configuration - YAML 1.2 (JSON flow values)\n# No passwords, pairing identity or private "
-        "keys. Review before sharing.\nformat: \"WHAT configuration\"\nversion: 1\nsettings:\n";
-    for (auto it = values.begin(); it != values.end(); ++it)
+        "# WHAT configuration - YAML 1.2 (JSON flow values)\n# Keep private. Desktop layouts can include "
+        "URLs, text and action parameters.\nformat: \"WHAT configuration\"\nversion: 1\nsettings:\n";
+    for (auto it = values.begin(); it != values.end() && data.size() <= limit; ++it)
         data += "  " + scalar(it.key()) + ": " + scalar(it.value()) + "\n";
     return data;
+}
+
+QByteArray encode(const QJsonObject &values) {
+    return encodeUpTo(values, QByteArray::maxSize());
+}
+
+static QString previewText(const QJsonObject &values) {
+    if (values.isEmpty()) return {};
+    constexpr qsizetype limit = 64 * 1024;
+    const auto data = encodeUpTo(values, limit);
+    if (data.size() <= limit) return QString::fromUtf8(data);
+    // Don't split a multibyte character at the preview boundary.
+    qsizetype end = limit;
+    while (end && (data.at(end) & 0xc0) == 0x80) --end;
+    return QString::fromUtf8(data.constData(), end) +
+           "\n\n[Preview limited to 64 KiB. Review the full YAML file in a text editor before importing.]";
 }
 
 Result decode(const QByteArray &data) {
@@ -448,24 +477,34 @@ Result decode(const QByteArray &data) {
         else
             result.values[key] = valueArray[0];
     }
-    if (!settings || result.values.isEmpty())
-        return fail("No supported configuration settings found.");
+    // The browser no longer persists search terms or collapsed categories.
+    // Remove legacy values before displaying or queuing a backup.
+    const bool hadSettings = !result.values.isEmpty();
+    result.values.remove("browser/query");
+    result.values.remove("collapsed");
+    if (!settings || result.values.isEmpty()) {
+        result.retiredOnly = settings && hadSettings;
+        result.error = "No supported configuration settings found.";
+        return result;
+    }
     completeSelectionPolicies(result.values); // Older backups omitted defaults.
     return result;
 }
 
-Result read(const QString &path) {
+Result read(const QString &path, bool buildPreview) {
     QFile file(path);
     QByteArray data;
     const auto error = readComplete(file, data);
     if (!error.isEmpty())
         return {{}, error};
     auto result = decode(data);
-    if (result.error.isEmpty()) {
-        result.preview = QString::fromUtf8(data.left(64 * 1024));
-        if (data.size() > 64 * 1024)
-            result.preview += "\n\n[Preview limited to 64 KiB. Review the full YAML file in a text editor "
-                              "before importing.]";
+    if (buildPreview && result.error.isEmpty()) {
+        // Only show values that survived validation, migration and redaction.
+        // In particular, old backups can still contain local paths and file references.
+        result.preview = previewText(result.values);
+        const auto preferences = forImport(result.values, false);
+        result.preferencesPreview = preferences.size() == result.values.size()
+                                        ? result.preview : previewText(preferences);
     }
     return result;
 }
@@ -484,24 +523,42 @@ QString applyPending(QSettings &settings) {
     const auto pending = settings.fileName() + ".import.yaml";
     if (!QFile::exists(pending))
         return {};
-    const auto result = read(pending);
-    if (!result.error.isEmpty())
-        return "Configuration import rejected: " + result.error;
-    // Prepare a complete merged YAML separately, then replace atomically. Keep a private local rollback copy.
     settings.sync();
     if (settings.status() != QSettings::NoError)
         return "Could not read the current configuration.";
     QTemporaryDir temporary(QFileInfo(settings.fileName()).absolutePath() + "/config-import-XXXXXX");
     if (!temporary.isValid())
         return temporary.errorString();
+    // Claim the one-shot request before touching the live settings or their
+    // rollback copy. A locked request must never run again after a successful
+    // import just because Windows prevented its removal.
+    const QFileInfo request(pending);
+    const auto claimed = temporary.filePath("request.yaml");
+    if (!request.isFile() || request.isSymbolicLink() || request.isJunction() || !QFile::rename(pending, claimed))
+        return "Configuration import could not start. Close any program using the pending file and restart WHAT, or cancel the import in Settings.";
+    auto retry = qScopeGuard([&] {
+        // If another process created a new request in the meantime, never
+        // overwrite it. Retain the original in the private staging directory.
+        if (!QFile::rename(claimed, pending))
+            temporary.setAutoRemove(false);
+    });
+    const auto result = read(claimed, false);
+    // Older versions could queue only the retired browser preferences.
+    // Consume that valid request once without replacing the rollback copy.
+    if (result.retiredOnly) {
+        retry.dismiss();
+        return "Nothing to restore. The queued import contained only retired browser settings.";
+    }
+    if (!result.error.isEmpty())
+        return "Configuration import rejected: " + result.error;
+    // Build and validate the merged settings before swapping either file.
     const auto temporaryPath = temporary.filePath("settings.yaml");
     {
         QSettings merged(temporaryPath, settings.format());
         for (const auto &key : settings.allKeys())
             merged.setValue(key, settings.value(key));
         for (auto it = result.values.begin(); it != result.values.end(); ++it) {
-            if (it.key() == "collapsed" || it.key() == "browser/query" || it.key() == "desktop/profiles" ||
-                it.key() == "connections/default_installation")
+            if (it.key() == "desktop/profiles" || it.key() == "connections/default_installation")
                 continue;
             if (it.key() == "tray/main")
                 merged.setValue(it.key(), QJsonDocument(it.value().toObject()).toJson(QJsonDocument::Compact));
@@ -622,6 +679,9 @@ QString applyPending(QSettings &settings) {
     replacement.close();
     if (bytes.isEmpty())
         return "The prepared configuration is empty.";
+    QSaveFile destination(settings.fileName());
+    if (!destination.open(QIODevice::WriteOnly) || destination.write(bytes) != bytes.size())
+        return "Could not prepare the configuration replacement. " + destination.errorString();
     QFile original(settings.fileName());
     if (original.exists()) {
         QByteArray currentBytes;
@@ -642,22 +702,25 @@ QString applyPending(QSettings &settings) {
         if (movedDesktop && !QDir().rename(desktopPath, desktopBackup))
             return "Could not back up Desktop profiles; nothing was imported.";
         if (!QDir().rename(stagedDesktop, desktopPath)) {
-            if (movedDesktop) QDir().rename(desktopBackup, desktopPath);
-            return "Could not restore Desktop profiles; nothing was imported.";
+            if (movedDesktop && !QDir().rename(desktopBackup, desktopPath)) {
+                retry.dismiss();
+                return "Desktop restore was interrupted. Recover the previous profiles from " + desktopBackup;
+            }
+            return "Could not restore Desktop profiles. Nothing was imported.";
         }
     }
-    QSaveFile destination(settings.fileName());
-    if (!destination.open(QIODevice::WriteOnly) || destination.write(bytes) != bytes.size() ||
-        !destination.commit()) {
-        if (restoreDesktop) {
-            QDir().rename(desktopPath, stagedDesktop);
-            if (movedDesktop) QDir().rename(desktopBackup, desktopPath);
+    if (!destination.commit()) {
+        if (restoreDesktop && (!QDir().rename(desktopPath, stagedDesktop) ||
+                               (movedDesktop && !QDir().rename(desktopBackup, desktopPath)))) {
+            retry.dismiss();
+            return movedDesktop
+                ? "Settings import failed. Recover the previous Desktop profiles from " + desktopBackup
+                : QString("Settings import failed and the imported Desktop profiles could not be removed.");
         }
-        return destination.errorString();
+        return "Could not replace settings. " + destination.errorString();
     }
+    retry.dismiss();
     settings.sync();
-    if (!QFile::remove(pending))
-        return "Configuration imported, but its pending file could not be removed.";
     return "Configuration imported. Connection credentials may need re-entering.";
 }
 } // namespace ConfigurationFile

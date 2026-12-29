@@ -1,6 +1,7 @@
 #include "DesktopBackend.h"
 
 #include "DesktopSettingsStore.h"
+#include "app/ExportDestination.h"
 #include "DesktopArchive.h"
 #include "DesktopDocuments.h"
 #include <QUuid>
@@ -10,6 +11,7 @@
 #include <QFileDialog>
 #include <QFutureWatcher>
 #include <QPromise>
+#include <QPointer>
 #include <QJsonArray>
 #include <QtConcurrent>
 #include <QDebug>
@@ -28,6 +30,11 @@ DesktopBackend::DesktopBackend(QObject* parent, const QString &dataDirectory, De
 
     connect(settings_, &DesktopSettingsStore::profileAboutToChange, this, &DesktopBackend::profileAboutToChange);
     connect(settings_, &DesktopSettingsStore::persistenceError, this, &DesktopBackend::persistenceError);
+    connect(settings_, &DesktopSettingsStore::flushFinished, this, [this](bool saved) {
+        if (!closePending_) return;
+        closePending_ = false;
+        emit closeFlushFinished(saved);
+    });
     // Forward settings changes to QML
     connect(settings_, &DesktopSettingsStore::changed, this, &DesktopBackend::settingsChanged);
 
@@ -57,7 +64,7 @@ QVariantMap DesktopBackend::linkDocument(const QUrl &url) const { return Desktop
 
 QVariantMap DesktopBackend::chooseDocument() const {
     const auto file = QFileDialog::getOpenFileName(nullptr, "Choose a document", {}, DesktopDocuments::filters());
-    return file.isEmpty() ? QVariantMap{} : linkDocument(QUrl::fromLocalFile(file));
+    return file.isEmpty() ? QVariantMap{} : DesktopDocuments::link(QUrl::fromLocalFile(file));
 }
 
 QString DesktopBackend::requestDocument(const QString &reference, int page, const QFont &worksheetFont) {
@@ -164,6 +171,13 @@ QString DesktopBackend::startLovelaceJob(const QString &text, const QJsonObject 
         if (promise.isCanceled()) return;
         const auto source = encode ? QString::fromUtf8(DesktopLovelace::encode(document)) : text;
         if (promise.isCanceled()) return;
+        if (encode && source.isEmpty()) {
+            QString error;
+            DesktopLovelace::validate(document, error);
+            if (error.isEmpty()) error = tr("This selection cannot be converted to dashboard YAML. Try fewer tabs.");
+            promise.addResult(QVariantMap{{"error", error}});
+            return;
+        }
         auto parsed = parseDashboard(source);
         if (encode) parsed.insert("yaml", source);
         if (!promise.isCanceled()) promise.addResult(std::move(parsed));
@@ -257,6 +271,20 @@ QUrl DesktopBackend::widgetSettingsFile() const { return QUrl::fromLocalFile(QDi
 QString DesktopBackend::lastError() const { return settings_->lastError(); }
 int DesktopBackend::maximumProfileNameLength() const { return DesktopArchive::maximumProfileNameLength; }
 bool DesktopBackend::flushPendingWrites() { return settings_->flushPendingWrites(); }
+void DesktopBackend::requestCloseFlush() {
+    closePending_ = true;
+    settings_->requestFlush();
+}
+
+QFuture<bool> DesktopBackend::flushForExport() {
+    // A simultaneous close and export share one drain. Destruction cancels
+    // the future, so the caller can finish even if the canvas is disabled.
+    auto saved = QtFuture::connect(settings_, &DesktopSettingsStore::flushFinished);
+    settings_->requestFlush();
+    return saved;
+}
+bool DesktopBackend::selectProfile(const QString &name) { return settings_->selectProfile(name); }
+void DesktopBackend::rejectProfileChange() { settings_->rejectProfileChange(); }
 bool DesktopBackend::queueProfileSave(const QString &name, const QVariantMap &document)
 { return settings_->queueProfileSave(name, document); }
 bool DesktopBackend::acceptImportedProfile(QJsonObject profile, QString &error) {
@@ -343,9 +371,10 @@ QString DesktopBackend::applyProfileCopy(QJsonObject profile, const QString &sou
 }
 
 void DesktopBackend::exportProfile(const QString &name, QString path) {
-    if (transferBusy_ || !flushPendingWrites()) return;
+    if (transferBusy_) return;
+    const QPointer<DesktopBackend> guard(this);
     if (path.isEmpty()) path = QFileDialog::getSaveFileName(nullptr, "Export Desktop Profile", name + ".whatdesktop", "WHAT Desktop profile (*.whatdesktop)");
-    if (path.isEmpty()) return;
+    if (!guard || path.isEmpty() || transferBusy_) return;
     transferBusy_ = true;
     emit transferBusyChanged();
     const auto directory = QDir(profilesDir()).absoluteFilePath("..");
@@ -353,11 +382,14 @@ void DesktopBackend::exportProfile(const QString &name, QString path) {
     connect(watcher, &QFutureWatcher<QString>::finished, this, [this, watcher] {
         transferBusy_ = false;
         emit transferBusyChanged();
-        const auto error = watcher->result();
+        const auto error = watcher->isCanceled() ? QString("Desktop closed before export. Try again.") : watcher->result();
         emit transferResult(error.isEmpty() ? "Desktop profile exported." : error, error.isEmpty());
         watcher->deleteLater();
     });
-    watcher->setFuture(QtConcurrent::run([directory, name, path] {
+    watcher->setFuture(flushForExport().then(QtFuture::Launch::Async, [directory, name, path](bool saved) {
+        if (!saved) return QString("Could not save Desktop changes. Export cancelled.");
+        if (ExportDestination::isWorkingFile(path, directory))
+            return QString("WHAT uses that location for its settings. Choose another destination for the profile.");
         QString error;
         const auto profile = DesktopArchive::captureProfile(directory, name, error);
         return error.isEmpty() ? DesktopArchive::writeProfile(path, profile) : error;
@@ -366,8 +398,9 @@ void DesktopBackend::exportProfile(const QString &name, QString path) {
 
 void DesktopBackend::importProfile(QString path) {
     if (transferBusy_) return;
+    const QPointer<DesktopBackend> guard(this);
     if (path.isEmpty()) path = QFileDialog::getOpenFileName(nullptr, "Import Desktop Profile", {}, "WHAT Desktop profile (*.whatdesktop)");
-    if (path.isEmpty()) return;
+    if (!guard || path.isEmpty() || transferBusy_) return;
     transferBusy_ = true;
     emit transferBusyChanged();
     using Result = QPair<QJsonObject, QString>;
