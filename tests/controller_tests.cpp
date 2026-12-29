@@ -1778,7 +1778,7 @@ private slots:
             window->setProperty("previewPage", 2);
             QTest::qWait(400);
             QVERIFY(window->grabWindow().save(preview + "/installations.png"));
-            QVERIFY(QMetaObject::invokeMethod(editor, "edit", Q_ARG(QVariant, local.installations().last())));
+            QVERIFY(QMetaObject::invokeMethod(editor, "edit", Q_ARG(QVariant, local.installationConfiguration().last())));
             QTest::qWait(400);
             QVERIFY(window->grabWindow().save(preview + "/installation-editor.png"));
         }
@@ -1788,7 +1788,8 @@ private slots:
         withPassword["mqtt"] = QVariantMap{{"host","localhost"},{"port",1883},{"scope","local"},
             {"tls",false},{"username","user"},{"ca",""},{"certificate",""},{"key",""}};
         QVERIFY(local.saveInstallation(withPassword, "saved-fixture"));
-        QVERIFY(QMetaObject::invokeMethod(editor, "edit", Q_ARG(QVariant, local.installations().last())));
+        // The editor reads the configuration row, including the current broker password revision.
+        QVERIFY(QMetaObject::invokeMethod(editor, "edit", Q_ARG(QVariant, local.installationConfiguration().last())));
         auto *password = editor->findChild<QObject *>("installationMqttPassword");
         auto *clear = editor->findChild<QObject *>("installationClearMqttPassword");
         QVERIFY(password && clear);
@@ -1797,7 +1798,10 @@ private slots:
         QVERIFY(password->property("text").toString().isEmpty());
         QVERIFY(!password->property("enabled").toBool());
         QVERIFY(local.installations().last().toMap()["hasPassword"].toBool());
+        QSignalSpy saved(&local, &Controller::installationSaved);
         QVERIFY(QMetaObject::invokeMethod(editor, "save"));
+        QCOMPARE(saved.count(), 1);
+        QCOMPARE(saved.first().first().toString(), id);
         QVERIFY(!local.installations().last().toMap()["hasPassword"].toBool());
     }
 
@@ -13894,7 +13898,7 @@ private slots:
         QVERIFY(QTest::qWaitForWindowExposed(window));
         auto *editor = window->findChild<QObject *>("installationEditor");
         QVERIFY(editor);
-        QVERIFY(QMetaObject::invokeMethod(editor, "edit", Q_ARG(QVariant, local.installations().first())));
+        QVERIFY(QMetaObject::invokeMethod(editor, "edit", Q_ARG(QVariant, local.installationConfiguration().first())));
         auto *input = editor->findChild<QObject *>("installationUrl");
         auto *mode = window->findChild<QObject *>("connectionModeFooter");
         QVERIFY(input && mode);
@@ -13904,7 +13908,7 @@ private slots:
         QCOMPARE(input->property("text").toString(), QString("https://house.example"));
         QVERIFY(QMetaObject::invokeMethod(editor, "save"));
         QTRY_VERIFY(mode->property("text").toString().startsWith("LOCAL + CLOUD ENABLED"));
-        QVERIFY(QMetaObject::invokeMethod(editor, "edit", Q_ARG(QVariant, local.installations().first())));
+        QVERIFY(QMetaObject::invokeMethod(editor, "edit", Q_ARG(QVariant, local.installationConfiguration().first())));
         input->setProperty("text", "invalid");
         QVERIFY(QMetaObject::invokeMethod(editor, "save"));
         QVERIFY(editor->property("visible").toBool());
